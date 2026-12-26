@@ -1,0 +1,115 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { decodeBase64Strict, readLocalFileWithLimit, resolveBinaryInput } from '../src/utils/files.js';
+import { countTtsBilledChars, sanitizeFilename, validateHttpUrl } from '../src/utils/validation.js';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'deepseek-mcp-val-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe('validateHttpUrl', () => {
+  it('accepts valid http and https URLs', () => {
+    expect(validateHttpUrl('https://api.deepseek.com/docs')).toBe('https://api.deepseek.com/docs');
+    expect(validateHttpUrl('http://example.com:8080/page?a=1')).toBe('http://example.com:8080/page?a=1');
+  });
+
+  it('rejects non-http protocols, credentials, empty strings, and oversized URLs', () => {
+    expect(() => validateHttpUrl('')).toThrow(/empty/);
+    expect(() => validateHttpUrl('ftp://example.com/file')).toThrow(/http and https/);
+    expect(() => validateHttpUrl('https://user:pass@example.com')).toThrow(/username or password/);
+    expect(() => validateHttpUrl('not a url')).toThrow(/not a valid URL/);
+    expect(() => validateHttpUrl(`https://example.com/${'a'.repeat(8_200)}`)).toThrow(/exceeds maximum/);
+  });
+});
+
+describe('sanitizeFilename', () => {
+  it('accepts bare filenames and rejects traversal or separators', () => {
+    expect(sanitizeFilename('report.pdf')).toBe('report.pdf');
+    expect(() => sanitizeFilename('')).toThrow(/empty/);
+    expect(() => sanitizeFilename('..')).toThrow();
+    expect(() => sanitizeFilename('../secret.pdf')).toThrow(/separators/);
+    expect(() => sanitizeFilename('dir\\file.wav')).toThrow(/separators/);
+  });
+});
+
+describe('countTtsBilledChars', () => {
+  it('weights Chinese (Han) characters as 2 and other characters as 1', () => {
+    expect(countTtsBilledChars('Hello')).toBe(5);
+    expect(countTtsBilledChars('你好')).toBe(4);
+    expect(countTtsBilledChars('你好 DeepSeek!')).toBe(4 + 1 + 9);
+  });
+});
+
+describe('decodeBase64Strict', () => {
+  it('decodes valid standard base64 including optional newlines', () => {
+    const raw = Buffer.from('DeepSeek Tools MCP').toString('base64');
+    const wrapped = `${raw.slice(0, 8)}\n${raw.slice(8)}`;
+    expect(decodeBase64Strict(wrapped, 64, 'test').toString('utf8')).toBe('DeepSeek Tools MCP');
+  });
+
+  it('rejects data URIs, URL-safe base64, invalid padding, and oversized payloads', () => {
+    expect(() => decodeBase64Strict('data:image/png;base64,AAAA', 64, 'img')).toThrow(/data:/);
+    expect(() => decodeBase64Strict('ab-_cd==', 64, 'img')).toThrow(/standard Base64/);
+    expect(() => decodeBase64Strict('abc', 64, 'img')).toThrow(/standard Base64/);
+    expect(() => decodeBase64Strict('====', 64, 'img')).toThrow(/standard Base64/);
+
+    const large = Buffer.alloc(32, 1).toString('base64');
+    expect(() => decodeBase64Strict(large, 16, 'img')).toThrow(/exceeds maximum/);
+  });
+});
+
+describe('readLocalFileWithLimit and resolveBinaryInput', () => {
+  it('reads regular files within limit and rejects missing, directory, or oversized files', async () => {
+    const dir = await makeTempDir();
+    const okFile = path.join(dir, 'sample.txt');
+    const bigFile = path.join(dir, 'big.bin');
+    await writeFile(okFile, 'hello');
+    await writeFile(bigFile, Buffer.alloc(64, 0));
+
+    const result = await readLocalFileWithLimit(okFile, 16, 'file_path');
+    expect(result.filename).toBe('sample.txt');
+    expect(result.data.toString('utf8')).toBe('hello');
+
+    await expect(readLocalFileWithLimit(path.join(dir, 'missing.txt'), 16, 'file_path')).rejects.toThrow(
+      /not found/,
+    );
+    await expect(readLocalFileWithLimit(dir, 16, 'file_path')).rejects.toThrow(/not a regular file/);
+    await expect(readLocalFileWithLimit(bigFile, 16, 'file_path')).rejects.toThrow(/exceeds maximum/);
+  });
+
+  it('enforces exactly one source and filename requirement for base64', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'audio.wav');
+    await writeFile(filePath, Buffer.from('RIFF'));
+
+    await expect(resolveBinaryInput({ maxBytes: 100, label: 'ASR' })).rejects.toThrow(/exactly one/);
+    await expect(
+      resolveBinaryInput({ filePath, fileBase64: Buffer.from('x').toString('base64'), maxBytes: 100, label: 'ASR' }),
+    ).rejects.toThrow(/exactly one/);
+    await expect(
+      resolveBinaryInput({ fileBase64: Buffer.from('x').toString('base64'), maxBytes: 100, label: 'ASR' }),
+    ).rejects.toThrow(/filename is required/);
+
+    const resolved = await resolveBinaryInput({
+      fileBase64: Buffer.from('audio-bytes').toString('base64'),
+      filename: 'clip.wav',
+      maxBytes: 100,
+      label: 'ASR',
+    });
+    expect(resolved.filename).toBe('clip.wav');
+    expect(resolved.data.toString('utf8')).toBe('audio-bytes');
+  });
+});

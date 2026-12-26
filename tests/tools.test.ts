@@ -1,0 +1,489 @@
+import { Client } from '@modelcontextprotocol/client';
+import { InMemoryTransport } from '@modelcontextprotocol/server';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DeepSeekClient, type FetchLike } from '../src/client.js';
+import type { DeepSeekConfig } from '../src/config.js';
+import { createServer } from '../src/server.js';
+
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop()!;
+    await fn();
+  }
+});
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'deepseek-mcp-tools-'));
+  cleanups.push(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+  return dir;
+}
+
+async function setupConnectedClient(
+  fetchImpl: FetchLike,
+  configOverrides: Partial<DeepSeekConfig> = {},
+) {
+  const ttsOutputDir = await makeTempDir();
+  const config: DeepSeekConfig = {
+    apiKey: 'sk-mock-key',
+    baseUrl: 'https://api.deepseek.com',
+    timeoutMs: 5_000,
+    ocrTimeoutMs: 5_000,
+    ttsTimeoutMs: 5_000,
+    asrTimeoutMs: 5_000,
+    ttsOutputDir,
+    ttsMaxInlineBytes: 64,
+    ...configOverrides,
+  };
+  const deepSeekClient = new DeepSeekClient(config, fetchImpl);
+  const server = createServer({ config, client: deepSeekClient });
+  const client = new Client({ name: 'test-client', version: '1.0.0' });
+
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  cleanups.push(async () => {
+    await client.close();
+    await server.close();
+  });
+
+  return { client, ttsOutputDir };
+}
+
+describe('DeepSeek MCP tools', () => {
+  it('lists all 7 tools with descriptions', async () => {
+    const fetchMock = vi.fn<FetchLike>();
+    const { client } = await setupConnectedClient(fetchMock);
+    const { tools } = await client.listTools();
+
+    expect(tools.map((t) => t.name).sort()).toEqual([
+      'deepseek_asr',
+      'deepseek_fetch',
+      'deepseek_get_user_balance',
+      'deepseek_list_models',
+      'deepseek_ocr',
+      'deepseek_search',
+      'deepseek_tts',
+    ]);
+    for (const tool of tools) {
+      expect(tool.description?.length).toBeGreaterThan(20);
+    }
+  });
+
+  it('calls deepseek_list_models and deepseek_get_user_balance', async () => {
+    const fetchMock = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            object: 'list',
+            data: [
+              {
+                id: 'deepseek-flash',
+                object: 'model',
+                owned_by: 'deepseek',
+                name: 'DeepSeek-V4.1-Flash',
+                context_window: 1048576,
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            is_available: true,
+            balance_infos: [
+              {
+                currency: 'USD',
+                total_balance: '10.00',
+                granted_balance: '2.00',
+                topped_up_balance: '8.00',
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      );
+
+    const { client } = await setupConnectedClient(fetchMock);
+
+    const modelsRes = await client.callTool({ name: 'deepseek_list_models', arguments: {} });
+    expect(modelsRes.isError).toBeFalsy();
+    expect(modelsRes.structuredContent).toMatchObject({
+      object: 'list',
+      data: [{ id: 'deepseek-flash' }],
+    });
+
+    const balanceRes = await client.callTool({ name: 'deepseek_get_user_balance', arguments: {} });
+    expect(balanceRes.isError).toBeFalsy();
+    expect(balanceRes.structuredContent).toMatchObject({
+      is_available: true,
+      balance_infos: [{ currency: 'USD', total_balance: '10.00' }],
+    });
+  });
+
+  it('handles deepseek_search across text, text_to_image, and image_to_image modes', async () => {
+    const dir = await makeTempDir();
+    const imgPath = path.join(dir, 'query.png');
+    await writeFile(imgPath, Buffer.from('fake-png-bytes'));
+
+    const fetchMock = vi.fn<FetchLike>().mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { type: string };
+      if (body.type === 'text') {
+        return new Response(
+          JSON.stringify({
+            type: 'text',
+            results: [
+              {
+                rerank_score: 2.5,
+                title: 'Example',
+                url: 'https://example.com',
+                snippet: 'short',
+                summary: 'long',
+                content: '',
+                site_name: 'Example',
+                site_icon: null,
+                date: '2026-06-01T08:00:00+08:00',
+                authority: 3,
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          type: body.type,
+          results: [
+            {
+              rerank_score: 2.1,
+              title: 'Poster',
+              url: 'https://example.com/poster',
+              snippet: 'poster snippet',
+              summary: 'poster summary',
+              content: [{ type: 'text', text: 'Caption' }],
+              site_name: null,
+              site_icon: null,
+              date: null,
+              authority: 2,
+              image: {
+                image_alt: 'Poster image',
+                url: 'https://example.com/img/temp',
+                thumbnail_url: 'https://example.com/img/thumb',
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    });
+
+    const { client } = await setupConnectedClient(fetchMock);
+
+    // Text search
+    const textRes = await client.callTool({
+      name: 'deepseek_search',
+      arguments: { query: 'DeepSeek site:github.com', count: 5 },
+    });
+    expect(textRes.isError).toBeFalsy();
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toMatchObject({
+      type: 'text',
+      query: 'DeepSeek site:github.com',
+      count: 5,
+      need_content: false,
+    });
+
+    // Image search from URL + region
+    const imgUrlRes = await client.callTool({
+      name: 'deepseek_search',
+      arguments: {
+        type: 'image_to_image',
+        image_url: 'https://example.com/photo.png',
+        image_region: { x_min: 0.1, y_min: 0.2, x_max: 0.8, y_max: 0.9 },
+        query: 'similar',
+      },
+    });
+    expect(imgUrlRes.isError).toBeFalsy();
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toMatchObject({
+      type: 'image_to_image',
+      image: {
+        url: 'https://example.com/photo.png',
+        region: { x_min: 0.1, y_min: 0.2, x_max: 0.8, y_max: 0.9 },
+      },
+      query: 'similar',
+    });
+
+    // Image search from local file path
+    const imgPathRes = await client.callTool({
+      name: 'deepseek_search',
+      arguments: {
+        type: 'image_to_image',
+        image_path: imgPath,
+      },
+    });
+    expect(imgPathRes.isError).toBeFalsy();
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toMatchObject({
+      type: 'image_to_image',
+      image: { base64: Buffer.from('fake-png-bytes').toString('base64') },
+    });
+
+    // Invalid combinations rejected by Zod schema
+    const badTextWithImage = await client.callTool({
+      name: 'deepseek_search',
+      arguments: { type: 'text', query: 'abc', image_url: 'https://example.com/a.png' },
+    });
+    expect(badTextWithImage.isError).toBe(true);
+
+    const badImgNoSource = await client.callTool({
+      name: 'deepseek_search',
+      arguments: { type: 'image_to_image', query: 'abc' },
+    });
+    expect(badImgNoSource.isError).toBe(true);
+
+    const badRegion = await client.callTool({
+      name: 'deepseek_search',
+      arguments: {
+        type: 'image_to_image',
+        image_url: 'https://example.com/a.png',
+        image_region: { x_min: 0.8, x_max: 0.2 },
+      },
+    });
+    expect(badRegion.isError).toBe(true);
+  });
+
+  it('handles deepseek_fetch and rejects invalid URLs', async () => {
+    const fetchMock = vi.fn<FetchLike>().mockResolvedValue(
+      new Response(JSON.stringify({ title: 'Docs', content: '# Docs\n\nHello' }), { status: 200 }),
+    );
+    const { client } = await setupConnectedClient(fetchMock);
+
+    const ok = await client.callTool({
+      name: 'deepseek_fetch',
+      arguments: { url: 'https://api-docs.deepseek.com/' },
+    });
+    expect(ok.isError).toBeFalsy();
+    expect(ok.structuredContent).toEqual({ title: 'Docs', content: '# Docs\n\nHello' });
+
+    const bad = await client.callTool({
+      name: 'deepseek_fetch',
+      arguments: { url: 'https://user:secret@example.com/' },
+    });
+    expect(bad.isError).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('handles deepseek_ocr multipart fields, leading newlines, and embedded errors', async () => {
+    const dir = await makeTempDir();
+    const docPath = path.join(dir, 'doc.pdf');
+    await writeFile(docPath, Buffer.from('%PDF-1.4'));
+
+    const fetchMock = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(
+        new Response(
+          '\n\n' +
+            JSON.stringify({
+              id: 'ocr-123',
+              object: 'ocr.result',
+              created: 1762790000,
+              purpose: 'text_recognition',
+              page_count: 1,
+              pages: [{ index: 0, text: '<｜ref｜>Title<｜/ref｜>', finish_reason: 'length' }],
+              usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+            }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          '\n' +
+            JSON.stringify({
+              error: {
+                message: 'OCR did not finish in time',
+                type: 'gateway_timeout_error',
+                param: null,
+                code: 'gateway_timeout_error',
+              },
+            }),
+          { status: 200 },
+        ),
+      );
+
+    const { client } = await setupConnectedClient(fetchMock);
+
+    const ok = await client.callTool({
+      name: 'deepseek_ocr',
+      arguments: { purpose: 'text_recognition', file_path: docPath },
+    });
+    expect(ok.isError).toBeFalsy();
+    expect(ok.structuredContent).toMatchObject({
+      id: 'ocr-123',
+      pages: [{ index: 0, text: '<｜ref｜>Title<｜/ref｜>', finish_reason: 'length' }],
+    });
+
+    // Verify ONLY "purpose" and "file" fields were sent
+    const formData = fetchMock.mock.calls[0]?.[1]?.body as FormData;
+    expect(Array.from(formData.keys()).sort()).toEqual(['file', 'purpose']);
+    expect(formData.get('purpose')).toBe('text_recognition');
+
+    // Embedded HTTP 200 error via base64 input
+    const errRes = await client.callTool({
+      name: 'deepseek_ocr',
+      arguments: {
+        purpose: 'rich_layout_recognition',
+        file_base64: Buffer.from('%PDF').toString('base64'),
+        filename: 'scan.pdf',
+      },
+    });
+    expect(errRes.isError).toBe(true);
+    expect((errRes.content as Array<{ text: string }>)[0]?.text).toContain('OCR did not finish in time');
+  });
+
+  it('handles deepseek_tts file writes, return_audio modes, limits, and stream failure cleanup', async () => {
+    const smallWav = Buffer.alloc(32, 7);
+    const largePcm = Buffer.alloc(128, 9);
+
+    const fetchMock = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(
+        new Response(smallWav, { status: 200, headers: { 'content-type': 'audio/wav' } }),
+      )
+      .mockResolvedValueOnce(
+        new Response(largePcm, { status: 200, headers: { 'content-type': 'audio/pcm' } }),
+      )
+      .mockResolvedValueOnce(
+        new Response(largePcm, { status: 200, headers: { 'content-type': 'audio/pcm' } }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array([1, 2, 3]));
+              controller.error(new Error('stream interrupted'));
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'audio/wav' } },
+        ),
+      );
+
+    const { client, ttsOutputDir } = await setupConnectedClient(fetchMock, { ttsMaxInlineBytes: 64 });
+
+    // Small WAV with return_audio: auto -> saved + inline audio included
+    const explicitPath = path.join(ttsOutputDir, 'sub', 'hello.wav');
+    const res1 = await client.callTool({
+      name: 'deepseek_tts',
+      arguments: { text: 'Hello world', voice_id: 'stella', output_path: explicitPath },
+    });
+    expect(res1.isError).toBeFalsy();
+    expect(res1.structuredContent).toMatchObject({
+      output_path: explicitPath,
+      format: 'wav',
+      mime_type: 'audio/wav',
+      byte_length: 32,
+      audio_included: true,
+    });
+    expect((await readFile(explicitPath)).equals(smallWav)).toBe(true);
+    const content1 = res1.content as Array<{ type: string; data?: string; mimeType?: string }>;
+    expect(content1.some((c) => c.type === 'audio' && c.mimeType === 'audio/wav')).toBe(true);
+
+    // Large PCM (>64B) with return_audio: auto -> saved to auto path, inline omitted
+    const res2 = await client.callTool({
+      name: 'deepseek_tts',
+      arguments: { text: 'Longer output', format: 'pcm', return_audio: 'auto' },
+    });
+    expect(res2.isError).toBeFalsy();
+    expect(res2.structuredContent).toMatchObject({
+      format: 'pcm',
+      mime_type: 'audio/pcm',
+      byte_length: 128,
+      audio_included: false,
+    });
+    const content2 = res2.content as Array<{ type: string }>;
+    expect(content2.some((c) => c.type === 'audio')).toBe(false);
+
+    // Large PCM with return_audio: always -> inline included
+    const res3 = await client.callTool({
+      name: 'deepseek_tts',
+      arguments: { text: 'Force inline', format: 'pcm', return_audio: 'always' },
+    });
+    expect(res3.isError).toBeFalsy();
+    const content3 = res3.content as Array<{ type: string; mimeType?: string }>;
+    expect(content3.some((c) => c.type === 'audio' && c.mimeType === 'audio/pcm')).toBe(true);
+
+    // Interrupted stream -> error + no target file or leftover .tmp file
+    const brokenDir = await makeTempDir();
+    const brokenPath = path.join(brokenDir, 'broken.wav');
+    const res4 = await client.callTool({
+      name: 'deepseek_tts',
+      arguments: { text: 'Cut off', output_path: brokenPath },
+    });
+    expect(res4.isError).toBe(true);
+    expect(existsSync(brokenPath)).toBe(false);
+    expect(await readdir(brokenDir)).toEqual([]);
+
+    // Exceeds 10,000 billed chars (5,001 Han chars = 10,002 billed)
+    const tooManyChars = await client.callTool({
+      name: 'deepseek_tts',
+      arguments: { text: '中'.repeat(5_001) },
+    });
+    expect(tooManyChars.isError).toBe(true);
+    expect((tooManyChars.content as Array<{ text: string }>)[0]?.text).toContain('10,000');
+  });
+
+  it('handles deepseek_asr with file_path and file_base64', async () => {
+    const dir = await makeTempDir();
+    const audioPath = path.join(dir, 'speech.wav');
+    await writeFile(audioPath, Buffer.from('RIFF-fake-wav'));
+
+    const fetchMock = vi.fn<FetchLike>().mockImplementation(async () => {
+      return new Response(
+        JSON.stringify({
+          request_id: 'req-1',
+          text: 'Hello from DeepSeek',
+          duration_ms: 1500,
+        }),
+        { status: 200 },
+      );
+    });
+
+    const { client } = await setupConnectedClient(fetchMock);
+
+    const res1 = await client.callTool({
+      name: 'deepseek_asr',
+      arguments: { file_path: audioPath },
+    });
+    expect(res1.isError).toBeFalsy();
+    expect(res1.structuredContent).toEqual({
+      request_id: 'req-1',
+      text: 'Hello from DeepSeek',
+      duration_ms: 1500,
+    });
+    const formData = fetchMock.mock.calls[0]?.[1]?.body as FormData;
+    expect(Array.from(formData.keys())).toEqual(['file']);
+
+    const res2 = await client.callTool({
+      name: 'deepseek_asr',
+      arguments: {
+        file_base64: Buffer.from('OggS-fake').toString('base64'),
+        filename: 'voice.ogg',
+      },
+    });
+    expect(res2.isError).toBeFalsy();
+
+    // Missing filename with base64 rejected
+    const bad = await client.callTool({
+      name: 'deepseek_asr',
+      arguments: { file_base64: Buffer.from('abc').toString('base64') },
+    });
+    expect(bad.isError).toBe(true);
+  });
+});

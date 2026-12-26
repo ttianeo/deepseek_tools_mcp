@@ -1,0 +1,54 @@
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+
+const DIST_ENTRY = path.resolve(import.meta.dirname, '..', 'dist', 'index.js');
+
+describe('stdio server integration', () => {
+  it('performs MCP handshake, exposes all 7 tools with schemas, and handles missing API key cleanly', async () => {
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [DIST_ENTRY],
+      env: {
+        PATH: process.env.PATH ?? '',
+      },
+      stderr: 'pipe',
+    });
+
+    const client = new Client({ name: 'integration-test', version: '1.0.0' });
+    await client.connect(transport);
+
+    try {
+      const { tools } = await client.listTools();
+      expect(tools.map((t) => t.name).sort()).toEqual([
+        'deepseek_asr',
+        'deepseek_fetch',
+        'deepseek_get_user_balance',
+        'deepseek_list_models',
+        'deepseek_ocr',
+        'deepseek_search',
+        'deepseek_tts',
+      ]);
+
+      // Confirm Zod v4 .describe() metadata survives JSON Schema conversion.
+      const searchTool = tools.find((t) => t.name === 'deepseek_search');
+      const queryProp = (searchTool?.inputSchema.properties as Record<string, { description?: string }> | undefined)?.query;
+      expect(queryProp?.description).toContain('Search query');
+
+      // Missing DEEPSEEK_API_KEY returns actionable isError without crashing server.
+      const missingKeyRes = await client.callTool({ name: 'deepseek_list_models', arguments: {} });
+      expect(missingKeyRes.isError).toBe(true);
+      expect((missingKeyRes.content as Array<{ text: string }>)[0]?.text).toContain('DEEPSEEK_API_KEY');
+
+      // Invalid arguments return isError.
+      const invalidArgsRes = await client.callTool({
+        name: 'deepseek_search',
+        arguments: { type: 'text', count: 999 },
+      });
+      expect(invalidArgsRes.isError).toBe(true);
+    } finally {
+      await client.close();
+    }
+  });
+});
