@@ -1,53 +1,62 @@
+<div align="center">
+
 # deepseek-tools-mcp
 
-A stdio Model Context Protocol (MCP) server wrapping DeepSeek APIs for model discovery, balance lookup, web and image search, web page fetching, OCR, text-to-speech (TTS), and speech-to-text (ASR).
+**A stdio Model Context Protocol (MCP) server for DeepSeek's APIs** — models, balance, web & image search, page fetch, OCR, text-to-speech, and speech-to-text.
 
-Built with TypeScript, Node.js 22+, [`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2, and Zod v4.
+![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)
+![MCP SDK](https://img.shields.io/badge/MCP_SDK-v2-000000)
+![Zod](https://img.shields.io/badge/Zod-v4-3E67B1?logo=zod&logoColor=white)
+![Transport](https://img.shields.io/badge/transport-stdio-blue)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](#license)
 
-## Tools
+[Features](#features) · [Quick Start](#quick-start) · [Client Setup](#client-setup) · [Tools](#tools) · [Configuration](#configuration) · [Development](#development)
 
-| Tool Name | Endpoint | Description | Key Limits |
-|-----------|----------|-------------|------------|
-| `deepseek_list_models` | `GET /models` | List available DeepSeek models and capability metadata. | — |
-| `deepseek_get_user_balance` | `GET /user/balance` | Check balance availability and CNY/USD breakdowns. | — |
-| `deepseek_search` | `POST /v1/tools/search` | Search web pages (`text`), images by text (`text_to_image`), or similar images (`image_to_image`). | `count`: 1–50; query: 1–10,000 chars; image: 32 MiB; body: 48 MiB; 100 QPS |
-| `deepseek_fetch` | `POST /v1/tools/fetch` | Fetch a single web page and return its title and Markdown content. | HTTP/HTTPS URL, max 8,192 chars, no credentials; 25 QPS (plus per-domain limit) |
-| `deepseek_ocr` | `POST /v1/tools/ocr` | Recognize text in PDF, Word, PowerPoint, or image files page by page. | 100 MiB, 1,000 pages, 180s total, 15 concurrent jobs |
-| `deepseek_tts` | `POST /v1/tools/tts` | Synthesize text to speech (HTTP streaming mode; writes atomically to disk and optionally returns inline MCP audio). | 10,000 billed chars (Han=2, others=1), 64 KiB body, up to 30 min audio |
-| `deepseek_asr` | `POST /v1/tools/asr` | Transcribe 16-bit PCM WAV or Ogg Opus audio files to text. | 8 MiB, 120 seconds, 50 concurrent requests |
+</div>
 
-> **Note:** For `deepseek_tts`, only the HTTP endpoint (`POST /v1/tools/tts`) is wrapped. WebSocket streaming (`wss://api.deepseek.com/v1/tools/tts`) is not included.
+---
 
-## Requirements
+## Overview
 
-- Node.js `>= 22`
-- A DeepSeek API key (`DEEPSEEK_API_KEY`)
+`deepseek-tools-mcp` exposes seven DeepSeek API endpoints as strongly typed MCP tools over `stdio`. Built on Node.js 22+'s native `fetch`, [`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2, and Zod v4, it provides JSON Schema discovery with rich field descriptions, structured outputs (`outputSchema` + `structuredContent`), and defensive validation for files, URLs, and streaming responses.
 
-## Installation & Build
+## Features
+
+- **Complete coverage of 7 DeepSeek APIs** — model discovery, account balance, web/image search, web page fetch, OCR, TTS, and ASR.
+- **Flexible binary inputs** — OCR, ASR, and image-to-image search accept either local file paths or pure standard Base64 (plus HTTP/HTTPS URLs for image search).
+- **Safe streaming TTS** — streams audio to a temporary sibling file and atomically renames it into place, preventing truncated files; optionally returns inline Base64 MCP `audio` blocks.
+- **OCR protocol awareness** — sends only `purpose` and `file` multipart fields, parses leading keep-alive newlines transparently, and detects embedded HTTP 200 `{ "error": ... }` failures.
+- **Strict pre-flight validation** — enforces URL safety (no credentials, max length), bare upload filenames, size limits, and TTS billed-character limits before making network calls.
+- **Lazy API key handling & secret redaction** — starts and serves `tools/list` without `DEEPSEEK_API_KEY`, returns actionable `isError` messages when unset, and redacts any echoed key from error output.
+- **Zero-dependency HTTP layer** — uses Node.js 22+ built-in `fetch`, `FormData`, `Blob`, and `AbortSignal.timeout`.
+
+## Quick Start
+
+### Prerequisites
+
+- **Node.js** `>= 22`
+- A **DeepSeek API key** from the [DeepSeek Platform](https://platform.deepseek.com/)
+
+### Install & Build
 
 ```bash
+git clone https://github.com/ttianeo/deepseek_tools_mcp.git
+cd deepseek_tools_mcp
 npm install
 npm run build
 ```
 
-## Configuration
+This compiles TypeScript sources from `src/` into `dist/`, with the stdio entrypoint at `dist/index.js`.
 
-| Environment Variable | Required | Default | Description |
-|----------------------|----------|---------|-------------|
-| `DEEPSEEK_API_KEY` | Yes (at tool call time) | — | Bearer API key sent to DeepSeek. Never logged or echoed in errors. |
-| `DEEPSEEK_BASE_URL` | No | `https://api.deepseek.com` | Base API URL (trailing slashes stripped). |
-| `DEEPSEEK_TIMEOUT_MS` | No | `60000` | Request timeout for models, balance, search, and fetch. |
-| `DEEPSEEK_OCR_TIMEOUT_MS` | No | `210000` | Request timeout for OCR (above DeepSeek's 180s server limit). |
-| `DEEPSEEK_TTS_TIMEOUT_MS` | No | `180000` | Request timeout for TTS HTTP streaming. |
-| `DEEPSEEK_ASR_TIMEOUT_MS` | No | `180000` | Request timeout for ASR upload and recognition. |
-| `DEEPSEEK_TTS_OUTPUT_DIR` | No | `<os.tmpdir()>/deepseek-tools-mcp-tts` | Directory used when `output_path` is omitted in `deepseek_tts`. |
-| `DEEPSEEK_TTS_MAX_INLINE_BYTES` | No | `1048576` (1 MiB) | Max byte size for including inline Base64 audio when `return_audio` is `"auto"`. |
+## Client Setup
 
-The server starts and serves `tools/list` even if `DEEPSEEK_API_KEY` is unset; invoking any tool without the key returns an `isError: true` message instructing you to configure it.
+Replace `/absolute/path/to/deepseek_tools_mcp` with your local clone path and set `DEEPSEEK_API_KEY`.
 
-## MCP Client Configuration
+<details open>
+<summary><strong>Claude Desktop / Generic MCP Client</strong></summary>
 
-Example stdio server configuration for Claude Desktop, Cursor, or other MCP-compatible clients:
+Add the server to your `claude_desktop_config.json` (or equivalent MCP client configuration):
 
 ```json
 {
@@ -63,38 +72,231 @@ Example stdio server configuration for Claude Desktop, Cursor, or other MCP-comp
 }
 ```
 
-## Tool Details & Notes
+</details>
 
-### File Inputs (`deepseek_ocr`, `deepseek_asr`, `deepseek_search`)
-- `deepseek_ocr` and `deepseek_asr` accept **exactly one** of:
-  - `file_path`: local filesystem path (validated for existence, regular file type, and max size before upload).
-  - `file_base64`: pure standard Base64 without a `data:` URI prefix, paired with a bare `filename` (no path separators).
-- `deepseek_search` with `type: "image_to_image"` accepts **exactly one** of `image_url`, `image_base64`, or `image_path`, plus an optional normalized `image_region` (`x_min`, `y_min`, `x_max`, `y_max` in `[0, 1]`).
-- Temporary `image.url` and `image.thumbnail_url` links returned by image search expire after 7 days; `image.originurl` may be omitted or unreachable.
+<details>
+<summary><strong>Cursor</strong></summary>
 
-### Search Query Operators
-When using `deepseek_search`, the `query` string supports DeepSeek's operators directly: `site:`, `-site:`, `-`, `-"..."`, `"..."`, `lang:`, `after:`, and `before:`.
+Add to `.cursor/mcp.json` (project-level) or `~/.cursor/mcp.json` (global):
 
-### OCR Protocol Handling
-- Only `purpose` and `file` multipart fields are sent (DeepSeek rejects extra fields with HTTP 400).
-- Leading keep-alive newlines before the JSON response are handled transparently.
-- Errors raised after recognition starts (returned with HTTP 200 and an `{ "error": ... }` body) are detected and surfaced as `isError: true` with retryability hints.
-- Raw `pages[].text` output (including `<｜ref｜>` and `<｜box｜>` tokens with normalized `0–1000` coordinates) is preserved unmodified.
-- Disconnecting does not cancel an in-flight OCR recognition job on the server.
+```json
+{
+  "mcpServers": {
+    "deepseek-tools": {
+      "command": "node",
+      "args": ["/absolute/path/to/deepseek_tools_mcp/dist/index.js"],
+      "env": {
+        "DEEPSEEK_API_KEY": "your-deepseek-api-key"
+      }
+    }
+  }
+}
+```
 
-### TTS Output Handling (`deepseek_tts`)
-- Synthesized audio is streamed to a temporary sibling file and atomically renamed to `output_path` (or an auto-generated file in `DEEPSEEK_TTS_OUTPUT_DIR`). Incomplete or 0-byte streams are treated as failures and temporary files are removed.
-- Inline MCP `audio` content blocks are controlled by `return_audio`:
-  - `"auto"` (default): include inline Base64 audio when `byte_length <= DEEPSEEK_TTS_MAX_INLINE_BYTES`.
-  - `"always"`: always include inline Base64 audio (use carefully for long audio).
-  - `"never"`: return only the saved file path and metadata.
+</details>
 
-## Development & Testing
+<details>
+<summary><strong>VS Code (GitHub Copilot MCP)</strong></summary>
+
+Add to `.vscode/mcp.json`:
+
+```json
+{
+  "servers": {
+    "deepseek-tools": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/absolute/path/to/deepseek_tools_mcp/dist/index.js"],
+      "env": {
+        "DEEPSEEK_API_KEY": "your-deepseek-api-key"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+> **Tip:** The server starts and responds to `tools/list` even when `DEEPSEEK_API_KEY` is unset, so MCP clients can inspect tool schemas before credentials are configured. Calling any tool without the key returns an `isError: true` message telling you to set it.
+
+## Tools
+
+| Tool | Endpoint | Mode | Key Limits |
+|------|----------|------|------------|
+| [`deepseek_list_models`](#deepseek_list_models) | `GET /models` | Read-only | — |
+| [`deepseek_get_user_balance`](#deepseek_get_user_balance) | `GET /user/balance` | Read-only | — |
+| [`deepseek_search`](#deepseek_search) | `POST /v1/tools/search` | Read-only | `count`: 1–50; query: 1–10,000 chars; image: 32 MiB; body: 48 MiB; 100 QPS |
+| [`deepseek_fetch`](#deepseek_fetch) | `POST /v1/tools/fetch` | Read-only | HTTP/HTTPS URL, max 8,192 chars, no credentials; 25 QPS (+ per-domain) |
+| [`deepseek_ocr`](#deepseek_ocr) | `POST /v1/tools/ocr` | Read-only | 100 MiB, 1,000 pages, 180s window, 15 concurrent jobs |
+| [`deepseek_tts`](#deepseek_tts) | `POST /v1/tools/tts` | Writes file | 10,000 billed chars (Han=2, others=1), 64 KiB body, up to 30 min audio |
+| [`deepseek_asr`](#deepseek_asr) | `POST /v1/tools/asr` | Read-only | 8 MiB, 120 seconds, 50 concurrent requests |
+
+> **Scope note:** For `deepseek_tts`, only the HTTP streaming endpoint (`POST /v1/tools/tts`) is wrapped. WebSocket streaming (`wss://api.deepseek.com/v1/tools/tts`) is out of scope because MCP tool calls are single request/response invocations.
+
+### Tool Reference
+
+<details>
+<summary><strong><code>deepseek_list_models</code></strong> — List available DeepSeek models</summary>
+
+Takes no parameters. Returns `{ object: "list", data: [...] }` with each model's `id`, `owned_by`, and optional metadata (`name`, `context_window`, `max_output_tokens`, `input_modalities`, `output_modalities`, `effort`, and `api_capabilities`).
+
+</details>
+
+<details>
+<summary><strong><code>deepseek_get_user_balance</code></strong> — Check account balance</summary>
+
+Takes no parameters. Returns `{ is_available, balance_infos }` with `currency` (`CNY` / `USD`), `total_balance`, `granted_balance`, and `topped_up_balance`.
+
+</details>
+
+<details>
+<summary><strong><code>deepseek_search</code></strong> — Web & image search</summary>
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `type` | `"text" \| "text_to_image" \| "image_to_image"` | `"text"` | Search mode. |
+| `query` | `string` | — | 1–10,000 Unicode chars (non-whitespace). Required for `text` and `text_to_image`; optional auxiliary text for `image_to_image`. |
+| `image_url` | `string` | — | HTTP/HTTPS query image URL (no credentials, max 8,192 chars). `image_to_image` only. |
+| `image_base64` | `string` | — | Pure standard Base64 image (no `data:` prefix, max 32 MiB decoded). `image_to_image` only. |
+| `image_path` | `string` | — | Local path to JPEG, PNG, GIF, or WebP image (max 32 MiB). `image_to_image` only. |
+| `image_region` | `{ x_min?, y_min?, x_max?, y_max? }` | Whole image | Relative crop coordinates in `[0, 1]` with `x_max > x_min` and `y_max > y_min`. `image_to_image` only. |
+| `count` | `integer` | `10` | Number of results (`1–50`). |
+| `ori_question` | `string \| null` | — | Original user question (1–10,000 chars) to improve search intent understanding. |
+| `localization` | `string` | — | Optional IP address for localized results. |
+| `need_content` | `boolean` | `false` | Return page body content (`string` for text search; interleaved text/image segment array for image search). |
+
+**Rules & notes:**
+- For `image_to_image`, provide **exactly one** of `image_url`, `image_base64`, or `image_path`.
+- Supported query operators are forwarded intact: `site:`, `-site:`, `-`, `-"..."`, `"..."`, `lang:`, `after:`, and `before:`.
+- Temporary `image.url` and `image.thumbnail_url` links expire after **7 days**; `image.originurl` may be omitted or unreachable.
+
+```json
+{
+  "type": "text",
+  "query": "DeepSeek site:github.com OR site:huggingface.co lang:en",
+  "count": 5,
+  "need_content": true
+}
+```
+
+</details>
+
+<details>
+<summary><strong><code>deepseek_fetch</code></strong> — Fetch a web page as Markdown</summary>
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `url` | `string` | Yes | HTTP/HTTPS URL with host, no username/password, max 8,192 characters. |
+
+Returns `{ title, content }` where `content` is the extracted Markdown body.
+
+</details>
+
+<details>
+<summary><strong><code>deepseek_ocr</code></strong> — Document & image OCR</summary>
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `purpose` | `"text_recognition" \| "rich_layout_recognition"` | Yes | `text_recognition` extracts text directly from Word/PPT without images and OCRs everything else; `rich_layout_recognition` OCRs every file page by page. |
+| `file_path` | `string` | One of | Local file path (PDF, DOC/DOCX, PPT/PPTX, PNG, JPEG, WebP, GIF, BMP, TIFF; max 100 MiB). |
+| `file_base64` | `string` | One of | Pure standard Base64 file contents (no `data:` prefix; max 100 MiB decoded). |
+| `filename` | `string` | With `file_base64` | Bare filename (no path separators). Optional override when using `file_path`. |
+
+**Protocol notes:**
+- Sends only `purpose` and `file` multipart fields (DeepSeek rejects extra fields with HTTP 400).
+- Transparently handles leading keep-alive newlines before the JSON response.
+- Detects post-start errors returned with HTTP 200 and an `{ "error": ... }` body, surfacing them as `isError: true` with retryability hints.
+- Preserves raw `pages[].text` output (including `<｜ref｜>` and `<｜box｜>` tokens with normalized `0–1000` coordinates) and `finish_reason` (`"stop"` or `"length"`).
+- Disconnecting does **not** cancel an in-flight OCR job on DeepSeek's server.
+
+</details>
+
+<details>
+<summary><strong><code>deepseek_tts</code></strong> — Text to speech</summary>
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `text` | `string` | *(required)* | Non-whitespace text (auto language detection; max 10,000 billed chars where Han = 2 and others = 1; JSON body max 64 KiB). |
+| `voice_id` | `"stella" \| "tide"` | `"stella"` | `"stella"` (female) or `"tide"` (male). |
+| `format` | `"wav" \| "pcm"` | `"wav"` | `"wav"` (`audio/wav`) or `"pcm"` (raw 24 kHz 16-bit signed mono PCM, `audio/pcm`). |
+| `filter_markdown` | `boolean` | `true` | Strip Markdown formatting before synthesis. |
+| `output_path` | `string` | Auto-generated | Target path on disk. Defaults to a unique file in `DEEPSEEK_TTS_OUTPUT_DIR`. |
+| `return_audio` | `"auto" \| "always" \| "never"` | `"auto"` | Controls inline Base64 MCP `audio` block (`"auto"` includes it when `byte_length <= DEEPSEEK_TTS_MAX_INLINE_BYTES`). |
+
+Synthesized audio is streamed to a temporary sibling file and atomically renamed once complete; truncated or 0-byte streams fail cleanly and remove the temp file.
+
+```json
+{
+  "text": "Hello from DeepSeek!",
+  "voice_id": "stella",
+  "format": "wav",
+  "return_audio": "auto"
+}
+```
+
+</details>
+
+<details>
+<summary><strong><code>deepseek_asr</code></strong> — Speech to text</summary>
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `file_path` | `string` | One of | Local path to 16-bit PCM WAV (8/16/22.05/24/32/44.1/48 kHz) or Ogg Opus (max 8 MiB, 120s). |
+| `file_base64` | `string` | One of | Pure standard Base64 audio contents (no `data:` prefix; max 8 MiB decoded). |
+| `filename` | `string` | With `file_base64` | Bare filename (no path separators). Optional override when using `file_path`. |
+
+Language is detected automatically. For stereo audio, only the left channel is recognized. Returns `{ request_id, text, duration_ms }`.
+
+</details>
+
+## Configuration
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `DEEPSEEK_API_KEY` | Yes (at call time) | — | Bearer API key sent in the `Authorization` header. |
+| `DEEPSEEK_BASE_URL` | No | `https://api.deepseek.com` | Base API URL (trailing slashes are stripped). |
+| `DEEPSEEK_TIMEOUT_MS` | No | `60000` | Timeout in ms for `models`, `balance`, `search`, and `fetch`. |
+| `DEEPSEEK_OCR_TIMEOUT_MS` | No | `210000` | Timeout in ms for `ocr` (above DeepSeek's 180s limit). |
+| `DEEPSEEK_TTS_TIMEOUT_MS` | No | `180000` | Timeout in ms for `tts` HTTP streaming. |
+| `DEEPSEEK_ASR_TIMEOUT_MS` | No | `180000` | Timeout in ms for `asr` upload and recognition. |
+| `DEEPSEEK_TTS_OUTPUT_DIR` | No | `<os.tmpdir()>/deepseek-tools-mcp-tts` | Directory used when `output_path` is omitted in `deepseek_tts`. |
+| `DEEPSEEK_TTS_MAX_INLINE_BYTES` | No | `1048576` (1 MiB) | Max byte threshold for inline Base64 audio when `return_audio` is `"auto"`. |
+
+## Error Handling & Security
+
+- **Actionable errors:** Parses OpenAI-compatible `{ error: { message, type, code } }` responses, classifies HTTP `408`/`429`/`5xx` (and transient OCR errors) as retryable, and surfaces clear hints for `400` (`Content Exists Risk`), `401`, `402`, `403`, `404`, and `413`.
+- **No blind auto-retries:** Avoids duplicate billing or consuming extra concurrency slots on non-trivial endpoints.
+- **Secret protection:** `DEEPSEEK_API_KEY` is never logged to stdout/stderr and is scrubbed (`[REDACTED]`) if echoed in an error response.
+- **Clean stdio stream:** Diagnostics are written exclusively to `stderr`; `stdout` is reserved for MCP protocol frames.
+- **Input hygiene:** Rejects `data:` URI prefixes on Base64 inputs, URLs containing embedded credentials, path separators in upload `filename` values, and oversized files before reading them into memory.
+
+## Project Structure
+
+```text
+deepseek_tools_mcp/
+├── src/
+│   ├── index.ts          # CLI entrypoint (serveStdio)
+│   ├── server.ts         # McpServer factory registering all 7 tools
+│   ├── config.ts         # Environment config loader & API limit constants
+│   ├── client.ts         # DeepSeekClient & DeepSeekApiError
+│   ├── types.ts          # Shared API request/response types
+│   ├── tools/            # One module per MCP tool
+│   └── utils/            # Validation, file/Base64/stream helpers, result formatters
+└── tests/
+    ├── client.test.ts            # Client, auth, error parsing, timeout tests
+    ├── validation.test.ts        # URL, filename, Base64, file & TTS char tests
+    ├── tools.test.ts             # All 7 tools over InMemoryTransport (mocked fetch)
+    └── server.integration.test.ts # Stdio handshake test against dist/index.js
+```
+
+## Development
 
 ```bash
-npm run typecheck
-npm run build
-npm test
+npm run typecheck   # Type-check without emitting
+npm run build       # Compile TypeScript to dist/
+npm test            # Run Vitest unit and integration tests
+npm run dev         # Watch mode compilation
+npm start           # Run compiled stdio server
 ```
 
 ## API References
