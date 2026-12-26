@@ -1,0 +1,316 @@
+<div align="center">
+
+# deepseek-tools-mcp
+
+**面向 DeepSeek API 的 stdio Model Context Protocol (MCP) 服务** —— 支持模型列表查询、余额查询、网页与图片搜索、网页抓取、OCR、语音合成（TTS）和语音识别（ASR）。
+
+![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)
+![MCP SDK](https://img.shields.io/badge/MCP_SDK-v2-000000)
+![Zod](https://img.shields.io/badge/Zod-v4-3E67B1?logo=zod&logoColor=white)
+![Transport](https://img.shields.io/badge/transport-stdio-blue)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
+[English](README.md) | **中文**
+
+[功能特性](#功能特性) · [快速开始](#快速开始) · [客户端配置](#客户端配置) · [工具列表](#工具列表) · [环境变量配置](#环境变量配置) · [开发与测试](#开发与测试)
+
+</div>
+
+---
+
+## 简介
+
+`deepseek-tools-mcp` 通过 `stdio` 将 7 个 DeepSeek API 接口封装为强类型的 MCP 工具。项目基于 Node.js 22+ 原生 `fetch`、[`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2 与 Zod v4 构建，提供带字段描述的 JSON Schema 自动发现、结构化输出（`outputSchema` + `structuredContent`），以及针对文件、URL 和流式响应的严格前置校验。
+
+## 功能特性
+
+- **完整覆盖 7 个 DeepSeek API** —— 模型列表、账户余额、网页与图片搜索、网页抓取、OCR、TTS 与 ASR。
+- **灵活的二进制输入** —— OCR、ASR 与以图搜图均支持本地文件路径或纯标准 Base64 输入（以图搜图额外支持 HTTP/HTTPS URL）。
+- **安全的流式 TTS** —— 先将音频流写入同级临时文件，完成后再原子重命名，避免产生截断文件；并支持按需返回内联 Base64 MCP `audio` 内容块。
+- **适配 OCR 协议细节** —— 严格仅发送 `purpose` 和 `file` 两个表单字段，透明解析响应开头的保活换行符，并识别 HTTP 200 响应体中嵌入的 `{ "error": ... }` 错误。
+- **严格的前置校验** —— 发起网络请求前即校验 URL 安全性（禁止凭据、限制长度）、纯文件名（禁止路径分隔符）、文件大小上限及 TTS 计费字符上限。
+- **延迟校验 API Key 与密钥脱敏** —— 未配置 `DEEPSEEK_API_KEY` 时服务仍可正常启动并返回 `tools/list`，实际调用时返回可操作的 `isError` 提示；报错文本会自动脱敏回显的密钥。
+- **零第三方 HTTP 依赖** —— 直接使用 Node.js 22+ 内置的 `fetch`、`FormData`、`Blob` 与 `AbortSignal.timeout`。
+
+## 快速开始
+
+### 环境要求
+
+- **Node.js** `>= 22`
+- 在 [DeepSeek 开放平台](https://platform.deepseek.com/) 获取的 **API Key**
+
+### 安装与构建
+
+```bash
+git clone https://github.com/ttianeo/deepseek_tools_mcp.git
+cd deepseek_tools_mcp
+npm install
+npm run build
+```
+
+构建后会将 `src/` 中的 TypeScript 编译到 `dist/`，stdio 入口文件为 `dist/index.js`。
+
+## 客户端配置
+
+将下方示例中的 `/absolute/path/to/deepseek_tools_mcp` 替换为你的本地克隆绝对路径，并填入 `DEEPSEEK_API_KEY`。
+
+<details open>
+<summary><strong>Claude Desktop / 通用 MCP 客户端</strong></summary>
+
+将以下配置添加到 `claude_desktop_config.json`（或对应客户端的 MCP 配置文件）：
+
+```json
+{
+  "mcpServers": {
+    "deepseek-tools": {
+      "command": "node",
+      "args": ["/absolute/path/to/deepseek_tools_mcp/dist/index.js"],
+      "env": {
+        "DEEPSEEK_API_KEY": "your-deepseek-api-key"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><strong>Cursor</strong></summary>
+
+添加到项目级 `.cursor/mcp.json` 或全局 `~/.cursor/mcp.json`：
+
+```json
+{
+  "mcpServers": {
+    "deepseek-tools": {
+      "command": "node",
+      "args": ["/absolute/path/to/deepseek_tools_mcp/dist/index.js"],
+      "env": {
+        "DEEPSEEK_API_KEY": "your-deepseek-api-key"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><strong>VS Code（GitHub Copilot MCP）</strong></summary>
+
+添加到 `.vscode/mcp.json`：
+
+```json
+{
+  "servers": {
+    "deepseek-tools": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/absolute/path/to/deepseek_tools_mcp/dist/index.js"],
+      "env": {
+        "DEEPSEEK_API_KEY": "your-deepseek-api-key"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+> **提示：** 即使尚未设置 `DEEPSEEK_API_KEY`，服务也能启动并响应 `tools/list`，便于客户端提前读取工具 Schema；在未配置密钥时调用工具会返回 `isError: true` 并提示设置该环境变量。
+
+## 工具列表
+
+| 工具名称 | 接口端点 | 模式 | 主要限制 |
+|----------|----------|------|----------|
+| [`deepseek_list_models`](#deepseek_list_models) | `GET /models` | 只读 | — |
+| [`deepseek_get_user_balance`](#deepseek_get_user_balance) | `GET /user/balance` | 只读 | — |
+| [`deepseek_search`](#deepseek_search) | `POST /v1/tools/search` | 只读 | `count`: 1–50；查询词 1–10,000 字符；图片 32 MiB；请求体 48 MiB；100 QPS |
+| [`deepseek_fetch`](#deepseek_fetch) | `POST /v1/tools/fetch` | 只读 | HTTP/HTTPS URL，最长 8,192 字符，禁止凭据；25 QPS（另有单域名限制） |
+| [`deepseek_ocr`](#deepseek_ocr) | `POST /v1/tools/ocr` | 只读 | 100 MiB、1,000 页、180s 总时长、最多 15 并发任务 |
+| [`deepseek_tts`](#deepseek_tts) | `POST /v1/tools/tts` | 写入文件 | 10,000 计费字符（中文=2，其他=1），请求体 64 KiB，最长 30 分钟音频 |
+| [`deepseek_asr`](#deepseek_asr) | `POST /v1/tools/asr` | 只读 | 8 MiB、120 秒、最多 50 并发请求 |
+
+> **范围说明：** `deepseek_tts` 目前仅封装 HTTP 流式接口（`POST /v1/tools/tts`）。由于 MCP 工具调用属于单次请求/响应模式，暂不包含 WebSocket 流式接口（`wss://api.deepseek.com/v1/tools/tts`）。
+
+### 工具详细说明
+
+<details>
+<summary><strong><code>deepseek_list_models</code></strong> —— 获取可用模型列表</summary>
+
+无需参数。返回 `{ object: "list", data: [...] }`，包含每个模型的 `id`、`owned_by` 以及可选的能力元数据（`name`、`context_window`、`max_output_tokens`、`input_modalities`、`output_modalities`、`effort`、`api_capabilities`）。
+
+</details>
+
+<details>
+<summary><strong><code>deepseek_get_user_balance</code></strong> —— 查询账户余额</summary>
+
+无需参数。返回 `{ is_available, balance_infos }`，按币种（`CNY` / `USD`）提供 `total_balance`、`granted_balance` 与 `topped_up_balance`。
+
+</details>
+
+<details>
+<summary><strong><code>deepseek_search</code></strong> —— 网页与图片搜索</summary>
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `type` | `"text" \| "text_to_image" \| "image_to_image"` | `"text"` | 搜索模式。 |
+| `query` | `string` | — | 1–10,000 Unicode 字符，不能全为空白。`text` 和 `text_to_image` 必填；`image_to_image` 可选（作为辅助检索词）。 |
+| `image_url` | `string` | — | 查询图片的 HTTP/HTTPS URL（禁止凭据，最长 8,192 字符）。仅 `image_to_image` 可用。 |
+| `image_base64` | `string` | — | 纯标准 Base64 图片（不含 `data:` 前缀，解码后不超过 32 MiB）。仅 `image_to_image` 可用。 |
+| `image_path` | `string` | — | 本地 JPEG、PNG、GIF 或 WebP 图片路径（不超过 32 MiB）。仅 `image_to_image` 可用。 |
+| `image_region` | `{ x_min?, y_min?, x_max?, y_max? }` | 整图 | 相对裁剪区域 `[0, 1]`，需满足 `x_max > x_min` 且 `y_max > y_min`。仅 `image_to_image` 可用。 |
+| `count` | `integer` | `10` | 返回结果数量（`1–50`）。 |
+| `ori_question` | `string \| null` | — | 触发搜索的用户原始问题（1–10,000 字符），用于辅助理解意图。 |
+| `localization` | `string` | — | 可选 IP 地址，用于优先返回本地化结果。 |
+| `need_content` | `boolean` | `false` | 是否返回网页正文（文本搜索为 `string`，图片搜索为图文分段数组）。 |
+
+**规则与说明：**
+- 使用 `image_to_image` 时，必须在 `image_url`、`image_base64`、`image_path` 中**且仅提供一项**。
+- 原样支持搜索运算符：`site:`、`-site:`、`-`、`-"..."`、`"..."`、`lang:`、`after:`、`before:`。
+- 图片搜索返回的临时 `image.url` 和 `image.thumbnail_url` 会在 **7 天**后过期；`image.originurl` 可能缺省或无法访问。
+
+```json
+{
+  "type": "text",
+  "query": "DeepSeek site:github.com OR site:huggingface.co lang:en",
+  "count": 5,
+  "need_content": true
+}
+```
+
+</details>
+
+<details>
+<summary><strong><code>deepseek_fetch</code></strong> —— 抓取网页并转换为 Markdown</summary>
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `url` | `string` | 是 | 含 host 的 HTTP/HTTPS URL，禁止用户名/密码，最长 8,192 字符。 |
+
+返回 `{ title, content }`，其中 `content` 为提取出的 Markdown 正文。
+
+</details>
+
+<details>
+<summary><strong><code>deepseek_ocr</code></strong> —— 文档与图片 OCR</summary>
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `purpose` | `"text_recognition" \| "rich_layout_recognition"` | 是 | `text_recognition` 对不含图片的 Word/PPT 直接提取文字、其余逐页识别；`rich_layout_recognition` 对所有文件逐页版面识别。 |
+| `file_path` | `string` | 二选一 | 本地文件路径（支持 PDF、DOC/DOCX、PPT/PPTX、PNG、JPEG、WebP、GIF、BMP、TIFF；最大 100 MiB）。 |
+| `file_base64` | `string` | 二选一 | 纯标准 Base64 文件内容（不含 `data:` 前缀，解码后最大 100 MiB）。 |
+| `filename` | `string` | 使用 `file_base64` 时必填 | 纯文件名（禁止路径分隔符）；使用 `file_path` 时可作为覆盖名。 |
+
+**协议说明：**
+- 表单仅发送 `purpose` 和 `file` 两个字段（DeepSeek 会对多余字段返回 HTTP 400）。
+- 透明处理 JSON 响应前的保活换行符。
+- 检测识别启动后以 HTTP 200 返回的 `{ "error": ... }` 错误体，并以 `isError: true` 返回且附带是否可重试提示。
+- 原样保留 `pages[].text` 输出（包括 `<｜ref｜>`、`<｜box｜>` 标签及 `0–1000` 归一化坐标）以及 `finish_reason`（`"stop"` 或 `"length"`）。
+- 客户端断开连接**不会**取消服务端已开始的 OCR 任务。
+
+</details>
+
+<details>
+<summary><strong><code>deepseek_tts</code></strong> —— 语音合成</summary>
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `text` | `string` | *（必填）* | 非空白文本（自动检测语种；最多 10,000 计费字符，中文=2、其他=1；JSON 请求体最大 64 KiB）。 |
+| `voice_id` | `"stella" \| "tide"` | `"stella"` | `"stella"`（女声）或 `"tide"`（男声）。 |
+| `format` | `"wav" \| "pcm"` | `"wav"` | `"wav"`（`audio/wav`）或 `"pcm"`（24 kHz 16 位有符号单声道原始 PCM，`audio/pcm`）。 |
+| `filter_markdown` | `boolean` | `true` | 朗读前是否过滤 Markdown 格式。 |
+| `output_path` | `string` | 自动生成 | 本地输出文件路径；未指定时写入 `DEEPSEEK_TTS_OUTPUT_DIR` 下的唯一文件。 |
+| `return_audio` | `"auto" \| "always" \| "never"` | `"auto"` | 控制是否附带内联 Base64 MCP `audio` 内容块（`"auto"` 在 `byte_length <= DEEPSEEK_TTS_MAX_INLINE_BYTES` 时附带）。 |
+
+合成音频先流式写入同级临时文件，完成后原子重命名为目标文件；中断或 0 字节流会按失败处理并自动清理临时文件。
+
+```json
+{
+  "text": "Hello from DeepSeek!",
+  "voice_id": "stella",
+  "format": "wav",
+  "return_audio": "auto"
+}
+```
+
+</details>
+
+<details>
+<summary><strong><code>deepseek_asr</code></strong> —— 语音识别</summary>
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `file_path` | `string` | 二选一 | 本地 16 位 PCM WAV（8/16/22.05/24/32/44.1/48 kHz）或 Ogg Opus 音频路径（最大 8 MiB、120 秒）。 |
+| `file_base64` | `string` | 二选一 | 纯标准 Base64 音频内容（不含 `data:` 前缀，解码后最大 8 MiB）。 |
+| `filename` | `string` | 使用 `file_base64` 时必填 | 纯文件名（禁止路径分隔符）；使用 `file_path` 时可作为覆盖名。 |
+
+语种自动检测；双声道音频仅识别左声道。返回 `{ request_id, text, duration_ms }`。
+
+</details>
+
+## 环境变量配置
+
+| 变量 | 必填 | 默认值 | 说明 |
+|------|------|--------|------|
+| `DEEPSEEK_API_KEY` | 是（调用时） | — | 在 `Authorization` 头中发送的 Bearer API Key。 |
+| `DEEPSEEK_BASE_URL` | 否 | `https://api.deepseek.com` | API 基础地址（自动去除末尾斜杠）。 |
+| `DEEPSEEK_TIMEOUT_MS` | 否 | `60000` | `models`、`balance`、`search`、`fetch` 请求超时时间（毫秒）。 |
+| `DEEPSEEK_OCR_TIMEOUT_MS` | 否 | `210000` | `ocr` 请求超时时间（毫秒，略高于服务端 180s 限制）。 |
+| `DEEPSEEK_TTS_TIMEOUT_MS` | 否 | `180000` | `tts` HTTP 流式请求超时时间（毫秒）。 |
+| `DEEPSEEK_ASR_TIMEOUT_MS` | 否 | `180000` | `asr` 上传与识别超时时间（毫秒）。 |
+| `DEEPSEEK_TTS_OUTPUT_DIR` | 否 | `<os.tmpdir()>/deepseek-tools-mcp-tts` | `deepseek_tts` 未传 `output_path` 时的默认输出目录。 |
+| `DEEPSEEK_TTS_MAX_INLINE_BYTES` | 否 | `1048576`（1 MiB） | `return_audio` 为 `"auto"` 时附带内联 Base64 音频的最大字节数。 |
+
+## 错误处理与安全性
+
+- **可操作的错误信息：** 解析 OpenAI 兼容的 `{ error: { message, type, code } }` 错误体，将 HTTP `408`/`429`/`5xx`（及瞬态 OCR 错误）标记为可重试，并对 `400`（`Content Exists Risk`）、`401`、`402`、`403`、`404`、`413` 给出明确处理建议。
+- **不盲目自动重试：** 避免在计费或受并发配额限制的接口上产生重复计费或占满并发槽位。
+- **密钥保护：** `DEEPSEEK_API_KEY` 永不打印到 stdout/stderr，若上游错误响应意外回显密钥也会被替换为 `[REDACTED]`。
+- **纯净 stdio 通道：** 诊断日志仅输出到 `stderr`，`stdout` 严格保留给 MCP 协议帧。
+- **输入校验：** 在读入内存或发起请求前拒绝带 `data:` 前缀的 Base64、包含凭据的 URL、含路径分隔符的上传 `filename` 以及超限文件。
+
+## 项目结构
+
+```text
+deepseek_tools_mcp/
+├── src/
+│   ├── index.ts          # CLI 入口（serveStdio）
+│   ├── server.ts         # 注册全部 7 个工具的 McpServer 工厂
+│   ├── config.ts         # 环境变量加载与接口限制常量
+│   ├── client.ts         # DeepSeekClient 与 DeepSeekApiError
+│   ├── types.ts          # 共享请求/响应 TypeScript 类型
+│   ├── tools/            # 每个 MCP 工具对应一个模块
+│   └── utils/            # 校验、文件/Base64/流处理、结果格式化
+└── tests/
+    ├── client.test.ts            # 客户端、鉴权、错误解析与超时测试
+    ├── validation.test.ts        # URL、文件名、Base64、文件与 TTS 字符测试
+    ├── tools.test.ts             # 基于 InMemoryTransport + mock fetch 的 7 工具测试
+    └── server.integration.test.ts # 针对 dist/index.js 的真实 stdio 握手测试
+```
+
+## 开发与测试
+
+```bash
+npm run typecheck   # 仅类型检查，不生成构建产物
+npm run build       # 编译 TypeScript 到 dist/
+npm test            # 运行 Vitest 单元与集成测试
+npm run dev         # 监听模式编译
+npm start           # 启动编译后的 stdio 服务
+```
+
+## API 参考文档
+
+- [获取模型列表](https://api-docs.deepseek.com/zh-cn/api/list-models/)
+- [查询余额](https://api-docs.deepseek.com/zh-cn/api/get-user-balance/)
+- [网页搜索](https://api-docs.deepseek.com/zh-cn/api/search/)
+- [网页抓取](https://api-docs.deepseek.com/zh-cn/api/fetch/)
+- [OCR](https://api-docs.deepseek.com/zh-cn/api/ocr/)
+- [语音合成](https://api-docs.deepseek.com/zh-cn/api/tts/)
+- [语音识别](https://api-docs.deepseek.com/zh-cn/api/asr/)
+
+## 许可证
+
+本项目采用 **MIT + No Capture License (MITNC-1.1)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.1`），属于 **source-available** 协议（非 OSI Open Source）。完整条款见 [LICENSE](LICENSE)。

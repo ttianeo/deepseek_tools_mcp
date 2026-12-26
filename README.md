@@ -9,7 +9,9 @@
 ![MCP SDK](https://img.shields.io/badge/MCP_SDK-v2-000000)
 ![Zod](https://img.shields.io/badge/Zod-v4-3E67B1?logo=zod&logoColor=white)
 ![Transport](https://img.shields.io/badge/transport-stdio-blue)
-[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](#license)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
+**English** | [中文](README_zh.md)
 
 [Features](#features) · [Quick Start](#quick-start) · [Client Setup](#client-setup) · [Tools](#tools) · [Configuration](#configuration) · [Development](#development)
 
