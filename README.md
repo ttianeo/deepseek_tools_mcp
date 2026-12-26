@@ -311,4 +311,4 @@ npm start           # Run compiled stdio server
 
 ## License
 
-MIT
+Licensed under the **MIT + No Capture License (MITNC-1.1)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`), a **source-available** license (not OSI Open Source). See [LICENSE](LICENSE) for full terms.
