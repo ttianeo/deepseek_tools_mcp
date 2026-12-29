@@ -183,3 +183,32 @@ export interface AsrResponse {
   duration_ms: number;
   [key: string]: unknown;
 }
+
+export type FilePurpose = 'user_data' | 'text_recognition' | 'rich_layout_recognition';
+
+export interface FileObject {
+  id: string;
+  object: string;
+  bytes: number;
+  created_at: number;
+  filename: string;
+  purpose: FilePurpose | string;
+  expires_at?: number;
+  [key: string]: unknown;
+}
+
+export interface FileListResponse {
+  object: string;
+  data: FileObject[];
+  first_id?: string | null;
+  last_id?: string | null;
+  has_more: boolean;
+  [key: string]: unknown;
+}
+
+export interface FileDeleteResponse {
+  id: string;
+  object: string;
+  deleted: boolean;
+  [key: string]: unknown;
+}

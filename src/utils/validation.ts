@@ -74,6 +74,25 @@ export function countTtsBilledChars(text: string): number {
   return count;
 }
 
+/**
+ * Validate a DeepSeek file identifier before interpolating it into a URL path.
+ */
+export function validateFileId(rawFileId: string): string {
+  const trimmed = rawFileId.trim();
+  if (trimmed.length === 0) {
+    throw new ValidationError('Invalid file_id: must not be empty.');
+  }
+  if (trimmed === '.' || trimmed === '..') {
+    throw new ValidationError('Invalid file_id: cannot be "." or "..".');
+  }
+  if (/[\/\\\0?#\s]/.test(trimmed)) {
+    throw new ValidationError(
+      'Invalid file_id: must not contain whitespace, path separators, or URL delimiters.',
+    );
+  }
+  return trimmed;
+}
+
 export function isNonWhitespace(value: string): boolean {
   return value.trim().length > 0;
 }

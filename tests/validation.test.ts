@@ -3,7 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { decodeBase64Strict, readLocalFileWithLimit, resolveBinaryInput } from '../src/utils/files.js';
-import { countTtsBilledChars, sanitizeFilename, validateHttpUrl } from '../src/utils/validation.js';
+import {
+  countTtsBilledChars,
+  sanitizeFilename,
+  validateFileId,
+  validateHttpUrl,
+} from '../src/utils/validation.js';
 
 const tempDirs: string[] = [];
 
@@ -111,5 +116,19 @@ describe('readLocalFileWithLimit and resolveBinaryInput', () => {
     });
     expect(resolved.filename).toBe('clip.wav');
     expect(resolved.data.toString('utf8')).toBe('audio-bytes');
+  });
+});
+
+describe('validateFileId', () => {
+  it('accepts valid file IDs and rejects empty, traversal, whitespace, or delimiter characters', () => {
+    expect(validateFileId('file-api-0a1b2c3d')).toBe('file-api-0a1b2c3d');
+    expect(validateFileId('  file-api-123  ')).toBe('file-api-123');
+    expect(() => validateFileId('')).toThrow(/empty/);
+    expect(() => validateFileId('.')).toThrow();
+    expect(() => validateFileId('..')).toThrow();
+    expect(() => validateFileId('file/123')).toThrow(/delimiters/);
+    expect(() => validateFileId('file?x=1')).toThrow(/delimiters/);
+    expect(() => validateFileId('file#frag')).toThrow(/delimiters/);
+    expect(() => validateFileId('file 123')).toThrow(/delimiters/);
   });
 });

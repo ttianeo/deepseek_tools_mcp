@@ -10,6 +10,7 @@ function makeConfig(overrides: Partial<DeepSeekConfig> = {}): DeepSeekConfig {
     ocrTimeoutMs: 5_000,
     ttsTimeoutMs: 5_000,
     asrTimeoutMs: 5_000,
+    filesTimeoutMs: 5_000,
     ttsOutputDir: '/tmp/deepseek-tts-test',
     ttsMaxInlineBytes: 1_024,
     ...overrides,
@@ -26,6 +27,7 @@ describe('loadConfig', () => {
     expect(cfg.baseUrl).toBe('https://example.com/deepseek');
     expect(cfg.timeoutMs).toBe(60_000);
     expect(cfg.ocrTimeoutMs).toBe(210_000);
+    expect(cfg.filesTimeoutMs).toBe(210_000);
     expect(cfg.ttsMaxInlineBytes).toBe(1_048_576);
   });
 

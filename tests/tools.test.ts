@@ -38,6 +38,7 @@ async function setupConnectedClient(
     ocrTimeoutMs: 5_000,
     ttsTimeoutMs: 5_000,
     asrTimeoutMs: 5_000,
+    filesTimeoutMs: 5_000,
     ttsOutputDir,
     ttsMaxInlineBytes: 64,
     ...configOverrides,
@@ -58,17 +59,21 @@ async function setupConnectedClient(
 }
 
 describe('DeepSeek MCP tools', () => {
-  it('lists all 7 tools with descriptions', async () => {
+  it('lists all 11 tools with descriptions', async () => {
     const fetchMock = vi.fn<FetchLike>();
     const { client } = await setupConnectedClient(fetchMock);
     const { tools } = await client.listTools();
 
     expect(tools.map((t) => t.name).sort()).toEqual([
       'deepseek_asr',
+      'deepseek_create_file',
+      'deepseek_delete_file',
       'deepseek_fetch',
       'deepseek_get_user_balance',
+      'deepseek_list_files',
       'deepseek_list_models',
       'deepseek_ocr',
+      'deepseek_retrieve_file',
       'deepseek_search',
       'deepseek_tts',
     ]);
@@ -485,5 +490,243 @@ describe('DeepSeek MCP tools', () => {
       arguments: { file_base64: Buffer.from('abc').toString('base64') },
     });
     expect(bad.isError).toBe(true);
+  });
+
+  it('handles deepseek_create_file with purpose ordering, expiration, and validation', async () => {
+    const dir = await makeTempDir();
+    const docPath = path.join(dir, 'report.pdf');
+    await writeFile(docPath, Buffer.from('%PDF-1.4'));
+
+    const fetchMock = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'file-api-doc-1',
+            object: 'file',
+            bytes: 8,
+            created_at: 1762790000,
+            filename: 'report.pdf',
+            purpose: 'text_recognition',
+            expires_at: 1762793600,
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'file-api-img-1',
+            object: 'file',
+            bytes: 4,
+            created_at: 1762790001,
+            filename: 'photo.png',
+            purpose: 'user_data',
+          }),
+          { status: 200 },
+        ),
+      );
+
+    const { client } = await setupConnectedClient(fetchMock);
+
+    // Local file path with expiration -> verify "purpose" appears BEFORE "file"
+    const res1 = await client.callTool({
+      name: 'deepseek_create_file',
+      arguments: {
+        purpose: 'text_recognition',
+        file_path: docPath,
+        expires_after_seconds: 3_600,
+      },
+    });
+    expect(res1.isError).toBeFalsy();
+    expect(res1.structuredContent).toMatchObject({
+      id: 'file-api-doc-1',
+      purpose: 'text_recognition',
+      expires_at: 1762793600,
+    });
+    const form1 = fetchMock.mock.calls[0]?.[1]?.body as FormData;
+    expect(Array.from(form1.keys())).toEqual([
+      'purpose',
+      'expires_after[anchor]',
+      'expires_after[seconds]',
+      'file',
+    ]);
+    expect(form1.get('expires_after[anchor]')).toBe('created_at');
+    expect(form1.get('expires_after[seconds]')).toBe('3600');
+
+    // Base64 upload without expiration
+    const res2 = await client.callTool({
+      name: 'deepseek_create_file',
+      arguments: {
+        purpose: 'user_data',
+        file_base64: Buffer.from('PNG!').toString('base64'),
+        filename: 'photo.png',
+      },
+    });
+    expect(res2.isError).toBeFalsy();
+    const form2 = fetchMock.mock.calls[1]?.[1]?.body as FormData;
+    expect(Array.from(form2.keys())).toEqual(['purpose', 'file']);
+
+    // Filename exceeding 512 UTF-8 bytes
+    const tooLongName = await client.callTool({
+      name: 'deepseek_create_file',
+      arguments: {
+        purpose: 'user_data',
+        file_base64: Buffer.from('abc').toString('base64'),
+        filename: `${'a'.repeat(513)}.txt`,
+      },
+    });
+    expect(tooLongName.isError).toBe(true);
+    expect((tooLongName.content as Array<{ text: string }>)[0]?.text).toContain('512');
+
+    // Out-of-range expiration rejected by schema
+    const badExpiry = await client.callTool({
+      name: 'deepseek_create_file',
+      arguments: {
+        purpose: 'user_data',
+        file_base64: Buffer.from('abc').toString('base64'),
+        filename: 'a.txt',
+        expires_after_seconds: 100,
+      },
+    });
+    expect(badExpiry.isError).toBe(true);
+  });
+
+  it('handles deepseek_list_files, deepseek_retrieve_file, and deepseek_delete_file', async () => {
+    const fetchMock = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            object: 'list',
+            data: [
+              {
+                id: 'file-api-1',
+                object: 'file',
+                bytes: 100,
+                created_at: 1700000000,
+                filename: 'img.jpg',
+                purpose: 'user_data',
+              },
+            ],
+            first_id: 'file-api-1',
+            last_id: 'file-api-1',
+            has_more: false,
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            object: 'list',
+            data: [],
+            first_id: null,
+            last_id: null,
+            has_more: false,
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'file-api-1',
+            object: 'file',
+            bytes: 100,
+            created_at: 1700000000,
+            filename: 'img.jpg',
+            purpose: 'user_data',
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'file-api-1',
+            object: 'file',
+            deleted: true,
+          }),
+          { status: 200 },
+        ),
+      );
+
+    const { client } = await setupConnectedClient(fetchMock);
+
+    // List with filters & pagination
+    const listRes = await client.callTool({
+      name: 'deepseek_list_files',
+      arguments: {
+        after: 'file-api-0',
+        limit: 20,
+        order: 'desc',
+        purpose: 'user_data',
+      },
+    });
+    expect(listRes.isError).toBeFalsy();
+    expect(listRes.structuredContent).toMatchObject({
+      object: 'list',
+      has_more: false,
+      data: [{ id: 'file-api-1' }],
+    });
+    const listUrl = new URL(String(fetchMock.mock.calls[0]?.[0]));
+    expect(listUrl.pathname).toBe('/files');
+    expect(listUrl.searchParams.get('after')).toBe('file-api-0');
+    expect(listUrl.searchParams.get('limit')).toBe('20');
+    expect(listUrl.searchParams.get('order')).toBe('desc');
+    expect(listUrl.searchParams.get('purpose')).toBe('user_data');
+
+    // Empty list with null cursor fields
+    const emptyRes = await client.callTool({
+      name: 'deepseek_list_files',
+      arguments: {},
+    });
+    expect(emptyRes.isError).toBeFalsy();
+    expect(emptyRes.structuredContent).toMatchObject({
+      object: 'list',
+      data: [],
+      first_id: null,
+      last_id: null,
+      has_more: false,
+    });
+
+    // Retrieve file
+    const retrieveRes = await client.callTool({
+      name: 'deepseek_retrieve_file',
+      arguments: { file_id: 'file-api-1' },
+    });
+    expect(retrieveRes.isError).toBeFalsy();
+    expect(retrieveRes.structuredContent).toMatchObject({ id: 'file-api-1', filename: 'img.jpg' });
+    expect(fetchMock.mock.calls[2]?.[0]).toBe('https://api.deepseek.com/files/file-api-1');
+    expect(fetchMock.mock.calls[2]?.[1]?.method).toBe('GET');
+
+    // Delete file
+    const deleteRes = await client.callTool({
+      name: 'deepseek_delete_file',
+      arguments: { file_id: 'file-api-1' },
+    });
+    expect(deleteRes.isError).toBeFalsy();
+    expect(deleteRes.structuredContent).toEqual({
+      id: 'file-api-1',
+      object: 'file',
+      deleted: true,
+    });
+    expect(fetchMock.mock.calls[3]?.[0]).toBe('https://api.deepseek.com/files/file-api-1');
+    expect(fetchMock.mock.calls[3]?.[1]?.method).toBe('DELETE');
+
+    // Invalid file IDs rejected before network call
+    const badRetrieve = await client.callTool({
+      name: 'deepseek_retrieve_file',
+      arguments: { file_id: '../models' },
+    });
+    expect(badRetrieve.isError).toBe(true);
+
+    const badDelete = await client.callTool({
+      name: 'deepseek_delete_file',
+      arguments: { file_id: 'file-api-1?force=true' },
+    });
+    expect(badDelete.isError).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 });
