@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 const DIST_ENTRY = path.resolve(import.meta.dirname, '..', 'dist', 'index.js');
 
 describe('stdio server integration', () => {
-  it('performs MCP handshake, exposes all 11 tools with schemas, and handles missing API key cleanly', async () => {
+  it('performs MCP handshake, exposes all 15 tools with schemas, and handles missing API key cleanly', async () => {
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [DIST_ENTRY],
@@ -23,7 +23,11 @@ describe('stdio server integration', () => {
       const { tools } = await client.listTools();
       expect(tools.map((t) => t.name).sort()).toEqual([
         'deepseek_asr',
+        'deepseek_create_chat_completion',
+        'deepseek_create_completion',
         'deepseek_create_file',
+        'deepseek_create_message',
+        'deepseek_create_response',
         'deepseek_delete_file',
         'deepseek_fetch',
         'deepseek_get_user_balance',
@@ -39,6 +43,10 @@ describe('stdio server integration', () => {
       const searchTool = tools.find((t) => t.name === 'deepseek_search');
       const queryProp = (searchTool?.inputSchema.properties as Record<string, { description?: string }> | undefined)?.query;
       expect(queryProp?.description).toContain('Search query');
+
+      const chatTool = tools.find((t) => t.name === 'deepseek_create_chat_completion');
+      const modelProp = (chatTool?.inputSchema.properties as Record<string, { description?: string }> | undefined)?.model;
+      expect(modelProp?.description).toContain('deepseek-flash');
 
       // Missing DEEPSEEK_API_KEY returns actionable isError without crashing server.
       const missingKeyRes = await client.callTool({ name: 'deepseek_list_models', arguments: {} });

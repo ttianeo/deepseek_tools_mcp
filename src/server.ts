@@ -5,7 +5,11 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { DeepSeekClient } from './client.js';
 import { loadConfig, type DeepSeekConfig } from './config.js';
 import { registerAsrTool } from './tools/asr.js';
+import { registerCreateChatCompletionTool } from './tools/create-chat-completion.js';
+import { registerCreateCompletionTool } from './tools/create-completion.js';
 import { registerCreateFileTool } from './tools/create-file.js';
+import { registerCreateMessageTool } from './tools/create-message.js';
+import { registerCreateResponseTool } from './tools/create-response.js';
 import { registerDeleteFileTool } from './tools/delete-file.js';
 import { registerFetchTool } from './tools/fetch.js';
 import { registerGetBalanceTool } from './tools/get-balance.js';
@@ -33,6 +37,10 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     version: SERVER_VERSION,
   });
 
+  registerCreateChatCompletionTool(server, client);
+  registerCreateResponseTool(server, client);
+  registerCreateMessageTool(server, client);
+  registerCreateCompletionTool(server, client);
   registerListModelsTool(server, client);
   registerGetBalanceTool(server, client);
   registerCreateFileTool(server, client);

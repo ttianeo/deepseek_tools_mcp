@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-import { MAX_URL_LENGTH } from '../config.js';
+import {
+  MAX_FUNCTION_NAME_LENGTH,
+  MAX_STOP_SEQUENCES,
+  MAX_STOP_SEQUENCE_BYTES,
+  MAX_URL_LENGTH,
+} from '../config.js';
 
 export class ValidationError extends Error {
   constructor(message: string) {
@@ -95,4 +100,87 @@ export function validateFileId(rawFileId: string): string {
 
 export function isNonWhitespace(value: string): boolean {
   return value.trim().length > 0;
+}
+
+export const FUNCTION_NAME_REGEX = /^[a-zA-Z0-9_-]+$/;
+
+/**
+ * Validate that a string does not exceed a UTF-8 byte length limit.
+ */
+export function validateUtf8MaxBytes(value: string, maxBytes: number, label: string): string {
+  const bytes = Buffer.byteLength(value, 'utf8');
+  if (bytes > maxBytes) {
+    throw new ValidationError(
+      `Invalid ${label}: UTF-8 byte length (${bytes}) exceeds maximum of ${maxBytes} bytes.`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Validate a function/tool name against DeepSeek's identifier rules.
+ */
+export function validateFunctionName(name: string, label = 'name'): string {
+  if (name.length === 0) {
+    throw new ValidationError(`Invalid ${label}: must not be empty.`);
+  }
+  if (name.length > MAX_FUNCTION_NAME_LENGTH) {
+    throw new ValidationError(
+      `Invalid ${label}: length (${name.length}) exceeds maximum of ${MAX_FUNCTION_NAME_LENGTH} characters.`,
+    );
+  }
+  if (!FUNCTION_NAME_REGEX.test(name)) {
+    throw new ValidationError(
+      `Invalid ${label}: must match ${FUNCTION_NAME_REGEX.source}.`,
+    );
+  }
+  return name;
+}
+
+/**
+ * Validate stop / stop_sequences values (1-16 non-empty strings, each <= 512 UTF-8 bytes).
+ */
+export function validateStopSequences(
+  stop: string | string[],
+  label = 'stop',
+): string | string[] {
+  const items = Array.isArray(stop) ? stop : [stop];
+  if (items.length === 0) {
+    throw new ValidationError(`Invalid ${label}: must contain at least 1 stop sequence.`);
+  }
+  if (items.length > MAX_STOP_SEQUENCES) {
+    throw new ValidationError(
+      `Invalid ${label}: count (${items.length}) exceeds maximum of ${MAX_STOP_SEQUENCES} sequences.`,
+    );
+  }
+  for (let i = 0; i < items.length; i += 1) {
+    const seq = items[i]!;
+    if (seq.length === 0) {
+      throw new ValidationError(`Invalid ${label}[${i}]: stop sequence must not be empty.`);
+    }
+    validateUtf8MaxBytes(seq, MAX_STOP_SEQUENCE_BYTES, `${label}[${i}]`);
+  }
+  return stop;
+}
+
+const IMAGE_DATA_URL_REGEX = /^data:image\/(jpeg|png|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+
+/**
+ * Validate an image reference that may be either an HTTP/HTTPS URL (max 8,192 chars, no credentials)
+ * or a base64-encoded image data URL (JPEG, PNG, GIF, WebP).
+ */
+export function validateImageUrlOrDataUrl(rawUrl: string, label = 'image_url'): string {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0) {
+    throw new ValidationError(`Invalid ${label}: must not be empty.`);
+  }
+  if (trimmed.startsWith('data:')) {
+    if (!IMAGE_DATA_URL_REGEX.test(trimmed)) {
+      throw new ValidationError(
+        `Invalid ${label}: data URL must be base64-encoded JPEG, PNG, GIF, or WebP (e.g. data:image/jpeg;base64,...).`,
+      );
+    }
+    return trimmed;
+  }
+  return validateHttpUrl(trimmed, label);
 }

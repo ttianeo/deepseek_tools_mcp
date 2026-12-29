@@ -11,6 +11,7 @@ function makeConfig(overrides: Partial<DeepSeekConfig> = {}): DeepSeekConfig {
     ttsTimeoutMs: 5_000,
     asrTimeoutMs: 5_000,
     filesTimeoutMs: 5_000,
+    inferenceTimeoutMs: 5_000,
     ttsOutputDir: '/tmp/deepseek-tts-test',
     ttsMaxInlineBytes: 1_024,
     ...overrides,
@@ -28,11 +29,13 @@ describe('loadConfig', () => {
     expect(cfg.timeoutMs).toBe(60_000);
     expect(cfg.ocrTimeoutMs).toBe(210_000);
     expect(cfg.filesTimeoutMs).toBe(210_000);
+    expect(cfg.inferenceTimeoutMs).toBe(300_000);
     expect(cfg.ttsMaxInlineBytes).toBe(1_048_576);
   });
 
   it('rejects invalid numeric or URL environment variables', () => {
     expect(() => loadConfig({ DEEPSEEK_TIMEOUT_MS: '0' })).toThrow(/DEEPSEEK_TIMEOUT_MS/);
+    expect(() => loadConfig({ DEEPSEEK_INFERENCE_TIMEOUT_MS: '0' })).toThrow(/DEEPSEEK_INFERENCE_TIMEOUT_MS/);
     expect(() => loadConfig({ DEEPSEEK_TTS_MAX_INLINE_BYTES: '-1' })).toThrow(/DEEPSEEK_TTS_MAX_INLINE_BYTES/);
     expect(() => loadConfig({ DEEPSEEK_BASE_URL: 'ftp://example.com' })).toThrow(/DEEPSEEK_BASE_URL/);
   });
@@ -185,5 +188,23 @@ describe('DeepSeekClient', () => {
       retryable: true,
       message: expect.stringContaining('timed out after 25ms'),
     });
+  });
+
+  it('forwards custom headers in requestJson without allowing Authorization override', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    );
+    const client = new DeepSeekClient(makeConfig(), fetchMock);
+    await client.requestJson('/anthropic/v1/messages', {
+      method: 'POST',
+      body: { model: 'deepseek-flash', messages: [] },
+      headers: {
+        'anthropic-beta': 'files-api-2025-04-14',
+        Authorization: 'Bearer attacker-key',
+      },
+    });
+    const headers = fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>;
+    expect(headers['anthropic-beta']).toBe('files-api-2025-04-14');
+    expect(headers.Authorization).toBe('Bearer sk-test-secret-value');
   });
 });

@@ -212,3 +212,151 @@ export interface FileDeleteResponse {
   deleted: boolean;
   [key: string]: unknown;
 }
+
+export interface ServerToolUseCounts {
+  tool_search?: number;
+  tool_fetch?: number;
+  tool_image_search?: number;
+  web_search_requests?: number;
+  web_fetch_requests?: number;
+  [key: string]: unknown;
+}
+
+export interface ChatCompletionUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  prompt_tokens_details?: {
+    cached_tokens?: number;
+    [key: string]: unknown;
+  };
+  prompt_cache_hit_tokens?: number;
+  prompt_cache_miss_tokens?: number;
+  completion_tokens_details?: {
+    reasoning_tokens?: number;
+    safety_tokens?: number;
+    [key: string]: unknown;
+  };
+  server_tool_use?: ServerToolUseCounts;
+  [key: string]: unknown;
+}
+
+export interface ChatCompletionToolCall {
+  id: string;
+  type: 'function' | string;
+  function: {
+    name: string;
+    arguments: string;
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
+}
+
+export interface ChatCompletionResponseMessage {
+  role: 'assistant' | string;
+  content: string | null;
+  reasoning_content?: string | null;
+  tool_calls?: ChatCompletionToolCall[];
+  annotations?: Array<Record<string, unknown>>;
+  server_tool_calls?: Array<Record<string, unknown>>;
+  title?: string;
+  refusal?: string;
+  [key: string]: unknown;
+}
+
+export interface ChatCompletionChoice {
+  index: number;
+  finish_reason: string | null;
+  message: ChatCompletionResponseMessage;
+  logprobs?: Record<string, unknown> | null;
+  [key: string]: unknown;
+}
+
+export interface ChatCompletionResponse {
+  id: string;
+  object: string;
+  created: number;
+  model: string;
+  system_fingerprint?: string;
+  choices: ChatCompletionChoice[];
+  usage?: ChatCompletionUsage;
+  [key: string]: unknown;
+}
+
+export interface ResponsesUsage {
+  input_tokens: number;
+  input_tokens_details?: {
+    cached_tokens?: number;
+    [key: string]: unknown;
+  };
+  output_tokens: number;
+  output_tokens_details?: {
+    reasoning_tokens?: number;
+    safety_tokens?: number;
+    [key: string]: unknown;
+  };
+  total_tokens: number;
+  server_tool_use?: ServerToolUseCounts;
+  [key: string]: unknown;
+}
+
+export interface ResponseApiResponse {
+  id: string;
+  object: string;
+  created_at: number;
+  status: string;
+  error?: Record<string, unknown> | null;
+  incomplete_details?: Record<string, unknown> | null;
+  model: string;
+  output: Array<Record<string, unknown>>;
+  title?: string;
+  usage?: ResponsesUsage | null;
+  [key: string]: unknown;
+}
+
+export interface AnthropicUsage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_creation_input_tokens?: number;
+  cache_read_input_tokens?: number;
+  output_tokens_details?: {
+    safety_tokens?: number;
+    [key: string]: unknown;
+  };
+  server_tool_use?: ServerToolUseCounts;
+  service_tier?: string;
+  [key: string]: unknown;
+}
+
+export interface AnthropicMessageResponse {
+  id: string;
+  type: string;
+  role: string;
+  model: string;
+  content: Array<Record<string, unknown>>;
+  stop_reason: string | null;
+  stop_sequence?: string | null;
+  stop_details?: Record<string, unknown> | null;
+  title?: string;
+  usage?: AnthropicUsage;
+  [key: string]: unknown;
+}
+
+export interface FimCompletionChoice {
+  text: string;
+  index: number;
+  logprobs: Record<string, unknown> | null;
+  finish_reason: string | null;
+  [key: string]: unknown;
+}
+
+export interface FimCompletionResponse {
+  id: string;
+  object: string;
+  created: number;
+  model: string;
+  system_fingerprint?: string;
+  choices: FimCompletionChoice[];
+  usage?: ChatCompletionUsage;
+  [key: string]: unknown;
+}
