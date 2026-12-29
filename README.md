@@ -4,6 +4,7 @@
 
 **A stdio Model Context Protocol (MCP) server for DeepSeek's APIs** — chat completions, responses, messages, FIM completions, models, balance, files, web & image search, page fetch, OCR, text-to-speech, and speech-to-text.
 
+[![npm](https://img.shields.io/npm/v/%40tianeo%2Fdeepseek-tools-mcp)](https://www.npmjs.com/package/@tianeo/deepseek-tools-mcp)
 ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)
 ![MCP SDK](https://img.shields.io/badge/MCP_SDK-v2-000000)
@@ -39,10 +40,9 @@
 ### Prerequisites
 
 - **Node.js** `>= 22` (with `npm`)
-- **Git** (used by `npx` to fetch the repository)
 - A **DeepSeek API key** from the [DeepSeek Platform](https://platform.deepseek.com/)
 
-No manual clone or build is required — `npx` fetches the repository from GitHub and builds it automatically via the `prepare` script.
+No manual clone or build is required — `npx` downloads the prebuilt package directly from npm.
 
 ## Client Setup
 
@@ -58,7 +58,7 @@ Add the server to your MCP client configuration file:
   "mcpServers": {
     "deepseek-tools": {
       "command": "npx",
-      "args": ["-y", "github:ttianeo/deepseek_tools_mcp"],
+      "args": ["-y", "@tianeo/deepseek-tools-mcp"],
       "env": {
         "DEEPSEEK_API_KEY": "your-deepseek-api-key"
       }
@@ -79,7 +79,7 @@ Add to `.cursor/mcp.json` (project-level) or `~/.cursor/mcp.json` (global):
   "mcpServers": {
     "deepseek-tools": {
       "command": "npx",
-      "args": ["-y", "github:ttianeo/deepseek_tools_mcp"],
+      "args": ["-y", "@tianeo/deepseek-tools-mcp"],
       "env": {
         "DEEPSEEK_API_KEY": "your-deepseek-api-key"
       }
@@ -101,7 +101,7 @@ Add to `.vscode/mcp.json`:
     "deepseek-tools": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "github:ttianeo/deepseek_tools_mcp"],
+      "args": ["-y", "@tianeo/deepseek-tools-mcp"],
       "env": {
         "DEEPSEEK_API_KEY": "your-deepseek-api-key"
       }
@@ -112,9 +112,9 @@ Add to `.vscode/mcp.json`:
 
 </details>
 
-> **Tip:** To pin a specific branch, tag, or commit, append `#<ref>` (for example, `"github:ttianeo/deepseek_tools_mcp#main"`).
+> **Tip:** To pin a specific version, append `@<version>` (for example, `"@tianeo/deepseek-tools-mcp@0.1.0"`).
 >
-> **npm 12+ note:** Starting with npm 12, `allow-git` defaults to `none`. If `npx` fails with `EALLOWGIT`, add `"--allow-git=all"` to `args` (i.e. `["-y", "--allow-git=all", "github:ttianeo/deepseek_tools_mcp"]`) or run `npm config set allow-git all` once.
+> **Tip:** You can also install globally with `npm install -g @tianeo/deepseek-tools-mcp` and set `"command": "deepseek-tools-mcp"` (no `args` needed).
 >
 > **Tip:** The server starts and responds to `tools/list` even when `DEEPSEEK_API_KEY` is unset, so MCP clients can inspect tool schemas before credentials are configured. Calling any tool without the key returns an `isError: true` message telling you to set it.
 
@@ -396,7 +396,9 @@ Language is detected automatically. For stereo audio, only the left channel is r
 
 ```text
 deepseek_tools_mcp/
-├── .github/workflows/ci.yml  # GitHub Actions CI (typecheck, build, test)
+├── .github/workflows/
+│   ├── ci.yml                # GitHub Actions CI (typecheck, build, test)
+│   └── publish.yml           # Automated npm publish (OIDC Trusted Publishing)
 ├── src/
 │   ├── index.ts              # CLI entrypoint (serveStdio)
 │   ├── server.ts             # McpServer factory registering all 15 tools
@@ -425,6 +427,16 @@ npm test            # Run Vitest unit and integration tests
 npm run dev         # Watch mode compilation
 npm start           # Run compiled stdio server
 ```
+
+### Publishing
+
+Releases are published automatically to npm as `@tianeo/deepseek-tools-mcp` by [`.github/workflows/publish.yml`](.github/workflows/publish.yml) using npm Trusted Publishing (OIDC, with automatic provenance) whenever a `v*` tag is pushed:
+
+1. Bump the version in `package.json` (and sync `package-lock.json` via `npm install --package-lock-only`), and update `SERVER_VERSION` in `src/server.ts`.
+2. Commit the changes and push to `main`.
+3. Create and push a matching tag (e.g. `git tag v0.2.0 && git push origin v0.2.0`). Tags containing `-` (e.g. `v0.2.0-beta.1`) publish under the `next` dist-tag.
+
+> **First-time setup:** Publish the initial version manually with `npm publish --access public`, then configure a Trusted Publisher on npmjs.com (**Package Settings → Trusted Publisher → GitHub Actions**) with owner `ttianeo`, repository `deepseek_tools_mcp`, and workflow filename `publish.yml`.
 
 ## API References
 

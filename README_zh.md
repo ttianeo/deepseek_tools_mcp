@@ -4,6 +4,7 @@
 
 **面向 DeepSeek API 的 stdio Model Context Protocol (MCP) 服务** —— 支持对话补全、Responses、Messages、FIM 补全、模型列表查询、余额查询、文件管理、网页与图片搜索、网页抓取、OCR、语音合成（TTS）和语音识别（ASR）。
 
+[![npm](https://img.shields.io/npm/v/%40tianeo%2Fdeepseek-tools-mcp)](https://www.npmjs.com/package/@tianeo/deepseek-tools-mcp)
 ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)
 ![MCP SDK](https://img.shields.io/badge/MCP_SDK-v2-000000)
@@ -39,10 +40,9 @@
 ### 环境要求
 
 - **Node.js** `>= 22`（含 `npm`）
-- **Git**（供 `npx` 从 GitHub 拉取仓库）
 - 在 [DeepSeek 开放平台](https://platform.deepseek.com/) 获取的 **API Key**
 
-无需手动克隆或构建——`npx` 会直接从 GitHub 拉取仓库，并通过 `prepare` 脚本自动完成构建。
+无需手动克隆或构建——`npx` 会直接从 npm 下载预构建的包并运行。
 
 ## 客户端配置
 
@@ -58,7 +58,7 @@
   "mcpServers": {
     "deepseek-tools": {
       "command": "npx",
-      "args": ["-y", "github:ttianeo/deepseek_tools_mcp"],
+      "args": ["-y", "@tianeo/deepseek-tools-mcp"],
       "env": {
         "DEEPSEEK_API_KEY": "your-deepseek-api-key"
       }
@@ -79,7 +79,7 @@
   "mcpServers": {
     "deepseek-tools": {
       "command": "npx",
-      "args": ["-y", "github:ttianeo/deepseek_tools_mcp"],
+      "args": ["-y", "@tianeo/deepseek-tools-mcp"],
       "env": {
         "DEEPSEEK_API_KEY": "your-deepseek-api-key"
       }
@@ -101,7 +101,7 @@
     "deepseek-tools": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "github:ttianeo/deepseek_tools_mcp"],
+      "args": ["-y", "@tianeo/deepseek-tools-mcp"],
       "env": {
         "DEEPSEEK_API_KEY": "your-deepseek-api-key"
       }
@@ -112,9 +112,9 @@
 
 </details>
 
-> **提示：** 如需锁定特定分支、标签或提交，可在末尾追加 `#<ref>`（例如 `"github:ttianeo/deepseek_tools_mcp#main"`）。
+> **提示：** 如需锁定特定版本，可在末尾追加 `@<version>`（例如 `"@tianeo/deepseek-tools-mcp@0.1.0"`）。
 >
-> **npm 12+ 说明：** 自 npm 12 起，`allow-git` 默认值为 `none`。若 `npx` 报错 `EALLOWGIT`，请在 `args` 中加入 `"--allow-git=all"`（即 `["-y", "--allow-git=all", "github:ttianeo/deepseek_tools_mcp"]`），或执行一次 `npm config set allow-git all`。
+> **提示：** 也可以通过 `npm install -g @tianeo/deepseek-tools-mcp` 全局安装，并将 `"command"` 设为 `"deepseek-tools-mcp"`（无需 `args`）。
 >
 > **提示：** 即使尚未设置 `DEEPSEEK_API_KEY`，服务也能启动并响应 `tools/list`，便于客户端提前读取工具 Schema；在未配置密钥时调用工具会返回 `isError: true` 并提示设置该环境变量。
 
@@ -396,7 +396,9 @@
 
 ```text
 deepseek_tools_mcp/
-├── .github/workflows/ci.yml  # GitHub Actions CI（类型检查、构建、测试）
+├── .github/workflows/
+│   ├── ci.yml                # GitHub Actions CI（类型检查、构建、测试）
+│   └── publish.yml           # npm 自动化发包（OIDC Trusted Publishing）
 ├── src/
 │   ├── index.ts              # CLI 入口（serveStdio）
 │   ├── server.ts             # 注册全部 15 个工具的 McpServer 工厂
@@ -425,6 +427,16 @@ npm test            # 运行 Vitest 单元与集成测试
 npm run dev         # 监听模式编译
 npm start           # 启动编译后的 stdio 服务
 ```
+
+### 发布流程
+
+推送 `v*` 标签后，[`.github/workflows/publish.yml`](.github/workflows/publish.yml) 会通过 npm Trusted Publishing（OIDC，免 Token 且自动附带 provenance）将 `@tianeo/deepseek-tools-mcp` 自动发布到 npm：
+
+1. 更新 `package.json` 的版本号（执行 `npm install --package-lock-only` 同步 `package-lock.json`），并同步更新 `src/server.ts` 中的 `SERVER_VERSION`。
+2. 提交修改并推送到 `main`。
+3. 创建并推送对应标签（如 `git tag v0.2.0 && git push origin v0.2.0`）。带 `-` 的预发布标签（如 `v0.2.0-beta.1`）会自动发布到 `next` dist-tag。
+
+> **首次配置：** 需先在本地手动执行 `npm publish --access public` 发布首版，再前往 npmjs.com（**Package Settings → Trusted Publisher → GitHub Actions**）绑定仓库 `ttianeo` / `deepseek_tools_mcp` 及工作流文件名 `publish.yml`。
 
 ## API 参考文档
 
