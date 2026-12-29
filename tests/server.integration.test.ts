@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 const DIST_ENTRY = path.resolve(import.meta.dirname, '..', 'dist', 'index.js');
 
 describe('stdio server integration', () => {
-  it('performs MCP handshake, exposes all 7 tools with schemas, and handles missing API key cleanly', async () => {
+  it('performs MCP handshake, exposes all 11 tools with schemas, and handles missing API key cleanly', async () => {
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [DIST_ENTRY],
@@ -23,10 +23,14 @@ describe('stdio server integration', () => {
       const { tools } = await client.listTools();
       expect(tools.map((t) => t.name).sort()).toEqual([
         'deepseek_asr',
+        'deepseek_create_file',
+        'deepseek_delete_file',
         'deepseek_fetch',
         'deepseek_get_user_balance',
+        'deepseek_list_files',
         'deepseek_list_models',
         'deepseek_ocr',
+        'deepseek_retrieve_file',
         'deepseek_search',
         'deepseek_tts',
       ]);

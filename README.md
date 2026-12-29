@@ -2,7 +2,7 @@
 
 # deepseek-tools-mcp
 
-**A stdio Model Context Protocol (MCP) server for DeepSeek's APIs** — models, balance, web & image search, page fetch, OCR, text-to-speech, and speech-to-text.
+**A stdio Model Context Protocol (MCP) server for DeepSeek's APIs** — models, balance, files, web & image search, page fetch, OCR, text-to-speech, and speech-to-text.
 
 ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)
@@ -21,15 +21,15 @@
 
 ## Overview
 
-`deepseek-tools-mcp` exposes seven DeepSeek API endpoints as strongly typed MCP tools over `stdio`. Built on Node.js 22+'s native `fetch`, [`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2, and Zod v4, it provides JSON Schema discovery with rich field descriptions, structured outputs (`outputSchema` + `structuredContent`), and defensive validation for files, URLs, and streaming responses.
+`deepseek-tools-mcp` exposes 11 DeepSeek API endpoints as strongly typed MCP tools over `stdio`. Built on Node.js 22+'s native `fetch`, [`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2, and Zod v4, it provides JSON Schema discovery with rich field descriptions, structured outputs (`outputSchema` + `structuredContent`), and defensive validation for files, URLs, and streaming responses.
 
 ## Features
 
-- **Complete coverage of 7 DeepSeek APIs** — model discovery, account balance, web/image search, web page fetch, OCR, TTS, and ASR.
-- **Flexible binary inputs** — OCR, ASR, and image-to-image search accept either local file paths or pure standard Base64 (plus HTTP/HTTPS URLs for image search).
+- **Complete coverage of 11 DeepSeek APIs** — model discovery, account balance, Files API (`create`, `list`, `retrieve`, `delete`), web/image search, web page fetch, OCR, TTS, and ASR.
+- **Flexible binary inputs** — Files upload, OCR, ASR, and image-to-image search accept either local file paths or pure standard Base64 (plus HTTP/HTTPS URLs for image search).
 - **Safe streaming TTS** — streams audio to a temporary sibling file and atomically renames it into place, preventing truncated files; optionally returns inline Base64 MCP `audio` blocks.
-- **OCR protocol awareness** — sends only `purpose` and `file` multipart fields, parses leading keep-alive newlines transparently, and detects embedded HTTP 200 `{ "error": ... }` failures.
-- **Strict pre-flight validation** — enforces URL safety (no credentials, max length), bare upload filenames, size limits, and TTS billed-character limits before making network calls.
+- **Protocol-aware uploads & OCR** — sends `purpose` before `file` for Files API document parsing, sends only `purpose` and `file` for OCR, parses leading keep-alive newlines transparently, and detects embedded HTTP 200 `{ "error": ... }` failures.
+- **Strict pre-flight validation** — enforces URL safety (no credentials, max length), bare upload filenames (including 512-byte limit for Files API), safe `file_id` path parameters, size limits, and TTS billed-character limits before making network calls.
 - **Lazy API key handling & secret redaction** — starts and serves `tools/list` without `DEEPSEEK_API_KEY`, returns actionable `isError` messages when unset, and redacts any echoed key from error output.
 - **Zero-dependency HTTP layer** — uses Node.js 22+ built-in `fetch`, `FormData`, `Blob`, and `AbortSignal.timeout`.
 
@@ -127,16 +127,21 @@ Add to `.vscode/mcp.json`:
 |------|----------|------|------------|
 | [`deepseek_list_models`](#deepseek_list_models) | `GET /models` | Read-only | — |
 | [`deepseek_get_user_balance`](#deepseek_get_user_balance) | `GET /user/balance` | Read-only | — |
+| [`deepseek_create_file`](#deepseek_create_file) | `POST /files` | Uploads file | Images: 64 MiB; PDF/Word/PPT: 100 MiB; text/spreadsheets/ebooks: 32 MiB; filename: 512 B; 25 GiB / 10,000 files |
+| [`deepseek_list_files`](#deepseek_list_files) | `GET /files` | Read-only | `limit`: 1–1,000 (default 1,000) |
+| [`deepseek_retrieve_file`](#deepseek_retrieve_file) | `GET /files/:file_id` | Read-only | — |
+| [`deepseek_delete_file`](#deepseek_delete_file) | `DELETE /files/:file_id` | Destructive | — |
 | [`deepseek_search`](#deepseek_search) | `POST /v1/tools/search` | Read-only | `count`: 1–50; query: 1–10,000 chars; image: 32 MiB; body: 48 MiB; 100 QPS |
 | [`deepseek_fetch`](#deepseek_fetch) | `POST /v1/tools/fetch` | Read-only | HTTP/HTTPS URL, max 8,192 chars, no credentials; 25 QPS (+ per-domain) |
 | [`deepseek_ocr`](#deepseek_ocr) | `POST /v1/tools/ocr` | Read-only | 100 MiB, 1,000 pages, 180s window, 15 concurrent jobs |
-| [`deepseek_tts`](#deepseek_tts) | `POST /v1/tools/tts` | Writes file | 10,000 billed chars (Han=2, others=1), 64 KiB body, up to 30 min audio |
+| [`deepseek_tts`](#deepseek_tts) | `POST /v1/tools/tts` | Writes file | 10,000 billed chars (Han=2, others=1), 64 KiB body, up to 30 min audio, 50 concurrent requests |
 | [`deepseek_asr`](#deepseek_asr) | `POST /v1/tools/asr` | Read-only | 8 MiB, 120 seconds, 50 concurrent requests |
 
 > **Scope note:** For `deepseek_tts`, only the HTTP streaming endpoint (`POST /v1/tools/tts`) is wrapped. WebSocket streaming (`wss://api.deepseek.com/v1/tools/tts`) is out of scope because MCP tool calls are single request/response invocations.
 
 ### Tool Reference
 
+<a id="deepseek_list_models"></a>
 <details>
 <summary><strong><code>deepseek_list_models</code></strong> — List available DeepSeek models</summary>
 
@@ -144,6 +149,7 @@ Takes no parameters. Returns `{ object: "list", data: [...] }` with each model's
 
 </details>
 
+<a id="deepseek_get_user_balance"></a>
 <details>
 <summary><strong><code>deepseek_get_user_balance</code></strong> — Check account balance</summary>
 
@@ -151,6 +157,65 @@ Takes no parameters. Returns `{ is_available, balance_infos }` with `currency` (
 
 </details>
 
+<a id="deepseek_create_file"></a>
+<details>
+<summary><strong><code>deepseek_create_file</code></strong> — Upload a file to the Files API</summary>
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `purpose` | `"user_data" \| "text_recognition" \| "rich_layout_recognition"` | Yes | `user_data` for images (JPEG/PNG/GIF/WebP, max 64 MiB), plain text, spreadsheets (XLSX/XLS), and ebooks (EPUB/MOBI, max 32 MiB); `text_recognition` / `rich_layout_recognition` for PDF, Word, PowerPoint, and images (max 100 MiB). |
+| `file_path` | `string` | One of | Local file path to upload. |
+| `file_base64` | `string` | One of | Pure standard Base64 file contents (no `data:` prefix). |
+| `filename` | `string` | With `file_base64` | Bare filename (no path separators, max 512 UTF-8 bytes). Optional override when using `file_path`. |
+| `expires_after_seconds` | `integer` | No | Optional lifetime in seconds (`3,600–2,592,000`, 1 hour to 30 days). Automatically sends `expires_after[anchor]=created_at`. Omit to keep permanently. |
+
+**Notes:**
+- Sends `purpose` before `file` as required when uploading documents.
+- For document parsing purposes, the response returns only after server-side parsing succeeds, and disconnecting does **not** cancel parsing.
+- Returns `{ id, object, bytes, created_at, filename, purpose, expires_at? }`.
+
+</details>
+
+<a id="deepseek_list_files"></a>
+<details>
+<summary><strong><code>deepseek_list_files</code></strong> — List uploaded files</summary>
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `after` | `string` | — | Pagination cursor (`file_id`). Returns files listed after this ID. |
+| `limit` | `integer` | `1000` | Maximum number of files to return (`1–1,000`). |
+| `order` | `"asc" \| "desc"` | `"asc"` | Sort order by creation time. |
+| `purpose` | `"user_data" \| "text_recognition" \| "rich_layout_recognition"` | — | Filter results to a specific purpose. |
+
+Returns `{ object: "list", data: [...], first_id, last_id, has_more }`. Files uploaded for OCR/document parsing appear only after parsing succeeds.
+
+</details>
+
+<a id="deepseek_retrieve_file"></a>
+<details>
+<summary><strong><code>deepseek_retrieve_file</code></strong> — Retrieve file metadata</summary>
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `file_id` | `string` | Yes | The file identifier to retrieve (e.g., `file-api-...`). |
+
+Returns `{ id, object, bytes, created_at, filename, purpose, expires_at? }`.
+
+</details>
+
+<a id="deepseek_delete_file"></a>
+<details>
+<summary><strong><code>deepseek_delete_file</code></strong> — Delete an uploaded file</summary>
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `file_id` | `string` | Yes | The file identifier to delete (e.g., `file-api-...`). |
+
+Returns `{ id, object: "file", deleted: true }`. Marked as `destructiveHint: true`.
+
+</details>
+
+<a id="deepseek_search"></a>
 <details>
 <summary><strong><code>deepseek_search</code></strong> — Web & image search</summary>
 
@@ -183,6 +248,7 @@ Takes no parameters. Returns `{ is_available, balance_infos }` with `currency` (
 
 </details>
 
+<a id="deepseek_fetch"></a>
 <details>
 <summary><strong><code>deepseek_fetch</code></strong> — Fetch a web page as Markdown</summary>
 
@@ -194,6 +260,7 @@ Returns `{ title, content }` where `content` is the extracted Markdown body.
 
 </details>
 
+<a id="deepseek_ocr"></a>
 <details>
 <summary><strong><code>deepseek_ocr</code></strong> — Document & image OCR</summary>
 
@@ -213,6 +280,7 @@ Returns `{ title, content }` where `content` is the extracted Markdown body.
 
 </details>
 
+<a id="deepseek_tts"></a>
 <details>
 <summary><strong><code>deepseek_tts</code></strong> — Text to speech</summary>
 
@@ -238,6 +306,7 @@ Synthesized audio is streamed to a temporary sibling file and atomically renamed
 
 </details>
 
+<a id="deepseek_asr"></a>
 <details>
 <summary><strong><code>deepseek_asr</code></strong> — Speech to text</summary>
 
@@ -257,7 +326,8 @@ Language is detected automatically. For stereo audio, only the left channel is r
 |----------|----------|---------|-------------|
 | `DEEPSEEK_API_KEY` | Yes (at call time) | — | Bearer API key sent in the `Authorization` header. |
 | `DEEPSEEK_BASE_URL` | No | `https://api.deepseek.com` | Base API URL (trailing slashes are stripped). |
-| `DEEPSEEK_TIMEOUT_MS` | No | `60000` | Timeout in ms for `models`, `balance`, `search`, and `fetch`. |
+| `DEEPSEEK_TIMEOUT_MS` | No | `60000` | Timeout in ms for `models`, `balance`, `list/retrieve/delete files`, `search`, and `fetch`. |
+| `DEEPSEEK_FILES_TIMEOUT_MS` | No | `210000` | Timeout in ms for `deepseek_create_file` upload and synchronous document parsing. |
 | `DEEPSEEK_OCR_TIMEOUT_MS` | No | `210000` | Timeout in ms for `ocr` (above DeepSeek's 180s limit). |
 | `DEEPSEEK_TTS_TIMEOUT_MS` | No | `180000` | Timeout in ms for `tts` HTTP streaming. |
 | `DEEPSEEK_ASR_TIMEOUT_MS` | No | `180000` | Timeout in ms for `asr` upload and recognition. |
@@ -270,24 +340,25 @@ Language is detected automatically. For stereo audio, only the left channel is r
 - **No blind auto-retries:** Avoids duplicate billing or consuming extra concurrency slots on non-trivial endpoints.
 - **Secret protection:** `DEEPSEEK_API_KEY` is never logged to stdout/stderr and is scrubbed (`[REDACTED]`) if echoed in an error response.
 - **Clean stdio stream:** Diagnostics are written exclusively to `stderr`; `stdout` is reserved for MCP protocol frames.
-- **Input hygiene:** Rejects `data:` URI prefixes on Base64 inputs, URLs containing embedded credentials, path separators in upload `filename` values, and oversized files before reading them into memory.
+- **Input hygiene:** Rejects `data:` URI prefixes on Base64 inputs, URLs containing embedded credentials, path separators in upload `filename` and `file_id` values, and oversized files before reading them into memory.
 
 ## Project Structure
 
 ```text
 deepseek_tools_mcp/
+├── .github/workflows/ci.yml  # GitHub Actions CI (typecheck, build, test)
 ├── src/
-│   ├── index.ts          # CLI entrypoint (serveStdio)
-│   ├── server.ts         # McpServer factory registering all 7 tools
-│   ├── config.ts         # Environment config loader & API limit constants
-│   ├── client.ts         # DeepSeekClient & DeepSeekApiError
-│   ├── types.ts          # Shared API request/response types
-│   ├── tools/            # One module per MCP tool
-│   └── utils/            # Validation, file/Base64/stream helpers, result formatters
+│   ├── index.ts              # CLI entrypoint (serveStdio)
+│   ├── server.ts             # McpServer factory registering all 11 tools
+│   ├── config.ts             # Environment config loader & API limit constants
+│   ├── client.ts             # DeepSeekClient & DeepSeekApiError
+│   ├── types.ts              # Shared API request/response types
+│   ├── tools/                # One module per MCP tool
+│   └── utils/                # Validation, file/Base64/stream helpers, result formatters
 └── tests/
-    ├── client.test.ts            # Client, auth, error parsing, timeout tests
-    ├── validation.test.ts        # URL, filename, Base64, file & TTS char tests
-    ├── tools.test.ts             # All 7 tools over InMemoryTransport (mocked fetch)
+    ├── client.test.ts             # Client, auth, error parsing, timeout tests
+    ├── validation.test.ts         # URL, filename, file_id, Base64, file & TTS char tests
+    ├── tools.test.ts              # All 11 tools over InMemoryTransport (mocked fetch)
     └── server.integration.test.ts # Stdio handshake test against dist/index.js
 ```
 
@@ -305,6 +376,10 @@ npm start           # Run compiled stdio server
 
 - [List Models](https://api-docs.deepseek.com/api/list-models/)
 - [Get User Balance](https://api-docs.deepseek.com/api/get-user-balance/)
+- [Upload File](https://api-docs.deepseek.com/api/create-file/)
+- [List Files](https://api-docs.deepseek.com/api/list-files/)
+- [Retrieve File](https://api-docs.deepseek.com/api/retrieve-file/)
+- [Delete File](https://api-docs.deepseek.com/api/delete-file/)
 - [Web Search](https://api-docs.deepseek.com/api/search/)
 - [Web Fetch](https://api-docs.deepseek.com/api/fetch/)
 - [OCR](https://api-docs.deepseek.com/api/ocr/)

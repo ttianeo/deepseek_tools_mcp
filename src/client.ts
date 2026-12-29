@@ -179,7 +179,7 @@ export class DeepSeekClient {
   async requestJson<T>(
     pathname: string,
     options: {
-      method?: 'GET' | 'POST';
+      method?: 'GET' | 'POST' | 'DELETE';
       body?: unknown;
       timeoutMs?: number;
       checkEmbeddedError?: 'ocr';

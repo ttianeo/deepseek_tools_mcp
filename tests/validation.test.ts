@@ -1,9 +1,37 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { decodeBase64Strict, readLocalFileWithLimit, resolveBinaryInput } from '../src/utils/files.js';
-import { countTtsBilledChars, sanitizeFilename, validateHttpUrl } from '../src/utils/validation.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const fsSpies = vi.hoisted(() => ({
+  openAsBlob: vi.fn(),
+  readFile: vi.fn(),
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  fsSpies.openAsBlob.mockImplementation(actual.openAsBlob);
+  return { ...actual, openAsBlob: fsSpies.openAsBlob };
+});
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  fsSpies.readFile.mockImplementation(actual.readFile);
+  return { ...actual, readFile: fsSpies.readFile };
+});
+import {
+  decodeBase64Strict,
+  isSupportedImageMagic,
+  readLocalFileWithLimit,
+  resolveBinaryBlobInput,
+  resolveBinaryInput,
+} from '../src/utils/files.js';
+import {
+  countTtsBilledChars,
+  sanitizeFilename,
+  validateFileId,
+  validateHttpUrl,
+} from '../src/utils/validation.js';
 
 const tempDirs: string[] = [];
 
@@ -111,5 +139,104 @@ describe('readLocalFileWithLimit and resolveBinaryInput', () => {
     });
     expect(resolved.filename).toBe('clip.wav');
     expect(resolved.data.toString('utf8')).toBe('audio-bytes');
+  });
+});
+
+describe('validateFileId', () => {
+  it('accepts valid file IDs and rejects empty, traversal, whitespace, or delimiter characters', () => {
+    expect(validateFileId('file-api-0a1b2c3d')).toBe('file-api-0a1b2c3d');
+    expect(validateFileId('  file-api-123  ')).toBe('file-api-123');
+    expect(() => validateFileId('')).toThrow(/empty/);
+    expect(() => validateFileId('.')).toThrow();
+    expect(() => validateFileId('..')).toThrow();
+    expect(() => validateFileId('file/123')).toThrow(/delimiters/);
+    expect(() => validateFileId('file?x=1')).toThrow(/delimiters/);
+    expect(() => validateFileId('file#frag')).toThrow(/delimiters/);
+    expect(() => validateFileId('file 123')).toThrow(/delimiters/);
+  });
+});
+
+describe('isSupportedImageMagic', () => {
+  it('recognizes JPEG, PNG, GIF87a, GIF89a, and WebP magic headers', () => {
+    expect(isSupportedImageMagic(Buffer.from([0xff, 0xd8, 0xff, 0xe0]))).toBe(true);
+    expect(isSupportedImageMagic(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
+    expect(isSupportedImageMagic(Buffer.from('GIF87a'))).toBe(true);
+    expect(isSupportedImageMagic(Buffer.from('GIF89a'))).toBe(true);
+    expect(isSupportedImageMagic(Buffer.from('RIFF\x00\x00\x00\x00WEBP'))).toBe(true);
+  });
+
+  it('rejects non-image or truncated headers', () => {
+    expect(isSupportedImageMagic(Buffer.from('plain text'))).toBe(false);
+    expect(isSupportedImageMagic(Buffer.from('%PDF-1.4'))).toBe(false);
+    expect(isSupportedImageMagic(Buffer.from('RIFF\x00\x00\x00\x00WAVE'))).toBe(false);
+    expect(isSupportedImageMagic(Buffer.from([0xff, 0xd8]))).toBe(false);
+  });
+});
+
+describe('resolveBinaryBlobInput', () => {
+  it('uses openAsBlob (without readFile) for file_path and validates header before decoding full Base64', async () => {
+    const dir = await makeTempDir();
+    const imgPath = path.join(dir, 'sample.png');
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+    await writeFile(imgPath, pngBytes);
+
+    fsSpies.openAsBlob.mockClear();
+    fsSpies.readFile.mockClear();
+
+    const fromPath = await resolveBinaryBlobInput({
+      filePath: imgPath,
+      maxBytes: 64,
+      label: 'upload',
+      validateSize: async (_len, readHeader) => {
+        expect(isSupportedImageMagic(await readHeader())).toBe(true);
+      },
+    });
+    expect(fsSpies.openAsBlob).toHaveBeenCalledTimes(1);
+    expect(fsSpies.openAsBlob).toHaveBeenCalledWith(imgPath);
+    expect(fsSpies.readFile).not.toHaveBeenCalled();
+    expect(fromPath.filename).toBe('sample.png');
+    expect(Buffer.from(await fromPath.blob.arrayBuffer()).equals(pngBytes)).toBe(true);
+
+    const nonImageBase64 = Buffer.from('not an image at all').toString('base64');
+    const bufferFromSpy = vi.spyOn(Buffer, 'from');
+    let peekedIsImage: boolean | undefined;
+    try {
+      await expect(
+        resolveBinaryBlobInput({
+          fileBase64: nonImageBase64,
+          filename: 'notes.txt',
+          maxBytes: 64,
+          label: 'upload',
+          validateSize: async (_len, readHeader) => {
+            peekedIsImage = isSupportedImageMagic(await readHeader());
+            if (!peekedIsImage) {
+              throw new Error('rejected non-image');
+            }
+          },
+        }),
+      ).rejects.toThrow(/rejected non-image/);
+
+      const base64Calls = bufferFromSpy.mock.calls.filter((args) => args[1] === 'base64');
+      expect(base64Calls).toEqual([[nonImageBase64.slice(0, 16), 'base64']]);
+    } finally {
+      bufferFromSpy.mockRestore();
+    }
+    expect(peekedIsImage).toBe(false);
+  });
+
+  it('rejects file_path uploads if file size changes between stat and openAsBlob', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'race.bin');
+    await writeFile(filePath, Buffer.alloc(10, 1));
+
+    fsSpies.openAsBlob.mockResolvedValueOnce(new Blob([Buffer.alloc(128, 2)]));
+
+    await expect(
+      resolveBinaryBlobInput({
+        filePath,
+        maxBytes: 64,
+        label: 'upload',
+      }),
+    ).rejects.toThrow(/file size changed during validation/);
   });
 });

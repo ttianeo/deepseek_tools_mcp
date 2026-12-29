@@ -2,7 +2,7 @@
 
 # deepseek-tools-mcp
 
-**面向 DeepSeek API 的 stdio Model Context Protocol (MCP) 服务** —— 支持模型列表查询、余额查询、网页与图片搜索、网页抓取、OCR、语音合成（TTS）和语音识别（ASR）。
+**面向 DeepSeek API 的 stdio Model Context Protocol (MCP) 服务** —— 支持模型列表查询、余额查询、文件管理、网页与图片搜索、网页抓取、OCR、语音合成（TTS）和语音识别（ASR）。
 
 ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)
@@ -21,15 +21,15 @@
 
 ## 简介
 
-`deepseek-tools-mcp` 通过 `stdio` 将 7 个 DeepSeek API 接口封装为强类型的 MCP 工具。项目基于 Node.js 22+ 原生 `fetch`、[`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2 与 Zod v4 构建，提供带字段描述的 JSON Schema 自动发现、结构化输出（`outputSchema` + `structuredContent`），以及针对文件、URL 和流式响应的严格前置校验。
+`deepseek-tools-mcp` 通过 `stdio` 将 11 个 DeepSeek API 接口封装为强类型的 MCP 工具。项目基于 Node.js 22+ 原生 `fetch`、[`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2 与 Zod v4 构建，提供带字段描述的 JSON Schema 自动发现、结构化输出（`outputSchema` + `structuredContent`），以及针对文件、URL 和流式响应的严格前置校验。
 
 ## 功能特性
 
-- **完整覆盖 7 个 DeepSeek API** —— 模型列表、账户余额、网页与图片搜索、网页抓取、OCR、TTS 与 ASR。
-- **灵活的二进制输入** —— OCR、ASR 与以图搜图均支持本地文件路径或纯标准 Base64 输入（以图搜图额外支持 HTTP/HTTPS URL）。
+- **完整覆盖 11 个 DeepSeek API** —— 模型列表、账户余额、Files API（上传/列出/查询/删除）、网页与图片搜索、网页抓取、OCR、TTS 与 ASR。
+- **灵活的二进制输入** —— 文件上传、OCR、ASR 与以图搜图均支持本地文件路径或纯标准 Base64 输入（以图搜图额外支持 HTTP/HTTPS URL）。
 - **安全的流式 TTS** —— 先将音频流写入同级临时文件，完成后再原子重命名，避免产生截断文件；并支持按需返回内联 Base64 MCP `audio` 内容块。
-- **适配 OCR 协议细节** —— 严格仅发送 `purpose` 和 `file` 两个表单字段，透明解析响应开头的保活换行符，并识别 HTTP 200 响应体中嵌入的 `{ "error": ... }` 错误。
-- **严格的前置校验** —— 发起网络请求前即校验 URL 安全性（禁止凭据、限制长度）、纯文件名（禁止路径分隔符）、文件大小上限及 TTS 计费字符上限。
+- **适配上传与 OCR 协议细节** —— Files API 文档解析严格将 `purpose` 置于 `file` 字段之前；OCR 严格仅发送 `purpose` 和 `file` 两个表单字段，透明解析响应开头的保活换行符，并识别 HTTP 200 响应体中嵌入的 `{ "error": ... }` 错误。
+- **严格的前置校验** —— 发起网络请求前即校验 URL 安全性（禁止凭据、限制长度）、纯文件名（含 Files API 512 字节上限）、安全的 `file_id` 路径参数、文件大小上限及 TTS 计费字符上限。
 - **延迟校验 API Key 与密钥脱敏** —— 未配置 `DEEPSEEK_API_KEY` 时服务仍可正常启动并返回 `tools/list`，实际调用时返回可操作的 `isError` 提示；报错文本会自动脱敏回显的密钥。
 - **零第三方 HTTP 依赖** —— 直接使用 Node.js 22+ 内置的 `fetch`、`FormData`、`Blob` 与 `AbortSignal.timeout`。
 
@@ -127,16 +127,21 @@ npm run build
 |----------|----------|------|----------|
 | [`deepseek_list_models`](#deepseek_list_models) | `GET /models` | 只读 | — |
 | [`deepseek_get_user_balance`](#deepseek_get_user_balance) | `GET /user/balance` | 只读 | — |
+| [`deepseek_create_file`](#deepseek_create_file) | `POST /files` | 上传文件 | 图片 64 MiB；PDF/Word/PPT 100 MiB；文本/表格/电子书 32 MiB；文件名 512 B；25 GiB / 10,000 文件 |
+| [`deepseek_list_files`](#deepseek_list_files) | `GET /files` | 只读 | `limit`: 1–1,000（默认 1,000） |
+| [`deepseek_retrieve_file`](#deepseek_retrieve_file) | `GET /files/:file_id` | 只读 | — |
+| [`deepseek_delete_file`](#deepseek_delete_file) | `DELETE /files/:file_id` | 破坏性 | — |
 | [`deepseek_search`](#deepseek_search) | `POST /v1/tools/search` | 只读 | `count`: 1–50；查询词 1–10,000 字符；图片 32 MiB；请求体 48 MiB；100 QPS |
 | [`deepseek_fetch`](#deepseek_fetch) | `POST /v1/tools/fetch` | 只读 | HTTP/HTTPS URL，最长 8,192 字符，禁止凭据；25 QPS（另有单域名限制） |
 | [`deepseek_ocr`](#deepseek_ocr) | `POST /v1/tools/ocr` | 只读 | 100 MiB、1,000 页、180s 总时长、最多 15 并发任务 |
-| [`deepseek_tts`](#deepseek_tts) | `POST /v1/tools/tts` | 写入文件 | 10,000 计费字符（中文=2，其他=1），请求体 64 KiB，最长 30 分钟音频 |
+| [`deepseek_tts`](#deepseek_tts) | `POST /v1/tools/tts` | 写入文件 | 10,000 计费字符（中文=2，其他=1），请求体 64 KiB，最长 30 分钟音频，最多 50 并发请求 |
 | [`deepseek_asr`](#deepseek_asr) | `POST /v1/tools/asr` | 只读 | 8 MiB、120 秒、最多 50 并发请求 |
 
 > **范围说明：** `deepseek_tts` 目前仅封装 HTTP 流式接口（`POST /v1/tools/tts`）。由于 MCP 工具调用属于单次请求/响应模式，暂不包含 WebSocket 流式接口（`wss://api.deepseek.com/v1/tools/tts`）。
 
 ### 工具详细说明
 
+<a id="deepseek_list_models"></a>
 <details>
 <summary><strong><code>deepseek_list_models</code></strong> —— 获取可用模型列表</summary>
 
@@ -144,6 +149,7 @@ npm run build
 
 </details>
 
+<a id="deepseek_get_user_balance"></a>
 <details>
 <summary><strong><code>deepseek_get_user_balance</code></strong> —— 查询账户余额</summary>
 
@@ -151,6 +157,65 @@ npm run build
 
 </details>
 
+<a id="deepseek_create_file"></a>
+<details>
+<summary><strong><code>deepseek_create_file</code></strong> —— 上传文件到 Files API</summary>
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `purpose` | `"user_data" \| "text_recognition" \| "rich_layout_recognition"` | 是 | `user_data` 用于图片（JPEG/PNG/GIF/WebP，最大 64 MiB）、纯文本、表格（XLSX/XLS）及电子书（EPUB/MOBI，最大 32 MiB）；`text_recognition` / `rich_layout_recognition` 用于 PDF、Word、PowerPoint 和图片（最大 100 MiB）。 |
+| `file_path` | `string` | 二选一 | 本地文件路径。 |
+| `file_base64` | `string` | 二选一 | 纯标准 Base64 文件内容（不含 `data:` 前缀）。 |
+| `filename` | `string` | 使用 `file_base64` 时必填 | 纯文件名（禁止路径分隔符，UTF-8 最大 512 字节）；使用 `file_path` 时可作为覆盖名。 |
+| `expires_after_seconds` | `integer` | 否 | 文件有效期（秒，范围 `3,600–2,592,000`，即 1 小时至 30 天），自动附加 `expires_after[anchor]=created_at`。不传则永久保留。 |
+
+**说明：**
+- 上传文档时严格将 `purpose` 字段放在 `file` 之前。
+- 对于文档解析用途，服务端解析完成后才会返回响应；客户端断开连接**不会**取消服务端解析。
+- 返回 `{ id, object, bytes, created_at, filename, purpose, expires_at? }`。
+
+</details>
+
+<a id="deepseek_list_files"></a>
+<details>
+<summary><strong><code>deepseek_list_files</code></strong> —— 列出已上传文件</summary>
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `after` | `string` | — | 分页游标（`file_id`），返回排在该文件之后的文件。 |
+| `limit` | `integer` | `1000` | 返回文件数量（`1–1,000`）。 |
+| `order` | `"asc" \| "desc"` | `"asc"` | 按创建时间排序。 |
+| `purpose` | `"user_data" \| "text_recognition" \| "rich_layout_recognition"` | — | 按用途过滤。 |
+
+返回 `{ object: "list", data: [...], first_id, last_id, has_more }`。以 OCR/文档解析用途上传的文件仅在解析成功后出现。
+
+</details>
+
+<a id="deepseek_retrieve_file"></a>
+<details>
+<summary><strong><code>deepseek_retrieve_file</code></strong> —— 查询文件详情</summary>
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `file_id` | `string` | 是 | 要查询的文件 ID（如 `file-api-...`）。 |
+
+返回 `{ id, object, bytes, created_at, filename, purpose, expires_at? }`。
+
+</details>
+
+<a id="deepseek_delete_file"></a>
+<details>
+<summary><strong><code>deepseek_delete_file</code></strong> —— 删除已上传文件</summary>
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `file_id` | `string` | 是 | 要删除的文件 ID（如 `file-api-...`）。 |
+
+返回 `{ id, object: "file", deleted: true }`，工具标注为 `destructiveHint: true`。
+
+</details>
+
+<a id="deepseek_search"></a>
 <details>
 <summary><strong><code>deepseek_search</code></strong> —— 网页与图片搜索</summary>
 
@@ -183,6 +248,7 @@ npm run build
 
 </details>
 
+<a id="deepseek_fetch"></a>
 <details>
 <summary><strong><code>deepseek_fetch</code></strong> —— 抓取网页并转换为 Markdown</summary>
 
@@ -194,6 +260,7 @@ npm run build
 
 </details>
 
+<a id="deepseek_ocr"></a>
 <details>
 <summary><strong><code>deepseek_ocr</code></strong> —— 文档与图片 OCR</summary>
 
@@ -213,6 +280,7 @@ npm run build
 
 </details>
 
+<a id="deepseek_tts"></a>
 <details>
 <summary><strong><code>deepseek_tts</code></strong> —— 语音合成</summary>
 
@@ -238,6 +306,7 @@ npm run build
 
 </details>
 
+<a id="deepseek_asr"></a>
 <details>
 <summary><strong><code>deepseek_asr</code></strong> —— 语音识别</summary>
 
@@ -257,7 +326,8 @@ npm run build
 |------|------|--------|------|
 | `DEEPSEEK_API_KEY` | 是（调用时） | — | 在 `Authorization` 头中发送的 Bearer API Key。 |
 | `DEEPSEEK_BASE_URL` | 否 | `https://api.deepseek.com` | API 基础地址（自动去除末尾斜杠）。 |
-| `DEEPSEEK_TIMEOUT_MS` | 否 | `60000` | `models`、`balance`、`search`、`fetch` 请求超时时间（毫秒）。 |
+| `DEEPSEEK_TIMEOUT_MS` | 否 | `60000` | `models`、`balance`、列出/查询/删除文件、`search`、`fetch` 请求超时时间（毫秒）。 |
+| `DEEPSEEK_FILES_TIMEOUT_MS` | 否 | `210000` | `deepseek_create_file` 上传与文档同步解析超时时间（毫秒）。 |
 | `DEEPSEEK_OCR_TIMEOUT_MS` | 否 | `210000` | `ocr` 请求超时时间（毫秒，略高于服务端 180s 限制）。 |
 | `DEEPSEEK_TTS_TIMEOUT_MS` | 否 | `180000` | `tts` HTTP 流式请求超时时间（毫秒）。 |
 | `DEEPSEEK_ASR_TIMEOUT_MS` | 否 | `180000` | `asr` 上传与识别超时时间（毫秒）。 |
@@ -270,24 +340,25 @@ npm run build
 - **不盲目自动重试：** 避免在计费或受并发配额限制的接口上产生重复计费或占满并发槽位。
 - **密钥保护：** `DEEPSEEK_API_KEY` 永不打印到 stdout/stderr，若上游错误响应意外回显密钥也会被替换为 `[REDACTED]`。
 - **纯净 stdio 通道：** 诊断日志仅输出到 `stderr`，`stdout` 严格保留给 MCP 协议帧。
-- **输入校验：** 在读入内存或发起请求前拒绝带 `data:` 前缀的 Base64、包含凭据的 URL、含路径分隔符的上传 `filename` 以及超限文件。
+- **输入校验：** 在读入内存或发起请求前拒绝带 `data:` 前缀的 Base64、包含凭据的 URL、含路径分隔符的上传 `filename` / `file_id` 以及超限文件。
 
 ## 项目结构
 
 ```text
 deepseek_tools_mcp/
+├── .github/workflows/ci.yml  # GitHub Actions CI（类型检查、构建、测试）
 ├── src/
-│   ├── index.ts          # CLI 入口（serveStdio）
-│   ├── server.ts         # 注册全部 7 个工具的 McpServer 工厂
-│   ├── config.ts         # 环境变量加载与接口限制常量
-│   ├── client.ts         # DeepSeekClient 与 DeepSeekApiError
-│   ├── types.ts          # 共享请求/响应 TypeScript 类型
-│   ├── tools/            # 每个 MCP 工具对应一个模块
-│   └── utils/            # 校验、文件/Base64/流处理、结果格式化
+│   ├── index.ts              # CLI 入口（serveStdio）
+│   ├── server.ts             # 注册全部 11 个工具的 McpServer 工厂
+│   ├── config.ts             # 环境变量加载与接口限制常量
+│   ├── client.ts             # DeepSeekClient 与 DeepSeekApiError
+│   ├── types.ts              # 共享请求/响应 TypeScript 类型
+│   ├── tools/                # 每个 MCP 工具对应一个模块
+│   └── utils/                # 校验、文件/Base64/流处理、结果格式化
 └── tests/
-    ├── client.test.ts            # 客户端、鉴权、错误解析与超时测试
-    ├── validation.test.ts        # URL、文件名、Base64、文件与 TTS 字符测试
-    ├── tools.test.ts             # 基于 InMemoryTransport + mock fetch 的 7 工具测试
+    ├── client.test.ts             # 客户端、鉴权、错误解析与超时测试
+    ├── validation.test.ts         # URL、文件名、file_id、Base64、文件与 TTS 字符测试
+    ├── tools.test.ts              # 基于 InMemoryTransport + mock fetch 的 11 工具测试
     └── server.integration.test.ts # 针对 dist/index.js 的真实 stdio 握手测试
 ```
 
@@ -305,6 +376,10 @@ npm start           # 启动编译后的 stdio 服务
 
 - [获取模型列表](https://api-docs.deepseek.com/zh-cn/api/list-models/)
 - [查询余额](https://api-docs.deepseek.com/zh-cn/api/get-user-balance/)
+- [上传文件](https://api-docs.deepseek.com/zh-cn/api/create-file/)
+- [列出文件](https://api-docs.deepseek.com/zh-cn/api/list-files/)
+- [查询文件](https://api-docs.deepseek.com/zh-cn/api/retrieve-file/)
+- [删除文件](https://api-docs.deepseek.com/zh-cn/api/delete-file/)
 - [网页搜索](https://api-docs.deepseek.com/zh-cn/api/search/)
 - [网页抓取](https://api-docs.deepseek.com/zh-cn/api/fetch/)
 - [OCR](https://api-docs.deepseek.com/zh-cn/api/ocr/)
