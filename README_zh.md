@@ -2,7 +2,7 @@
 
 # deepseek-tools-mcp
 
-**面向 DeepSeek API 的 stdio Model Context Protocol (MCP) 服务** —— 支持对话补全、Responses、Anthropic 兼容 Messages、FIM 补全、模型列表查询、余额查询、文件管理、网页与图片搜索、网页抓取、OCR、语音合成（TTS）和语音识别（ASR）。
+**面向 DeepSeek API 的 stdio Model Context Protocol (MCP) 服务** —— 支持对话补全、Responses、Messages、FIM 补全、模型列表查询、余额查询、文件管理、网页与图片搜索、网页抓取、OCR、语音合成（TTS）和语音识别（ASR）。
 
 ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)
@@ -25,8 +25,8 @@
 
 ## 功能特性
 
-- **完整覆盖 15 个 DeepSeek API** —— Chat Completions、Responses、Anthropic 兼容 Messages、FIM 补全（Beta）、模型列表、账户余额、Files API（上传/列出/查询/删除）、网页与图片搜索、网页抓取、OCR、TTS 与 ASR。
-- **感知协议差异的推理路由** —— Chat Completions 传入 `prefix: true` 时自动路由到 `/beta/chat/completions`；Messages API 引用 Files API 文件时自动附加 `anthropic-beta: files-api-2025-04-14` 请求头；FIM 补全调用 `/beta/completions`。
+- **完整覆盖 15 个 DeepSeek API** —— Chat Completions、Responses、Messages、FIM 补全（Beta）、模型列表、账户余额、Files API（上传/列出/查询/删除）、网页与图片搜索、网页抓取、OCR、TTS 与 ASR。
+- **感知协议差异的推理路由** —— Chat Completions 传入 `prefix: true` 时自动路由到 `/beta/chat/completions`；Messages API 引用 Files API 文件时自动附加所需的 Files API Beta 请求头；FIM 补全调用 `/beta/completions`。
 - **灵活的二进制输入** —— 文件上传、OCR、ASR 与以图搜图均支持本地文件路径或纯标准 Base64 输入（以图搜图额外支持 HTTP/HTTPS URL）。
 - **安全的流式 TTS** —— 先将音频流写入同级临时文件，完成后再原子重命名，避免产生截断文件；并支持按需返回内联 Base64 MCP `audio` 内容块。
 - **适配上传与 OCR 协议细节** —— Files API 文档解析严格将 `purpose` 置于 `file` 字段之前；OCR 严格仅发送 `purpose` 和 `file` 两个表单字段，透明解析响应开头的保活换行符，并识别 HTTP 200 响应体中嵌入的 `{ "error": ... }` 错误。
@@ -38,35 +38,27 @@
 
 ### 环境要求
 
-- **Node.js** `>= 22`
+- **Node.js** `>= 22`（含 `npm`）
+- **Git**（供 `npx` 从 GitHub 拉取仓库）
 - 在 [DeepSeek 开放平台](https://platform.deepseek.com/) 获取的 **API Key**
 
-### 安装与构建
-
-```bash
-git clone https://github.com/ttianeo/deepseek_tools_mcp.git
-cd deepseek_tools_mcp
-npm install
-npm run build
-```
-
-构建后会将 `src/` 中的 TypeScript 编译到 `dist/`，stdio 入口文件为 `dist/index.js`。
+无需手动克隆或构建——`npx` 会直接从 GitHub 拉取仓库，并通过 `prepare` 脚本自动完成构建。
 
 ## 客户端配置
 
-将下方示例中的 `/absolute/path/to/deepseek_tools_mcp` 替换为你的本地克隆绝对路径，并填入 `DEEPSEEK_API_KEY`。
+将以下配置添加到你的 MCP 客户端中，并填入 `DEEPSEEK_API_KEY`：
 
 <details open>
-<summary><strong>Claude Desktop / 通用 MCP 客户端</strong></summary>
+<summary><strong>通用 MCP 客户端</strong></summary>
 
-将以下配置添加到 `claude_desktop_config.json`（或对应客户端的 MCP 配置文件）：
+将以下配置添加到 MCP 客户端配置文件：
 
 ```json
 {
   "mcpServers": {
     "deepseek-tools": {
-      "command": "node",
-      "args": ["/absolute/path/to/deepseek_tools_mcp/dist/index.js"],
+      "command": "npx",
+      "args": ["-y", "github:ttianeo/deepseek_tools_mcp"],
       "env": {
         "DEEPSEEK_API_KEY": "your-deepseek-api-key"
       }
@@ -86,8 +78,8 @@ npm run build
 {
   "mcpServers": {
     "deepseek-tools": {
-      "command": "node",
-      "args": ["/absolute/path/to/deepseek_tools_mcp/dist/index.js"],
+      "command": "npx",
+      "args": ["-y", "github:ttianeo/deepseek_tools_mcp"],
       "env": {
         "DEEPSEEK_API_KEY": "your-deepseek-api-key"
       }
@@ -108,8 +100,8 @@ npm run build
   "servers": {
     "deepseek-tools": {
       "type": "stdio",
-      "command": "node",
-      "args": ["/absolute/path/to/deepseek_tools_mcp/dist/index.js"],
+      "command": "npx",
+      "args": ["-y", "github:ttianeo/deepseek_tools_mcp"],
       "env": {
         "DEEPSEEK_API_KEY": "your-deepseek-api-key"
       }
@@ -120,6 +112,10 @@ npm run build
 
 </details>
 
+> **提示：** 如需锁定特定分支、标签或提交，可在末尾追加 `#<ref>`（例如 `"github:ttianeo/deepseek_tools_mcp#main"`）。
+>
+> **npm 12+ 说明：** 自 npm 12 起，`allow-git` 默认值为 `none`。若 `npx` 报错 `EALLOWGIT`，请在 `args` 中加入 `"--allow-git=all"`（即 `["-y", "--allow-git=all", "github:ttianeo/deepseek_tools_mcp"]`），或执行一次 `npm config set allow-git all`。
+>
 > **提示：** 即使尚未设置 `DEEPSEEK_API_KEY`，服务也能启动并响应 `tools/list`，便于客户端提前读取工具 Schema；在未配置密钥时调用工具会返回 `isError: true` 并提示设置该环境变量。
 
 ## 工具列表
@@ -128,7 +124,7 @@ npm run build
 |----------|----------|------|----------|
 | [`deepseek_create_chat_completion`](#deepseek_create_chat_completion) | `POST /chat/completions`（或 `/beta/chat/completions`） | 只读 | 非流式（`stream: false`）；`max_tokens`: 1–393,216；`stop`: 1–16（每项 512 B） |
 | [`deepseek_create_response`](#deepseek_create_response) | `POST /responses` | 只读 | 非流式（`stream: false`）；无状态（`input` 与 `instructions` 至少传一个） |
-| [`deepseek_create_message`](#deepseek_create_message) | `POST /anthropic/v1/messages` | 只读 | 非流式（`stream: false`）；引用 `file` 时自动附带 `anthropic-beta`；`stop_sequences`: 1–16 |
+| [`deepseek_create_message`](#deepseek_create_message) | [Messages API](https://api-docs.deepseek.com/zh-cn/api/create-message/) | 只读 | 非流式（`stream: false`）；引用 `file` 时自动附带 Beta 请求头；`stop_sequences`: 1–16 |
 | [`deepseek_create_completion`](#deepseek_create_completion) | `POST /beta/completions` | 只读 | 非流式（`stream: false`）；`echo: true` 与 `suffix`/`logprobs` 互斥 |
 | [`deepseek_list_models`](#deepseek_list_models) | `GET /models` | 只读 | — |
 | [`deepseek_get_user_balance`](#deepseek_get_user_balance) | `GET /user/balance` | 只读 | — |
@@ -172,11 +168,11 @@ npm run build
 
 <a id="deepseek_create_message"></a>
 <details>
-<summary><strong><code>deepseek_create_message</code></strong> —— 创建 Anthropic 兼容消息（Messages API）</summary>
+<summary><strong><code>deepseek_create_message</code></strong> —— 创建消息（Messages API）</summary>
 
-封装 `POST /anthropic/v1/messages`。当任意 `image` 或 `document` 内容块（含 `tool_result.content` 内部）包含 `source.type: "file"` 时，自动附加 `anthropic-beta: files-api-2025-04-14` 请求头。
+封装 DeepSeek [Messages API](https://api-docs.deepseek.com/zh-cn/api/create-message/)。当任意 `image` 或 `document` 内容块（含 `tool_result.content` 内部）包含 `source.type: "file"` 时，自动附加所需的 Files API Beta 请求头。
 
-- **必填：** `model`（DeepSeek 模型 ID 或 Claude 别名）、`messages`（支持 `user`、`assistant`、`system`、`latest_reminder`）。
+- **必填：** `model`（如 `"deepseek-flash"`、`"deepseek-v4-pro"`）、`messages`（支持 `user`、`assistant`、`system`、`latest_reminder`）。
 - **主要参数：** `system`、`max_tokens`、`thinking`（`enabled` / `disabled` / `adaptive`）、`output_config`（`{ effort }`）、`stop_sequences`、`temperature`、`top_p`、`tools`（客户端工具省略 `type`；服务端工具支持 `deepseek_web_search`、`deepseek_read_url`、`web_search_*` 及 `defer_loading`）、`tool_choice`、`metadata`（`{ user_id }`）、`safety_check`、`title`。
 - **前置校验：** `user` 消息中所有 `tool_result` 必须位于文本/图片块之前；`system` 消息不能出现在 `assistant tool_use` 与其 `tool_result` 之间；`latest_reminder` 必须紧邻在 `user` 之前；校验延迟加载规则及思考模式下的 `tool_choice` 限制。
 
@@ -419,6 +415,10 @@ deepseek_tools_mcp/
 ## 开发与测试
 
 ```bash
+git clone https://github.com/ttianeo/deepseek_tools_mcp.git
+cd deepseek_tools_mcp
+npm install         # 安装依赖并通过 prepare 自动构建
+
 npm run typecheck   # 仅类型检查，不生成构建产物
 npm run build       # 编译 TypeScript 到 dist/
 npm test            # 运行 Vitest 单元与集成测试

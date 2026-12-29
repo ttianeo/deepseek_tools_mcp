@@ -2,7 +2,7 @@
 
 # deepseek-tools-mcp
 
-**A stdio Model Context Protocol (MCP) server for DeepSeek's APIs** — chat completions, responses, Anthropic-compatible messages, FIM completions, models, balance, files, web & image search, page fetch, OCR, text-to-speech, and speech-to-text.
+**A stdio Model Context Protocol (MCP) server for DeepSeek's APIs** — chat completions, responses, messages, FIM completions, models, balance, files, web & image search, page fetch, OCR, text-to-speech, and speech-to-text.
 
 ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)
@@ -25,8 +25,8 @@
 
 ## Features
 
-- **Complete coverage of 15 DeepSeek APIs** — Chat Completions, Responses, Anthropic-compatible Messages, FIM Completions (Beta), model discovery, account balance, Files API (`create`, `list`, `retrieve`, `delete`), web/image search, web page fetch, OCR, TTS, and ASR.
-- **Protocol-aware inference routing** — automatically routes Chat Completions prefix continuation (`prefix: true`) to `/beta/chat/completions`, attaches `anthropic-beta: files-api-2025-04-14` when Messages API references Files API sources, and sends FIM requests to `/beta/completions`.
+- **Complete coverage of 15 DeepSeek APIs** — Chat Completions, Responses, Messages, FIM Completions (Beta), model discovery, account balance, Files API (`create`, `list`, `retrieve`, `delete`), web/image search, web page fetch, OCR, TTS, and ASR.
+- **Protocol-aware inference routing** — automatically routes Chat Completions prefix continuation (`prefix: true`) to `/beta/chat/completions`, attaches the required Files API beta header when Messages API references Files API sources, and sends FIM requests to `/beta/completions`.
 - **Flexible binary inputs** — Files upload, OCR, ASR, and image-to-image search accept either local file paths or pure standard Base64 (plus HTTP/HTTPS URLs for image search).
 - **Safe streaming TTS** — streams audio to a temporary sibling file and atomically renames it into place, preventing truncated files; optionally returns inline Base64 MCP `audio` blocks.
 - **Protocol-aware uploads & OCR** — sends `purpose` before `file` for Files API document parsing, sends only `purpose` and `file` for OCR, parses leading keep-alive newlines transparently, and detects embedded HTTP 200 `{ "error": ... }` failures.
@@ -38,35 +38,27 @@
 
 ### Prerequisites
 
-- **Node.js** `>= 22`
+- **Node.js** `>= 22` (with `npm`)
+- **Git** (used by `npx` to fetch the repository)
 - A **DeepSeek API key** from the [DeepSeek Platform](https://platform.deepseek.com/)
 
-### Install & Build
-
-```bash
-git clone https://github.com/ttianeo/deepseek_tools_mcp.git
-cd deepseek_tools_mcp
-npm install
-npm run build
-```
-
-This compiles TypeScript sources from `src/` into `dist/`, with the stdio entrypoint at `dist/index.js`.
+No manual clone or build is required — `npx` fetches the repository from GitHub and builds it automatically via the `prepare` script.
 
 ## Client Setup
 
-Replace `/absolute/path/to/deepseek_tools_mcp` with your local clone path and set `DEEPSEEK_API_KEY`.
+Add the server to your MCP client configuration and set `DEEPSEEK_API_KEY`:
 
 <details open>
-<summary><strong>Claude Desktop / Generic MCP Client</strong></summary>
+<summary><strong>Generic MCP Client</strong></summary>
 
-Add the server to your `claude_desktop_config.json` (or equivalent MCP client configuration):
+Add the server to your MCP client configuration file:
 
 ```json
 {
   "mcpServers": {
     "deepseek-tools": {
-      "command": "node",
-      "args": ["/absolute/path/to/deepseek_tools_mcp/dist/index.js"],
+      "command": "npx",
+      "args": ["-y", "github:ttianeo/deepseek_tools_mcp"],
       "env": {
         "DEEPSEEK_API_KEY": "your-deepseek-api-key"
       }
@@ -86,8 +78,8 @@ Add to `.cursor/mcp.json` (project-level) or `~/.cursor/mcp.json` (global):
 {
   "mcpServers": {
     "deepseek-tools": {
-      "command": "node",
-      "args": ["/absolute/path/to/deepseek_tools_mcp/dist/index.js"],
+      "command": "npx",
+      "args": ["-y", "github:ttianeo/deepseek_tools_mcp"],
       "env": {
         "DEEPSEEK_API_KEY": "your-deepseek-api-key"
       }
@@ -108,8 +100,8 @@ Add to `.vscode/mcp.json`:
   "servers": {
     "deepseek-tools": {
       "type": "stdio",
-      "command": "node",
-      "args": ["/absolute/path/to/deepseek_tools_mcp/dist/index.js"],
+      "command": "npx",
+      "args": ["-y", "github:ttianeo/deepseek_tools_mcp"],
       "env": {
         "DEEPSEEK_API_KEY": "your-deepseek-api-key"
       }
@@ -120,6 +112,10 @@ Add to `.vscode/mcp.json`:
 
 </details>
 
+> **Tip:** To pin a specific branch, tag, or commit, append `#<ref>` (for example, `"github:ttianeo/deepseek_tools_mcp#main"`).
+>
+> **npm 12+ note:** Starting with npm 12, `allow-git` defaults to `none`. If `npx` fails with `EALLOWGIT`, add `"--allow-git=all"` to `args` (i.e. `["-y", "--allow-git=all", "github:ttianeo/deepseek_tools_mcp"]`) or run `npm config set allow-git all` once.
+>
 > **Tip:** The server starts and responds to `tools/list` even when `DEEPSEEK_API_KEY` is unset, so MCP clients can inspect tool schemas before credentials are configured. Calling any tool without the key returns an `isError: true` message telling you to set it.
 
 ## Tools
@@ -128,7 +124,7 @@ Add to `.vscode/mcp.json`:
 |------|----------|------|------------|
 | [`deepseek_create_chat_completion`](#deepseek_create_chat_completion) | `POST /chat/completions` (or `/beta/chat/completions`) | Read-only | Non-streaming (`stream: false`); `max_tokens`: 1–393,216; `stop`: 1–16 (512 B each) |
 | [`deepseek_create_response`](#deepseek_create_response) | `POST /responses` | Read-only | Non-streaming (`stream: false`); stateless (`input` or `instructions` required) |
-| [`deepseek_create_message`](#deepseek_create_message) | `POST /anthropic/v1/messages` | Read-only | Non-streaming (`stream: false`); auto `anthropic-beta` for `file` sources; `stop_sequences`: 1–16 |
+| [`deepseek_create_message`](#deepseek_create_message) | [Messages API](https://api-docs.deepseek.com/api/create-message/) | Read-only | Non-streaming (`stream: false`); auto beta header for `file` sources; `stop_sequences`: 1–16 |
 | [`deepseek_create_completion`](#deepseek_create_completion) | `POST /beta/completions` | Read-only | Non-streaming (`stream: false`); `echo` mutually exclusive with `suffix`/`logprobs` |
 | [`deepseek_list_models`](#deepseek_list_models) | `GET /models` | Read-only | — |
 | [`deepseek_get_user_balance`](#deepseek_get_user_balance) | `GET /user/balance` | Read-only | — |
@@ -172,11 +168,11 @@ Wraps `POST /responses` (OpenAI Responses format).
 
 <a id="deepseek_create_message"></a>
 <details>
-<summary><strong><code>deepseek_create_message</code></strong> — Create an Anthropic-compatible Messages API response</summary>
+<summary><strong><code>deepseek_create_message</code></strong> — Create a Messages API response</summary>
 
-Wraps `POST /anthropic/v1/messages`. Automatically attaches `anthropic-beta: files-api-2025-04-14` when any `image` or `document` block (including nested inside `tool_result.content`) uses `source.type: "file"`.
+Wraps DeepSeek's [Messages API](https://api-docs.deepseek.com/api/create-message/). Automatically attaches the required Files API beta header when any `image` or `document` block (including nested inside `tool_result.content`) uses `source.type: "file"`.
 
-- **Required:** `model` (DeepSeek IDs or Claude aliases), `messages` (roles: `user`, `assistant`, `system`, `latest_reminder`).
+- **Required:** `model` (e.g. `"deepseek-flash"`, `"deepseek-v4-pro"`), `messages` (roles: `user`, `assistant`, `system`, `latest_reminder`).
 - **Key options:** `system`, `max_tokens`, `thinking` (`enabled` / `disabled` / `adaptive`), `output_config` (`{ effort }`), `stop_sequences`, `temperature`, `top_p`, `tools` (client tools omit `type`; server tools include `deepseek_web_search`, `deepseek_read_url`, `web_search_*`; supports `defer_loading`), `tool_choice`, `metadata` (`{ user_id }`), `safety_check`, `title`.
 - **Pre-flight checks:** `tool_result` blocks must precede text/image blocks in `user` messages; `system` cannot sit between assistant `tool_use` and its `tool_result`; `latest_reminder` must precede `user`; deferred loading rules and thinking-mode `tool_choice` restrictions are enforced.
 
@@ -419,6 +415,10 @@ deepseek_tools_mcp/
 ## Development
 
 ```bash
+git clone https://github.com/ttianeo/deepseek_tools_mcp.git
+cd deepseek_tools_mcp
+npm install         # Installs dependencies and runs build via prepare
+
 npm run typecheck   # Type-check without emitting
 npm run build       # Compile TypeScript to dist/
 npm test            # Run Vitest unit and integration tests
