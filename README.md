@@ -1,20 +1,31 @@
 <div align="center">
 
-# deepseek-tools-mcp
+# DeepSeek Tools MCP
 
-**A stdio Model Context Protocol (MCP) server for DeepSeek's APIs** — chat completions, responses, messages, FIM completions, models, balance, files, web & image search, page fetch, OCR, text-to-speech, and speech-to-text.
+**A stdio Model Context Protocol (MCP) server for 15 DeepSeek APIs — inference, models, balance, files, web and image search, page fetch, OCR, TTS, and ASR — with strict pre-flight validation and secret redaction.**
 
-[![npm](https://img.shields.io/npm/v/%40tianeo%2Fdeepseek-tools-mcp)](https://www.npmjs.com/package/@tianeo/deepseek-tools-mcp)
-![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white)
-![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)
-![MCP SDK](https://img.shields.io/badge/MCP_SDK-v2-000000)
-![Zod](https://img.shields.io/badge/Zod-v4-3E67B1?logo=zod&logoColor=white)
-![Transport](https://img.shields.io/badge/transport-stdio-blue)
-[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+<p>
+  <a href="https://www.npmjs.com/package/@tianeo/deepseek-tools-mcp"><img src="https://img.shields.io/npm/v/%40tianeo%2Fdeepseek-tools-mcp?logo=npm&color=CB3837" alt="npm version" /></a>
+  <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white" alt="Node.js >= 22" />
+  <img src="https://img.shields.io/badge/MCP-stdio-4A90E2" alt="MCP stdio" />
+  <img src="https://img.shields.io/badge/Tools-15%20DeepSeek%20APIs-4D6BFE" alt="Tools 15 DeepSeek APIs" />
+  <a href="https://github.com/ttianeo/deepseek_tools_mcp/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-blue" alt="License MITNC-1.1" /></a>
+</p>
 
-**English** | [中文](README_zh.md)
+<p>
+  <strong>English</strong> | <a href="README_zh.md">简体中文</a>
+</p>
 
-[Features](#features) · [Quick Start](#quick-start) · [Client Setup](#client-setup) · [Tools](#tools) · [Configuration](#configuration) · [Development](#development)
+<p>
+  <a href="#features">Features</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#client-setup">Client Setup</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#mcp-reference">Tools</a> ·
+  <a href="#configuration">Configuration</a> ·
+  <a href="#troubleshooting">Troubleshooting</a> ·
+  <a href="#security">Security</a>
+</p>
 
 </div>
 
@@ -22,36 +33,42 @@
 
 ## Overview
 
-`deepseek-tools-mcp` exposes 15 DeepSeek API endpoints as strongly typed MCP tools over `stdio`. Built on Node.js 22+'s native `fetch`, [`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2, and Zod v4, it provides JSON Schema discovery with rich field descriptions, structured outputs (`outputSchema` + `structuredContent`), and defensive validation for files, URLs, and streaming responses.
+`deepseek-tools-mcp` is a standard Model Context Protocol (MCP) server over `stdio` that exposes 15 DeepSeek API endpoints as strongly typed MCP tools. Built on Node.js 22+'s native `fetch`, [`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2, and Zod v4, it provides JSON Schema discovery, structured outputs (`outputSchema` + `structuredContent`), protocol-aware routing, and defensive pre-flight checks for files, URLs, and streaming responses.
+
+```mermaid
+flowchart LR
+    AI["MCP Client<br/>(Cursor / VS Code / CLI)"] -->|"MCP stdio<br/>15 typed tools"| Server["deepseek-tools-mcp<br/>(Zod v4 · Pre-flight Checks · Redaction)"]
+    Server -->|"HTTPS (native fetch)<br/>Bearer Auth"| API["DeepSeek API<br/>Inference · Models · Balance<br/>Files · Search · Fetch · OCR · TTS · ASR"]
+    Server <-->|"Local I/O<br/>binary inputs & atomic TTS write"| Disk["Local Files<br/>(paths / Base64 / output_path)"]
+```
 
 ## Features
 
-- **Complete coverage of 15 DeepSeek APIs** — Chat Completions, Responses, Messages, FIM Completions (Beta), model discovery, account balance, Files API (`create`, `list`, `retrieve`, `delete`), web/image search, web page fetch, OCR, TTS, and ASR.
-- **Protocol-aware inference routing** — automatically routes Chat Completions prefix continuation (`prefix: true`) to `/beta/chat/completions`, attaches the required Files API beta header when Messages API references Files API sources, and sends FIM requests to `/beta/completions`.
-- **Flexible binary inputs** — Files upload, OCR, ASR, and image-to-image search accept either local file paths or pure standard Base64 (plus HTTP/HTTPS URLs for image search).
-- **Safe streaming TTS** — streams audio to a temporary sibling file and atomically renames it into place, preventing truncated files; optionally returns inline Base64 MCP `audio` blocks.
-- **Protocol-aware uploads & OCR** — sends `purpose` before `file` for Files API document parsing, sends only `purpose` and `file` for OCR, parses leading keep-alive newlines transparently, and detects embedded HTTP 200 `{ "error": ... }` failures.
-- **Strict pre-flight validation** — enforces URL safety (no credentials, max length), bare upload filenames (including 512-byte limit for Files API), safe `file_id` path parameters, size limits, and TTS billed-character limits before making network calls.
-- **Lazy API key handling & secret redaction** — starts and serves `tools/list` without `DEEPSEEK_API_KEY`, returns actionable `isError` messages when unset, and redacts any echoed key from error output.
-- **Zero-dependency HTTP layer** — uses Node.js 22+ built-in `fetch`, `FormData`, `Blob`, and `AbortSignal.timeout`.
+- **Coverage of 15 DeepSeek APIs**: Chat Completions, Responses, Messages, FIM Completions (Beta), model discovery, account balance, Files API (`create`, `list`, `retrieve`, `delete`), web and image search, page fetch, OCR, TTS, and ASR.
+- **Protocol-aware inference routing**: Routes Chat Completions prefix continuation (`prefix: true`) to `/beta/chat/completions`, attaches the required Files API beta header when Messages API references `file` sources, and sends FIM requests to `/beta/completions`.
+- **Flexible binary inputs**: Files upload, OCR, ASR, and image-to-image search accept either local file paths or pure standard Base64 (plus HTTP/HTTPS URLs for image search).
+- **Safe streaming TTS**: Streams synthesized audio to a temporary sibling file and atomically renames it into place to avoid truncated files; optionally attaches inline Base64 MCP `audio` blocks.
+- **Protocol-aware uploads and OCR**: Sends `purpose` before `file` for Files API document parsing, sends only `purpose` and `file` for OCR, strips leading keep-alive newlines transparently, and detects embedded HTTP 200 `{ "error": ... }` failures.
+- **Strict pre-flight validation**: Rejects unsafe URLs, path separators in upload `filename` and `file_id`, `data:` URI prefixes on Base64 inputs, oversized files, and TTS billed-character overflows before making network calls.
+- **Lazy API key handling and secret redaction**: Starts and responds to `tools/list` without `DEEPSEEK_API_KEY`, returns actionable `isError` hints when unset, and redacts echoed keys from error messages.
+- **Zero-dependency HTTP layer**: Uses Node.js 22+ built-in `fetch`, `FormData`, `Blob`, and `AbortSignal.timeout`.
 
-## Quick Start
+## Prerequisites
 
-### Prerequisites
-
-- **Node.js** `>= 22` (with `npm`)
+- **Node.js** `>= 22` (`npx` ships with Node.js)
 - A **DeepSeek API key** from the [DeepSeek Platform](https://platform.deepseek.com/)
 
 No manual clone or build is required — `npx` downloads the prebuilt package directly from npm.
 
-## Client Setup
+## Quick Start
 
-Add the server to your MCP client configuration and set `DEEPSEEK_API_KEY`:
+Run the server directly with `npx`:
 
-<details open>
-<summary><strong>Generic MCP Client</strong></summary>
+```bash
+npx -y @tianeo/deepseek-tools-mcp
+```
 
-Add the server to your MCP client configuration file:
+Add the standard `mcpServers` entry to your MCP client:
 
 ```json
 {
@@ -67,12 +84,14 @@ Add the server to your MCP client configuration file:
 }
 ```
 
-</details>
+## Client Setup
+
+The server speaks standard MCP over `stdio` and works across MCP-compatible clients.
 
 <details>
 <summary><strong>Cursor</strong></summary>
 
-Add to `.cursor/mcp.json` (project-level) or `~/.cursor/mcp.json` (global):
+Add to `.cursor/mcp.json` or `~/.cursor/mcp.json`:
 
 ```json
 {
@@ -91,7 +110,7 @@ Add to `.cursor/mcp.json` (project-level) or `~/.cursor/mcp.json` (global):
 </details>
 
 <details>
-<summary><strong>VS Code (GitHub Copilot MCP)</strong></summary>
+<summary><strong>VS Code / GitHub Copilot</strong></summary>
 
 Add to `.vscode/mcp.json`:
 
@@ -112,63 +131,118 @@ Add to `.vscode/mcp.json`:
 
 </details>
 
-> **Tip:** To pin a specific version, append `@<version>` (for example, `"@tianeo/deepseek-tools-mcp@0.1.0"`).
->
-> **Tip:** You can also install globally with `npm install -g @tianeo/deepseek-tools-mcp` and set `"command": "deepseek-tools-mcp"` (no `args` needed).
->
-> **Tip:** The server starts and responds to `tools/list` even when `DEEPSEEK_API_KEY` is unset, so MCP clients can inspect tool schemas before credentials are configured. Calling any tool without the key returns an `isError: true` message telling you to set it.
+<details>
+<summary><strong>Windsurf</strong></summary>
 
-## Tools
+Add to your Windsurf MCP config (`mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "deepseek-tools": {
+      "command": "npx",
+      "args": ["-y", "@tianeo/deepseek-tools-mcp"],
+      "env": {
+        "DEEPSEEK_API_KEY": "your-deepseek-api-key"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><strong>Codex CLI</strong></summary>
+
+Add to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.deepseek-tools]
+command = "npx"
+args = ["-y", "@tianeo/deepseek-tools-mcp"]
+
+[mcp_servers.deepseek-tools.env]
+DEEPSEEK_API_KEY = "your-deepseek-api-key"
+```
+
+</details>
+
+<details>
+<summary><strong>OpenCode</strong></summary>
+
+Add to `opencode.json`:
+
+```json
+{
+  "mcp": {
+    "deepseek-tools": {
+      "type": "local",
+      "command": ["npx", "-y", "@tianeo/deepseek-tools-mcp"],
+      "environment": {
+        "DEEPSEEK_API_KEY": "{env:DEEPSEEK_API_KEY}"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+## Usage
+
+Once connected, you can prompt your AI client to call DeepSeek APIs directly.
+
+- **Search and read documentation**: *"Use `deepseek_search` to find recent DeepSeek API updates on `site:api-docs.deepseek.com`, then fetch the most relevant page with `deepseek_fetch`."*
+- **OCR a scanned PDF or image**: *"Run `deepseek_ocr` with `rich_layout_recognition` on `./docs/paper.pdf` and summarize the extracted tables."*
+- **Upload and query documents**: *"Upload `./report.pdf` via `deepseek_create_file` with `expires_after_seconds: 3600`, ask `deepseek_create_message` to extract the key metrics, and remove the file afterward with `deepseek_delete_file`."*
+- **Synthesize or transcribe audio**: *"Convert this summary to a WAV file using `deepseek_tts` with voice `stella`, or transcribe `./meeting.wav` with `deepseek_asr`."*
+- **Check models and balance**: *"List available models with `deepseek_list_models` and check my remaining balance with `deepseek_get_user_balance`."*
+
+## MCP Reference
+
+### Tools
 
 | Tool | Endpoint | Mode | Key Limits |
 |------|----------|------|------------|
-| [`deepseek_create_chat_completion`](#deepseek_create_chat_completion) | `POST /chat/completions` (or `/beta/chat/completions`) | Read-only | Non-streaming (`stream: false`); `max_tokens`: 1–393,216; `stop`: 1–16 (512 B each) |
-| [`deepseek_create_response`](#deepseek_create_response) | `POST /responses` | Read-only | Non-streaming (`stream: false`); stateless (`input` or `instructions` required) |
-| [`deepseek_create_message`](#deepseek_create_message) | [Messages API](https://api-docs.deepseek.com/api/create-message/) | Read-only | Non-streaming (`stream: false`); auto beta header for `file` sources; `stop_sequences`: 1–16 |
-| [`deepseek_create_completion`](#deepseek_create_completion) | `POST /beta/completions` | Read-only | Non-streaming (`stream: false`); `echo` mutually exclusive with `suffix`/`logprobs` |
-| [`deepseek_list_models`](#deepseek_list_models) | `GET /models` | Read-only | — |
-| [`deepseek_get_user_balance`](#deepseek_get_user_balance) | `GET /user/balance` | Read-only | — |
-| [`deepseek_create_file`](#deepseek_create_file) | `POST /files` | Uploads file | Images: 64 MiB; PDF/Word/PPT: 100 MiB; text/spreadsheets/ebooks: 32 MiB; filename: 512 B; 25 GiB / 10,000 files |
-| [`deepseek_list_files`](#deepseek_list_files) | `GET /files` | Read-only | `limit`: 1–1,000 (default 1,000) |
-| [`deepseek_retrieve_file`](#deepseek_retrieve_file) | `GET /files/:file_id` | Read-only | — |
-| [`deepseek_delete_file`](#deepseek_delete_file) | `DELETE /files/:file_id` | Destructive | — |
-| [`deepseek_search`](#deepseek_search) | `POST /v1/tools/search` | Read-only | `count`: 1–50; query: 1–10,000 chars; image: 32 MiB; body: 48 MiB; 100 QPS |
-| [`deepseek_fetch`](#deepseek_fetch) | `POST /v1/tools/fetch` | Read-only | HTTP/HTTPS URL, max 8,192 chars, no credentials; 25 QPS (+ per-domain) |
-| [`deepseek_ocr`](#deepseek_ocr) | `POST /v1/tools/ocr` | Read-only | 100 MiB, 1,000 pages, 180s window, 15 concurrent jobs |
-| [`deepseek_tts`](#deepseek_tts) | `POST /v1/tools/tts` | Writes file | 10,000 billed chars (Han=2, others=1), 64 KiB body, up to 30 min audio, 50 concurrent requests |
-| [`deepseek_asr`](#deepseek_asr) | `POST /v1/tools/asr` | Read-only | 8 MiB, 120 seconds, 50 concurrent requests |
+| `deepseek_create_chat_completion` | `POST /chat/completions` (or `/beta/chat/completions`) | Read-only | Non-streaming (`stream: false`); `max_tokens`: 1–393,216; `stop`: 1–16 (512 B each) |
+| `deepseek_create_response` | `POST /responses` | Read-only | Non-streaming (`stream: false`); stateless (`input` or `instructions` required) |
+| `deepseek_create_message` | [Messages API](https://api-docs.deepseek.com/api/create-message/) | Read-only | Non-streaming (`stream: false`); auto beta header for `file` sources; `stop_sequences`: 1–16 |
+| `deepseek_create_completion` | `POST /beta/completions` | Read-only | Non-streaming (`stream: false`); `echo` mutually exclusive with `suffix`/`logprobs` |
+| `deepseek_list_models` | `GET /models` | Read-only | — |
+| `deepseek_get_user_balance` | `GET /user/balance` | Read-only | — |
+| `deepseek_create_file` | `POST /files` | Writes remote | Images: 64 MiB; PDF/Word/PPT: 100 MiB; text/spreadsheets/ebooks: 32 MiB; filename: 512 B; 25 GiB / 10,000 files |
+| `deepseek_list_files` | `GET /files` | Read-only | `limit`: 1–1,000 (default 1,000) |
+| `deepseek_retrieve_file` | `GET /files/:file_id` | Read-only | — |
+| `deepseek_delete_file` | `DELETE /files/:file_id` | Destructive | Marked with `destructiveHint: true` |
+| `deepseek_search` | `POST /v1/tools/search` | Read-only | `count`: 1–50; query: 1–10,000 chars; image: 32 MiB; body: 48 MiB; 100 QPS |
+| `deepseek_fetch` | `POST /v1/tools/fetch` | Read-only | HTTP/HTTPS URL, max 8,192 chars, no credentials; 25 QPS (+ per-domain) |
+| `deepseek_ocr` | `POST /v1/tools/ocr` | Read-only | 100 MiB, 1,000 pages, 180s window, 15 concurrent jobs |
+| `deepseek_tts` | `POST /v1/tools/tts` | Writes file | 10,000 billed chars (Han=2, others=1), 64 KiB body, up to 30 min audio, 50 concurrent requests |
+| `deepseek_asr` | `POST /v1/tools/asr` | Read-only | 8 MiB, 120 seconds, 50 concurrent requests |
 
-> **Scope note:** For `deepseek_create_chat_completion`, `deepseek_create_response`, `deepseek_create_message`, and `deepseek_create_completion`, requests always run with `stream: false` (SSE streaming is out of scope because MCP tool calls are single request/response invocations). For `deepseek_tts`, only the HTTP streaming endpoint (`POST /v1/tools/tts`) is wrapped; WebSocket streaming (`wss://api.deepseek.com/v1/tools/tts`) is out of scope.
+> **Scope note:** All inference tools (`deepseek_create_chat_completion`, `deepseek_create_response`, `deepseek_create_message`, `deepseek_create_completion`) run with `stream: false` because MCP tool calls are single request/response invocations. `deepseek_tts` wraps only the HTTP streaming endpoint (`POST /v1/tools/tts`); WebSocket streaming (`wss://api.deepseek.com/v1/tools/tts`) is out of scope.
 
-### Tool Reference
-
-<a id="deepseek_create_chat_completion"></a>
 <details>
-<summary><strong><code>deepseek_create_chat_completion</code></strong> — Create a chat completion</summary>
+<summary><strong>Inference Tools</strong> (Chat Completions, Responses, Messages, FIM)</summary>
 
-Wraps `POST /chat/completions` (and automatically routes to `POST /beta/chat/completions` when any `assistant` message sets `prefix: true`).
+#### `deepseek_create_chat_completion`
+
+Wraps `POST /chat/completions` and automatically routes to `POST /beta/chat/completions` when any `assistant` message sets `prefix: true`.
 
 - **Required:** `model` (e.g. `"deepseek-flash"`, `"deepseek-v4-pro"`), `messages` (roles: `system`, `user`, `assistant`, `tool`, `latest_reminder`).
 - **Key options:** `thinking`, `reasoning_effort`, `max_tokens` (`1–393,216`), `response_format` (`text` / `json_object`), `stop`, `temperature`, `top_p`, `tools` (`function`, `deepseek_web_search`, `deepseek_read_url`), `tool_choice`, `safety_check`, `title`, `logprobs`, `top_logprobs`, `user_id`.
 - **Pre-flight checks:** `latest_reminder` must immediately precede a `user` message; `file` parts require exactly one of `file_id` or `file_data`; `top_logprobs` requires `logprobs: true`; thinking mode rejects named function `tool_choice` and `required` when no web tool is declared.
 
-</details>
-
-<a id="deepseek_create_response"></a>
-<details>
-<summary><strong><code>deepseek_create_response</code></strong> — Create a stateless Responses API response</summary>
+#### `deepseek_create_response`
 
 Wraps `POST /responses` (OpenAI Responses format).
 
 - **Required:** `model`, plus at least one of `input` (string or item array) or `instructions`.
 - **Key options:** `reasoning` (`{ effort }`), `max_output_tokens`, `temperature`, `top_p`, `text` (`format`: `text`, `json_object`, or `json_schema` with `name` + `schema`), `tools` (`function`, `custom` `apply_patch`, `web_search`, client `tool_search`, `deepseek_web_search`, `deepseek_read_url`), `tool_choice`, `top_logprobs`, `user`, `safety_check`, `title`.
-- **Pre-flight checks:** forbids `input_image` in `assistant` messages; enforces `image_url` vs `file_id` mutual exclusivity on `input_image`; rejects mixing `web_search`/`tool_search` with `deepseek_web_search`/`deepseek_read_url`; validates `json_schema` completeness.
+- **Pre-flight checks:** Forbids `input_image` in `assistant` messages; enforces `image_url` vs `file_id` mutual exclusivity on `input_image`; rejects mixing `web_search`/`tool_search` with `deepseek_web_search`/`deepseek_read_url`; validates `json_schema` completeness.
 
-</details>
-
-<a id="deepseek_create_message"></a>
-<details>
-<summary><strong><code>deepseek_create_message</code></strong> — Create a Messages API response</summary>
+#### `deepseek_create_message`
 
 Wraps DeepSeek's [Messages API](https://api-docs.deepseek.com/api/create-message/). Automatically attaches the required Files API beta header when any `image` or `document` block (including nested inside `tool_result.content`) uses `source.type: "file"`.
 
@@ -176,39 +250,33 @@ Wraps DeepSeek's [Messages API](https://api-docs.deepseek.com/api/create-message
 - **Key options:** `system`, `max_tokens`, `thinking` (`enabled` / `disabled` / `adaptive`), `output_config` (`{ effort }`), `stop_sequences`, `temperature`, `top_p`, `tools` (client tools omit `type`; server tools include `deepseek_web_search`, `deepseek_read_url`, `web_search_*`; supports `defer_loading`), `tool_choice`, `metadata` (`{ user_id }`), `safety_check`, `title`.
 - **Pre-flight checks:** `tool_result` blocks must precede text/image blocks in `user` messages; `system` cannot sit between assistant `tool_use` and its `tool_result`; `latest_reminder` must precede `user`; deferred loading rules and thinking-mode `tool_choice` restrictions are enforced.
 
-</details>
+#### `deepseek_create_completion`
 
-<a id="deepseek_create_completion"></a>
-<details>
-<summary><strong><code>deepseek_create_completion</code></strong> — Fill-In-the-Middle (FIM) completion (Beta)</summary>
-
-Wraps `POST /beta/completions`.
+Wraps `POST /beta/completions` for Fill-In-the-Middle (FIM) completion.
 
 - **Required:** `model`, `prompt`.
 - **Key options:** `suffix`, `echo`, `logprobs` (`0–20`), `max_tokens` (`>= 0`), `stop`, `temperature`, `top_p`.
-- **Pre-flight checks:** rejects `echo: true` combined with `suffix` or `logprobs`; validates `stop` sequence limits.
+- **Pre-flight checks:** Rejects `echo: true` combined with `suffix` or `logprobs`; validates `stop` sequence limits.
 
 </details>
 
-<a id="deepseek_list_models"></a>
 <details>
-<summary><strong><code>deepseek_list_models</code></strong> — List available DeepSeek models</summary>
+<summary><strong>Models &amp; Balance Tools</strong></summary>
+
+#### `deepseek_list_models`
 
 Takes no parameters. Returns `{ object: "list", data: [...] }` with each model's `id`, `owned_by`, and optional metadata (`name`, `context_window`, `max_output_tokens`, `input_modalities`, `output_modalities`, `effort`, and `api_capabilities`).
 
-</details>
-
-<a id="deepseek_get_user_balance"></a>
-<details>
-<summary><strong><code>deepseek_get_user_balance</code></strong> — Check account balance</summary>
+#### `deepseek_get_user_balance`
 
 Takes no parameters. Returns `{ is_available, balance_infos }` with `currency` (`CNY` / `USD`), `total_balance`, `granted_balance`, and `topped_up_balance`.
 
 </details>
 
-<a id="deepseek_create_file"></a>
 <details>
-<summary><strong><code>deepseek_create_file</code></strong> — Upload a file to the Files API</summary>
+<summary><strong>Files API Tools</strong> (`create`, `list`, `retrieve`, `delete`)</summary>
+
+#### `deepseek_create_file`
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -216,18 +284,11 @@ Takes no parameters. Returns `{ is_available, balance_infos }` with `currency` (
 | `file_path` | `string` | One of | Local file path to upload. |
 | `file_base64` | `string` | One of | Pure standard Base64 file contents (no `data:` prefix). |
 | `filename` | `string` | With `file_base64` | Bare filename (no path separators, max 512 UTF-8 bytes). Optional override when using `file_path`. |
-| `expires_after_seconds` | `integer` | No | Optional lifetime in seconds (`3,600–2,592,000`, 1 hour to 30 days). Automatically sends `expires_after[anchor]=created_at`. Omit to keep permanently. |
+| `expires_after_seconds` | `integer` | No | Optional lifetime in seconds (`3,600–2,592,000`, 1 hour to 30 days). Sends `expires_after[anchor]=created_at`. Omit to keep permanently. |
 
-**Notes:**
-- Sends `purpose` before `file` as required when uploading documents.
-- For document parsing purposes, the response returns only after server-side parsing succeeds, and disconnecting does **not** cancel parsing.
-- Returns `{ id, object, bytes, created_at, filename, purpose, expires_at? }`.
+Sends `purpose` before `file` as required for document uploads. For document parsing purposes, the response returns only after server-side parsing succeeds, and disconnecting does **not** cancel parsing. Returns `{ id, object, bytes, created_at, filename, purpose, expires_at? }`.
 
-</details>
-
-<a id="deepseek_list_files"></a>
-<details>
-<summary><strong><code>deepseek_list_files</code></strong> — List uploaded files</summary>
+#### `deepseek_list_files`
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -238,11 +299,7 @@ Takes no parameters. Returns `{ is_available, balance_infos }` with `currency` (
 
 Returns `{ object: "list", data: [...], first_id, last_id, has_more }`. Files uploaded for OCR/document parsing appear only after parsing succeeds.
 
-</details>
-
-<a id="deepseek_retrieve_file"></a>
-<details>
-<summary><strong><code>deepseek_retrieve_file</code></strong> — Retrieve file metadata</summary>
+#### `deepseek_retrieve_file`
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -250,23 +307,20 @@ Returns `{ object: "list", data: [...], first_id, last_id, has_more }`. Files up
 
 Returns `{ id, object, bytes, created_at, filename, purpose, expires_at? }`.
 
-</details>
-
-<a id="deepseek_delete_file"></a>
-<details>
-<summary><strong><code>deepseek_delete_file</code></strong> — Delete an uploaded file</summary>
+#### `deepseek_delete_file`
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `file_id` | `string` | Yes | The file identifier to delete (e.g., `file-api-...`). |
 
-Returns `{ id, object: "file", deleted: true }`. Marked as `destructiveHint: true`.
+Returns `{ id, object: "file", deleted: true }`. Marked with `destructiveHint: true`.
 
 </details>
 
-<a id="deepseek_search"></a>
 <details>
-<summary><strong><code>deepseek_search</code></strong> — Web & image search</summary>
+<summary><strong>Web Tools</strong> (Search &amp; Fetch)</summary>
+
+#### `deepseek_search`
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -281,7 +335,6 @@ Returns `{ id, object: "file", deleted: true }`. Marked as `destructiveHint: tru
 | `localization` | `string` | — | Optional IP address for localized results. |
 | `need_content` | `boolean` | `false` | Return page body content (`string` for text search; interleaved text/image segment array for image search). |
 
-**Rules & notes:**
 - For `image_to_image`, provide **exactly one** of `image_url`, `image_base64`, or `image_path`.
 - Supported query operators are forwarded intact: `site:`, `-site:`, `-`, `-"..."`, `"..."`, `lang:`, `after:`, and `before:`.
 - Temporary `image.url` and `image.thumbnail_url` links expire after **7 days**; `image.originurl` may be omitted or unreachable.
@@ -295,11 +348,7 @@ Returns `{ id, object: "file", deleted: true }`. Marked as `destructiveHint: tru
 }
 ```
 
-</details>
-
-<a id="deepseek_fetch"></a>
-<details>
-<summary><strong><code>deepseek_fetch</code></strong> — Fetch a web page as Markdown</summary>
+#### `deepseek_fetch`
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -309,9 +358,10 @@ Returns `{ title, content }` where `content` is the extracted Markdown body.
 
 </details>
 
-<a id="deepseek_ocr"></a>
 <details>
-<summary><strong><code>deepseek_ocr</code></strong> — Document & image OCR</summary>
+<summary><strong>Multimodal Tools</strong> (OCR, TTS, ASR)</summary>
+
+#### `deepseek_ocr`
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -320,18 +370,12 @@ Returns `{ title, content }` where `content` is the extracted Markdown body.
 | `file_base64` | `string` | One of | Pure standard Base64 file contents (no `data:` prefix; max 100 MiB decoded). |
 | `filename` | `string` | With `file_base64` | Bare filename (no path separators). Optional override when using `file_path`. |
 
-**Protocol notes:**
 - Sends only `purpose` and `file` multipart fields (DeepSeek rejects extra fields with HTTP 400).
-- Transparently handles leading keep-alive newlines before the JSON response.
-- Detects post-start errors returned with HTTP 200 and an `{ "error": ... }` body, surfacing them as `isError: true` with retryability hints.
+- Strips leading keep-alive newlines transparently and detects post-start HTTP 200 `{ "error": ... }` failures, returning `isError: true` with retryability hints.
 - Preserves raw `pages[].text` output (including `<｜ref｜>` and `<｜box｜>` tokens with normalized `0–1000` coordinates) and `finish_reason` (`"stop"` or `"length"`).
 - Disconnecting does **not** cancel an in-flight OCR job on DeepSeek's server.
 
-</details>
-
-<a id="deepseek_tts"></a>
-<details>
-<summary><strong><code>deepseek_tts</code></strong> — Text to speech</summary>
+#### `deepseek_tts`
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -353,11 +397,7 @@ Synthesized audio is streamed to a temporary sibling file and atomically renamed
 }
 ```
 
-</details>
-
-<a id="deepseek_asr"></a>
-<details>
-<summary><strong><code>deepseek_asr</code></strong> — Speech to text</summary>
+#### `deepseek_asr`
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -371,10 +411,12 @@ Language is detected automatically. For stereo audio, only the left channel is r
 
 ## Configuration
 
+All runtime settings are configured through environment variables.
+
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `DEEPSEEK_API_KEY` | Yes (at call time) | — | Bearer API key sent in the `Authorization` header. |
-| `DEEPSEEK_BASE_URL` | No | `https://api.deepseek.com` | Base API URL (trailing slashes are stripped). |
+| `DEEPSEEK_BASE_URL` | No | `https://api.deepseek.com` | Base API URL (`http://` or `https://`; trailing slashes are stripped). |
 | `DEEPSEEK_TIMEOUT_MS` | No | `60000` | Timeout in ms for `models`, `balance`, `list/retrieve/delete files`, `search`, and `fetch`. |
 | `DEEPSEEK_INFERENCE_TIMEOUT_MS` | No | `300000` | Timeout in ms for `create_chat_completion`, `create_response`, `create_message`, and `create_completion`. |
 | `DEEPSEEK_FILES_TIMEOUT_MS` | No | `210000` | Timeout in ms for `deepseek_create_file` upload and synchronous document parsing. |
@@ -384,15 +426,72 @@ Language is detected automatically. For stereo audio, only the left channel is r
 | `DEEPSEEK_TTS_OUTPUT_DIR` | No | `<os.tmpdir()>/deepseek-tools-mcp-tts` | Directory used when `output_path` is omitted in `deepseek_tts`. |
 | `DEEPSEEK_TTS_MAX_INLINE_BYTES` | No | `1048576` (1 MiB) | Max byte threshold for inline Base64 audio when `return_audio` is `"auto"`. |
 
-## Error Handling & Security
+Example overriding optional defaults in `mcpServers`:
 
-- **Actionable errors:** Parses OpenAI-compatible `{ error: { message, type, code } }` responses, classifies HTTP `408`/`429`/`5xx` (and transient OCR errors) as retryable, and surfaces clear hints for `400` (`Content Exists Risk`), `401`, `402`, `403`, `404`, and `413`.
-- **No blind auto-retries:** Avoids duplicate billing or consuming extra concurrency slots on non-trivial endpoints.
-- **Secret protection:** `DEEPSEEK_API_KEY` is never logged to stdout/stderr and is scrubbed (`[REDACTED]`) if echoed in an error response.
-- **Clean stdio stream:** Diagnostics are written exclusively to `stderr`; `stdout` is reserved for MCP protocol frames.
-- **Input hygiene:** Rejects `data:` URI prefixes on Base64 inputs, URLs containing embedded credentials, path separators in upload `filename` and `file_id` values, and oversized files before reading them into memory.
+```json
+{
+  "mcpServers": {
+    "deepseek-tools": {
+      "command": "npx",
+      "args": ["-y", "@tianeo/deepseek-tools-mcp"],
+      "env": {
+        "DEEPSEEK_API_KEY": "your-deepseek-api-key",
+        "DEEPSEEK_TTS_OUTPUT_DIR": "/path/to/audio-output",
+        "DEEPSEEK_OCR_TIMEOUT_MS": "240000"
+      }
+    }
+  }
+}
+```
 
-## Project Structure
+## Troubleshooting
+
+<details>
+<summary><strong>The server connects and lists tools, but every call fails with a missing API key error.</strong></summary>
+
+`DEEPSEEK_API_KEY` is validated lazily so MCP clients can inspect `tools/list` before credentials are configured. Set `DEEPSEEK_API_KEY` in the client's `env` (or `environment` / `[mcp_servers.deepseek-tools.env]`) block and restart the server.
+
+</details>
+
+<details>
+<summary><strong>Why does an OCR or Files API document upload fail even when HTTP returns 200, or keep running after timeout?</strong></summary>
+
+DeepSeek's OCR endpoint can emit keep-alive newlines and then report post-start failures inside an HTTP 200 `{ "error": ... }` body; this server parses and surfaces them as `isError: true` with retryability hints. For both OCR and document parsing uploads, disconnecting or timing out on the client side does **not** cancel the server-side job.
+
+</details>
+
+<details>
+<summary><strong>Where are generated TTS audio files saved, and why is there no inline <code>audio</code> block?</strong></summary>
+
+When `output_path` is omitted, audio is written atomically to a unique file under `DEEPSEEK_TTS_OUTPUT_DIR` (default `<os.tmpdir()>/deepseek-tools-mcp-tts`). With the default `return_audio: "auto"`, inline Base64 audio is included only when the file size is at most `DEEPSEEK_TTS_MAX_INLINE_BYTES` (default `1 MiB`). Pass `return_audio: "always"` or raise the threshold to force inline audio.
+
+</details>
+
+<details>
+<summary><strong>My Base64 upload or image search fails pre-flight validation.</strong></summary>
+
+Pass pure standard Base64 **without** a `data:<mime>;base64,` URI prefix. When uploading via `file_base64` (Files API, OCR, or ASR), you must also supply a bare `filename` with no path separators (max 512 UTF-8 bytes for Files API).
+
+</details>
+
+<details>
+<summary><strong>Why are <code>stream: true</code> and TTS WebSocket streaming not available?</strong></summary>
+
+MCP tool calls are single request/response invocations, so inference tools always run with `stream: false`. For TTS, only the HTTP streaming endpoint (`POST /v1/tools/tts`) is wrapped; WebSocket streaming (`wss://api.deepseek.com/v1/tools/tts`) is out of scope.
+
+</details>
+
+## Security
+
+- **Actionable errors without blind retries**: Parses OpenAI-compatible `{ error: { message, type, code } }` responses, flags HTTP `408`, `429`, `500`, `503`, and `504` (plus transient OCR errors) as retryable, and gives clear hints for `400` (`Content Exists Risk`), `401`, `402`, `403`, `404`, and `413` without auto-retrying (avoiding duplicate billing or extra concurrency usage).
+- **Secret redaction**: `DEEPSEEK_API_KEY` is never logged to `stdout` or `stderr`, and any echoed key inside upstream error messages is replaced with `[REDACTED]`.
+- **Clean `stdio` transport**: Diagnostics are written exclusively to `stderr`; `stdout` is reserved strictly for MCP protocol frames.
+- **Input hygiene**: Rejects `data:` URI prefixes on Base64 inputs, URLs with embedded credentials, path separators in upload `filename` and `file_id` values, and oversized files before reading them into memory.
+
+## Development
+
+<details>
+<summary><strong>Project Structure</strong></summary>
 
 ```text
 deepseek_tools_mcp/
@@ -414,7 +513,7 @@ deepseek_tools_mcp/
     └── server.integration.test.ts # Stdio handshake test against dist/index.js
 ```
 
-## Development
+</details>
 
 ```bash
 git clone https://github.com/ttianeo/deepseek_tools_mcp.git
@@ -428,34 +527,26 @@ npm run dev         # Watch mode compilation
 npm start           # Run compiled stdio server
 ```
 
-### Publishing
+<details>
+<summary><strong>Publishing</strong></summary>
 
-Releases are published automatically to npm as `@tianeo/deepseek-tools-mcp` by [`.github/workflows/publish.yml`](.github/workflows/publish.yml) using npm Trusted Publishing (OIDC, with automatic provenance) whenever a `v*` tag is pushed:
+Releases are published automatically to npm as `@tianeo/deepseek-tools-mcp` by [`.github/workflows/publish.yml`](https://github.com/ttianeo/deepseek_tools_mcp/blob/main/.github/workflows/publish.yml) using npm Trusted Publishing (OIDC, with automatic provenance) whenever a `v*` tag is pushed:
 
-1. Bump the version in `package.json` (and sync `package-lock.json` via `npm install --package-lock-only`), and update `SERVER_VERSION` in `src/server.ts`.
-2. Commit the changes and push to `main`.
-3. Create and push a matching tag (e.g. `git tag v0.2.0 && git push origin v0.2.0`). Tags containing `-` (e.g. `v0.2.0-beta.1`) publish under the `next` dist-tag.
+1. Bump the version in `package.json` (sync `package-lock.json` via `npm install --package-lock-only`) and update `SERVER_VERSION` in `src/server.ts`.
+2. Commit and push to `main`.
+3. Create and push a matching tag (e.g., `git tag v0.2.0 && git push origin v0.2.0`). Tags containing `-` (e.g., `v0.2.0-beta.1`) publish under the `next` dist-tag.
 
 > **First-time setup:** Publish the initial version manually with `npm publish --access public`, then configure a Trusted Publisher on npmjs.com (**Package Settings → Trusted Publisher → GitHub Actions**) with owner `ttianeo`, repository `deepseek_tools_mcp`, and workflow filename `publish.yml`.
 
+</details>
+
 ## API References
 
-- [Chat Completions API](https://api-docs.deepseek.com/api/create-chat-completion/)
-- [Responses API](https://api-docs.deepseek.com/api/create-response/)
-- [Messages API](https://api-docs.deepseek.com/api/create-message/)
-- [FIM Completion API (Beta)](https://api-docs.deepseek.com/api/create-completion/)
-- [List Models](https://api-docs.deepseek.com/api/list-models/)
-- [Get User Balance](https://api-docs.deepseek.com/api/get-user-balance/)
-- [Upload File](https://api-docs.deepseek.com/api/create-file/)
-- [List Files](https://api-docs.deepseek.com/api/list-files/)
-- [Retrieve File](https://api-docs.deepseek.com/api/retrieve-file/)
-- [Delete File](https://api-docs.deepseek.com/api/delete-file/)
-- [Web Search](https://api-docs.deepseek.com/api/search/)
-- [Web Fetch](https://api-docs.deepseek.com/api/fetch/)
-- [OCR](https://api-docs.deepseek.com/api/ocr/)
-- [Text to Speech](https://api-docs.deepseek.com/api/tts/)
-- [Speech to Text](https://api-docs.deepseek.com/api/asr/)
+- **Inference:** [Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/) · [Responses](https://api-docs.deepseek.com/api/create-response/) · [Messages](https://api-docs.deepseek.com/api/create-message/) · [FIM Completion (Beta)](https://api-docs.deepseek.com/api/create-completion/)
+- **Models & Account:** [List Models](https://api-docs.deepseek.com/api/list-models/) · [Get User Balance](https://api-docs.deepseek.com/api/get-user-balance/)
+- **Files API:** [Upload File](https://api-docs.deepseek.com/api/create-file/) · [List Files](https://api-docs.deepseek.com/api/list-files/) · [Retrieve File](https://api-docs.deepseek.com/api/retrieve-file/) · [Delete File](https://api-docs.deepseek.com/api/delete-file/)
+- **Web & Multimodal:** [Web Search](https://api-docs.deepseek.com/api/search/) · [Web Fetch](https://api-docs.deepseek.com/api/fetch/) · [OCR](https://api-docs.deepseek.com/api/ocr/) · [Text to Speech](https://api-docs.deepseek.com/api/tts/) · [Speech to Text](https://api-docs.deepseek.com/api/asr/)
 
 ## License
 
-Licensed under the **MIT + No Capture License (MITNC-1.1)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`), a **source-available** license (not OSI Open Source). See [LICENSE](LICENSE) for full terms.
+Licensed under the **MIT + No Capture License (`MITNC-1.1`)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`), a **source-available** license (not OSI Open Source). See [LICENSE](https://github.com/ttianeo/deepseek_tools_mcp/blob/main/LICENSE) for the full text and [the-shop/mitnc](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE) for upstream details.
