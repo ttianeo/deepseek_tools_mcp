@@ -30,7 +30,11 @@ import {
   countTtsBilledChars,
   sanitizeFilename,
   validateFileId,
+  validateFunctionName,
   validateHttpUrl,
+  validateImageUrlOrDataUrl,
+  validateStopSequences,
+  validateUtf8MaxBytes,
 } from '../src/utils/validation.js';
 
 const tempDirs: string[] = [];
@@ -238,5 +242,46 @@ describe('resolveBinaryBlobInput', () => {
         label: 'upload',
       }),
     ).rejects.toThrow(/file size changed during validation/);
+  });
+});
+
+describe('validateUtf8MaxBytes', () => {
+  it('measures UTF-8 byte length rather than UTF-16 code units', () => {
+    expect(validateUtf8MaxBytes('abc', 3, 'field')).toBe('abc');
+    expect(() => validateUtf8MaxBytes('中', 2, 'field')).toThrow(/exceeds maximum of 2 bytes/);
+    expect(validateUtf8MaxBytes('中', 3, 'field')).toBe('中');
+  });
+});
+
+describe('validateFunctionName', () => {
+  it('accepts valid identifiers and rejects empty, long, or invalid characters', () => {
+    expect(validateFunctionName('get_weather-v2')).toBe('get_weather-v2');
+    expect(() => validateFunctionName('')).toThrow(/empty/);
+    expect(() => validateFunctionName('a'.repeat(129))).toThrow(/128/);
+    expect(() => validateFunctionName('bad name')).toThrow(/must match/);
+    expect(() => validateFunctionName('bad.name')).toThrow(/must match/);
+  });
+});
+
+describe('validateStopSequences', () => {
+  it('accepts 1-16 non-empty sequences <= 512 UTF-8 bytes and rejects violations', () => {
+    expect(validateStopSequences('END')).toBe('END');
+    expect(validateStopSequences(['STOP', '\n\n'])).toEqual(['STOP', '\n\n']);
+    expect(() => validateStopSequences('')).toThrow(/empty/);
+    expect(() => validateStopSequences([])).toThrow(/at least 1/);
+    expect(() => validateStopSequences(Array.from({ length: 17 }, (_, i) => `s${i}`))).toThrow(/16/);
+    expect(() => validateStopSequences(['x'.repeat(513)])).toThrow(/512 bytes/);
+  });
+});
+
+describe('validateImageUrlOrDataUrl', () => {
+  it('accepts HTTP/HTTPS URLs and valid base64 image data URLs', () => {
+    expect(validateImageUrlOrDataUrl('https://example.com/a.png')).toBe('https://example.com/a.png');
+    expect(validateImageUrlOrDataUrl('data:image/jpeg;base64,/9j/4AAQ')).toBe('data:image/jpeg;base64,/9j/4AAQ');
+    expect(validateImageUrlOrDataUrl('data:image/webp;base64,UklGRg==')).toBe('data:image/webp;base64,UklGRg==');
+    expect(() => validateImageUrlOrDataUrl('')).toThrow(/empty/);
+    expect(() => validateImageUrlOrDataUrl('https://user:pass@example.com/a.png')).toThrow(/username or password/);
+    expect(() => validateImageUrlOrDataUrl('data:text/plain;base64,YQ==')).toThrow(/JPEG, PNG, GIF, or WebP/);
+    expect(() => validateImageUrlOrDataUrl('data:image/svg+xml;base64,PHN2Zz4=')).toThrow(/JPEG, PNG, GIF, or WebP/);
   });
 });

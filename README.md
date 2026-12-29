@@ -2,7 +2,7 @@
 
 # deepseek-tools-mcp
 
-**A stdio Model Context Protocol (MCP) server for DeepSeek's APIs** — models, balance, files, web & image search, page fetch, OCR, text-to-speech, and speech-to-text.
+**A stdio Model Context Protocol (MCP) server for DeepSeek's APIs** — chat completions, responses, Anthropic-compatible messages, FIM completions, models, balance, files, web & image search, page fetch, OCR, text-to-speech, and speech-to-text.
 
 ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)
@@ -21,11 +21,12 @@
 
 ## Overview
 
-`deepseek-tools-mcp` exposes 11 DeepSeek API endpoints as strongly typed MCP tools over `stdio`. Built on Node.js 22+'s native `fetch`, [`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2, and Zod v4, it provides JSON Schema discovery with rich field descriptions, structured outputs (`outputSchema` + `structuredContent`), and defensive validation for files, URLs, and streaming responses.
+`deepseek-tools-mcp` exposes 15 DeepSeek API endpoints as strongly typed MCP tools over `stdio`. Built on Node.js 22+'s native `fetch`, [`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2, and Zod v4, it provides JSON Schema discovery with rich field descriptions, structured outputs (`outputSchema` + `structuredContent`), and defensive validation for files, URLs, and streaming responses.
 
 ## Features
 
-- **Complete coverage of 11 DeepSeek APIs** — model discovery, account balance, Files API (`create`, `list`, `retrieve`, `delete`), web/image search, web page fetch, OCR, TTS, and ASR.
+- **Complete coverage of 15 DeepSeek APIs** — Chat Completions, Responses, Anthropic-compatible Messages, FIM Completions (Beta), model discovery, account balance, Files API (`create`, `list`, `retrieve`, `delete`), web/image search, web page fetch, OCR, TTS, and ASR.
+- **Protocol-aware inference routing** — automatically routes Chat Completions prefix continuation (`prefix: true`) to `/beta/chat/completions`, attaches `anthropic-beta: files-api-2025-04-14` when Messages API references Files API sources, and sends FIM requests to `/beta/completions`.
 - **Flexible binary inputs** — Files upload, OCR, ASR, and image-to-image search accept either local file paths or pure standard Base64 (plus HTTP/HTTPS URLs for image search).
 - **Safe streaming TTS** — streams audio to a temporary sibling file and atomically renames it into place, preventing truncated files; optionally returns inline Base64 MCP `audio` blocks.
 - **Protocol-aware uploads & OCR** — sends `purpose` before `file` for Files API document parsing, sends only `purpose` and `file` for OCR, parses leading keep-alive newlines transparently, and detects embedded HTTP 200 `{ "error": ... }` failures.
@@ -125,6 +126,10 @@ Add to `.vscode/mcp.json`:
 
 | Tool | Endpoint | Mode | Key Limits |
 |------|----------|------|------------|
+| [`deepseek_create_chat_completion`](#deepseek_create_chat_completion) | `POST /chat/completions` (or `/beta/chat/completions`) | Read-only | Non-streaming (`stream: false`); `max_tokens`: 1–393,216; `stop`: 1–16 (512 B each) |
+| [`deepseek_create_response`](#deepseek_create_response) | `POST /responses` | Read-only | Non-streaming (`stream: false`); stateless (`input` or `instructions` required) |
+| [`deepseek_create_message`](#deepseek_create_message) | `POST /anthropic/v1/messages` | Read-only | Non-streaming (`stream: false`); auto `anthropic-beta` for `file` sources; `stop_sequences`: 1–16 |
+| [`deepseek_create_completion`](#deepseek_create_completion) | `POST /beta/completions` | Read-only | Non-streaming (`stream: false`); `echo` mutually exclusive with `suffix`/`logprobs` |
 | [`deepseek_list_models`](#deepseek_list_models) | `GET /models` | Read-only | — |
 | [`deepseek_get_user_balance`](#deepseek_get_user_balance) | `GET /user/balance` | Read-only | — |
 | [`deepseek_create_file`](#deepseek_create_file) | `POST /files` | Uploads file | Images: 64 MiB; PDF/Word/PPT: 100 MiB; text/spreadsheets/ebooks: 32 MiB; filename: 512 B; 25 GiB / 10,000 files |
@@ -137,9 +142,57 @@ Add to `.vscode/mcp.json`:
 | [`deepseek_tts`](#deepseek_tts) | `POST /v1/tools/tts` | Writes file | 10,000 billed chars (Han=2, others=1), 64 KiB body, up to 30 min audio, 50 concurrent requests |
 | [`deepseek_asr`](#deepseek_asr) | `POST /v1/tools/asr` | Read-only | 8 MiB, 120 seconds, 50 concurrent requests |
 
-> **Scope note:** For `deepseek_tts`, only the HTTP streaming endpoint (`POST /v1/tools/tts`) is wrapped. WebSocket streaming (`wss://api.deepseek.com/v1/tools/tts`) is out of scope because MCP tool calls are single request/response invocations.
+> **Scope note:** For `deepseek_create_chat_completion`, `deepseek_create_response`, `deepseek_create_message`, and `deepseek_create_completion`, requests always run with `stream: false` (SSE streaming is out of scope because MCP tool calls are single request/response invocations). For `deepseek_tts`, only the HTTP streaming endpoint (`POST /v1/tools/tts`) is wrapped; WebSocket streaming (`wss://api.deepseek.com/v1/tools/tts`) is out of scope.
 
 ### Tool Reference
+
+<a id="deepseek_create_chat_completion"></a>
+<details>
+<summary><strong><code>deepseek_create_chat_completion</code></strong> — Create a chat completion</summary>
+
+Wraps `POST /chat/completions` (and automatically routes to `POST /beta/chat/completions` when any `assistant` message sets `prefix: true`).
+
+- **Required:** `model` (e.g. `"deepseek-flash"`, `"deepseek-v4-pro"`), `messages` (roles: `system`, `user`, `assistant`, `tool`, `latest_reminder`).
+- **Key options:** `thinking`, `reasoning_effort`, `max_tokens` (`1–393,216`), `response_format` (`text` / `json_object`), `stop`, `temperature`, `top_p`, `tools` (`function`, `deepseek_web_search`, `deepseek_read_url`), `tool_choice`, `safety_check`, `title`, `logprobs`, `top_logprobs`, `user_id`.
+- **Pre-flight checks:** `latest_reminder` must immediately precede a `user` message; `file` parts require exactly one of `file_id` or `file_data`; `top_logprobs` requires `logprobs: true`; thinking mode rejects named function `tool_choice` and `required` when no web tool is declared.
+
+</details>
+
+<a id="deepseek_create_response"></a>
+<details>
+<summary><strong><code>deepseek_create_response</code></strong> — Create a stateless Responses API response</summary>
+
+Wraps `POST /responses` (OpenAI Responses format).
+
+- **Required:** `model`, plus at least one of `input` (string or item array) or `instructions`.
+- **Key options:** `reasoning` (`{ effort }`), `max_output_tokens`, `temperature`, `top_p`, `text` (`format`: `text`, `json_object`, or `json_schema` with `name` + `schema`), `tools` (`function`, `custom` `apply_patch`, `web_search`, client `tool_search`, `deepseek_web_search`, `deepseek_read_url`), `tool_choice`, `top_logprobs`, `user`, `safety_check`, `title`.
+- **Pre-flight checks:** forbids `input_image` in `assistant` messages; enforces `image_url` vs `file_id` mutual exclusivity on `input_image`; rejects mixing `web_search`/`tool_search` with `deepseek_web_search`/`deepseek_read_url`; validates `json_schema` completeness.
+
+</details>
+
+<a id="deepseek_create_message"></a>
+<details>
+<summary><strong><code>deepseek_create_message</code></strong> — Create an Anthropic-compatible Messages API response</summary>
+
+Wraps `POST /anthropic/v1/messages`. Automatically attaches `anthropic-beta: files-api-2025-04-14` when any `image` or `document` block (including nested inside `tool_result.content`) uses `source.type: "file"`.
+
+- **Required:** `model` (DeepSeek IDs or Claude aliases), `messages` (roles: `user`, `assistant`, `system`, `latest_reminder`).
+- **Key options:** `system`, `max_tokens`, `thinking` (`enabled` / `disabled` / `adaptive`), `output_config` (`{ effort }`), `stop_sequences`, `temperature`, `top_p`, `tools` (client tools omit `type`; server tools include `deepseek_web_search`, `deepseek_read_url`, `web_search_*`; supports `defer_loading`), `tool_choice`, `metadata` (`{ user_id }`), `safety_check`, `title`.
+- **Pre-flight checks:** `tool_result` blocks must precede text/image blocks in `user` messages; `system` cannot sit between assistant `tool_use` and its `tool_result`; `latest_reminder` must precede `user`; deferred loading rules and thinking-mode `tool_choice` restrictions are enforced.
+
+</details>
+
+<a id="deepseek_create_completion"></a>
+<details>
+<summary><strong><code>deepseek_create_completion</code></strong> — Fill-In-the-Middle (FIM) completion (Beta)</summary>
+
+Wraps `POST /beta/completions`.
+
+- **Required:** `model`, `prompt`.
+- **Key options:** `suffix`, `echo`, `logprobs` (`0–20`), `max_tokens` (`>= 0`), `stop`, `temperature`, `top_p`.
+- **Pre-flight checks:** rejects `echo: true` combined with `suffix` or `logprobs`; validates `stop` sequence limits.
+
+</details>
 
 <a id="deepseek_list_models"></a>
 <details>
@@ -327,6 +380,7 @@ Language is detected automatically. For stereo audio, only the left channel is r
 | `DEEPSEEK_API_KEY` | Yes (at call time) | — | Bearer API key sent in the `Authorization` header. |
 | `DEEPSEEK_BASE_URL` | No | `https://api.deepseek.com` | Base API URL (trailing slashes are stripped). |
 | `DEEPSEEK_TIMEOUT_MS` | No | `60000` | Timeout in ms for `models`, `balance`, `list/retrieve/delete files`, `search`, and `fetch`. |
+| `DEEPSEEK_INFERENCE_TIMEOUT_MS` | No | `300000` | Timeout in ms for `create_chat_completion`, `create_response`, `create_message`, and `create_completion`. |
 | `DEEPSEEK_FILES_TIMEOUT_MS` | No | `210000` | Timeout in ms for `deepseek_create_file` upload and synchronous document parsing. |
 | `DEEPSEEK_OCR_TIMEOUT_MS` | No | `210000` | Timeout in ms for `ocr` (above DeepSeek's 180s limit). |
 | `DEEPSEEK_TTS_TIMEOUT_MS` | No | `180000` | Timeout in ms for `tts` HTTP streaming. |
@@ -349,7 +403,7 @@ deepseek_tools_mcp/
 ├── .github/workflows/ci.yml  # GitHub Actions CI (typecheck, build, test)
 ├── src/
 │   ├── index.ts              # CLI entrypoint (serveStdio)
-│   ├── server.ts             # McpServer factory registering all 11 tools
+│   ├── server.ts             # McpServer factory registering all 15 tools
 │   ├── config.ts             # Environment config loader & API limit constants
 │   ├── client.ts             # DeepSeekClient & DeepSeekApiError
 │   ├── types.ts              # Shared API request/response types
@@ -358,7 +412,7 @@ deepseek_tools_mcp/
 └── tests/
     ├── client.test.ts             # Client, auth, error parsing, timeout tests
     ├── validation.test.ts         # URL, filename, file_id, Base64, file & TTS char tests
-    ├── tools.test.ts              # All 11 tools over InMemoryTransport (mocked fetch)
+    ├── tools.test.ts              # All 15 tools over InMemoryTransport (mocked fetch)
     └── server.integration.test.ts # Stdio handshake test against dist/index.js
 ```
 
@@ -374,6 +428,10 @@ npm start           # Run compiled stdio server
 
 ## API References
 
+- [Chat Completions API](https://api-docs.deepseek.com/api/create-chat-completion/)
+- [Responses API](https://api-docs.deepseek.com/api/create-response/)
+- [Messages API](https://api-docs.deepseek.com/api/create-message/)
+- [FIM Completion API (Beta)](https://api-docs.deepseek.com/api/create-completion/)
 - [List Models](https://api-docs.deepseek.com/api/list-models/)
 - [Get User Balance](https://api-docs.deepseek.com/api/get-user-balance/)
 - [Upload File](https://api-docs.deepseek.com/api/create-file/)

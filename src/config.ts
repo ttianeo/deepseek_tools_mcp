@@ -10,6 +10,7 @@ export const DEFAULT_OCR_TIMEOUT_MS = 210_000;
 export const DEFAULT_TTS_TIMEOUT_MS = 180_000;
 export const DEFAULT_ASR_TIMEOUT_MS = 180_000;
 export const DEFAULT_FILES_TIMEOUT_MS = 210_000;
+export const DEFAULT_INFERENCE_TIMEOUT_MS = 300_000;
 export const DEFAULT_TTS_MAX_INLINE_BYTES = 1_048_576; // 1 MiB
 export const DEFAULT_TTS_OUTPUT_DIR = path.join(os.tmpdir(), 'deepseek-tools-mcp-tts');
 
@@ -24,6 +25,12 @@ export const MAX_FILE_DOCUMENT_BYTES = 100 * 1024 * 1024; // 100 MiB
 export const MAX_FILENAME_BYTES = 512;
 export const MAX_TTS_BODY_BYTES = 64 * 1024; // 64 KiB
 export const MAX_TTS_BILLED_CHARS = 10_000;
+export const MAX_STOP_SEQUENCES = 16;
+export const MAX_STOP_SEQUENCE_BYTES = 512;
+export const MAX_USER_ID_BYTES = 512;
+export const MAX_FUNCTION_NAME_LENGTH = 128;
+export const MAX_CHAT_MAX_TOKENS = 393_216;
+export const MAX_TOP_LOGPROBS = 20;
 
 export interface DeepSeekConfig {
   apiKey?: string;
@@ -33,6 +40,7 @@ export interface DeepSeekConfig {
   ttsTimeoutMs: number;
   asrTimeoutMs: number;
   filesTimeoutMs: number;
+  inferenceTimeoutMs: number;
   ttsOutputDir: string;
   ttsMaxInlineBytes: number;
 }
@@ -94,6 +102,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): DeepSeekConfig
       env.DEEPSEEK_FILES_TIMEOUT_MS,
       'DEEPSEEK_FILES_TIMEOUT_MS',
       DEFAULT_FILES_TIMEOUT_MS,
+      1,
+    ),
+    inferenceTimeoutMs: parseIntegerEnv(
+      env.DEEPSEEK_INFERENCE_TIMEOUT_MS,
+      'DEEPSEEK_INFERENCE_TIMEOUT_MS',
+      DEFAULT_INFERENCE_TIMEOUT_MS,
       1,
     ),
     ttsOutputDir,
