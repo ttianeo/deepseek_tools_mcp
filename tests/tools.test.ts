@@ -39,6 +39,7 @@ async function setupConnectedClient(
     ttsTimeoutMs: 5_000,
     asrTimeoutMs: 5_000,
     filesTimeoutMs: 5_000,
+    inferenceTimeoutMs: 5_000,
     ttsOutputDir,
     ttsMaxInlineBytes: 64,
     ...configOverrides,
@@ -59,14 +60,18 @@ async function setupConnectedClient(
 }
 
 describe('DeepSeek MCP tools', () => {
-  it('lists all 11 tools with descriptions', async () => {
+  it('lists all 15 tools with descriptions', async () => {
     const fetchMock = vi.fn<FetchLike>();
     const { client } = await setupConnectedClient(fetchMock);
     const { tools } = await client.listTools();
 
     expect(tools.map((t) => t.name).sort()).toEqual([
       'deepseek_asr',
+      'deepseek_create_chat_completion',
+      'deepseek_create_completion',
       'deepseek_create_file',
+      'deepseek_create_message',
+      'deepseek_create_response',
       'deepseek_delete_file',
       'deepseek_fetch',
       'deepseek_get_user_balance',
@@ -796,5 +801,453 @@ describe('DeepSeek MCP tools', () => {
     });
     expect(badDelete.isError).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('calls deepseek_create_chat_completion, routes beta prefix, and validates constraints', async () => {
+    const mockChatResponse = {
+      id: 'chatcmpl-1',
+      object: 'chat.completion',
+      created: 1793084842,
+      model: 'deepseek-flash',
+      choices: [
+        {
+          index: 0,
+          finish_reason: 'stop',
+          message: { role: 'assistant', content: 'Hello!' },
+          logprobs: null,
+        },
+      ],
+      usage: { prompt_tokens: 7, completion_tokens: 2, total_tokens: 9 },
+      system_fingerprint: 'fp-1',
+    };
+
+    const fetchMock = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(new Response(JSON.stringify(mockChatResponse), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(mockChatResponse), { status: 200 }));
+
+    const { client } = await setupConnectedClient(fetchMock);
+
+    // Standard /chat/completions call with web tool and required tool_choice (allowed with web tools)
+    const standardRes = await client.callTool({
+      name: 'deepseek_create_chat_completion',
+      arguments: {
+        model: 'deepseek-flash',
+        messages: [
+          { role: 'latest_reminder', content: '2026-12-29,星期二,东京,Web,中文' },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Describe this' },
+              { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=', detail: 'low' } },
+              { type: 'file', file_id: 'file-api-img1' },
+            ],
+          },
+        ],
+        tools: [{ type: 'deepseek_web_search' }],
+        tool_choice: 'required',
+        title: { enabled: true },
+        safety_check: { level: 'high' },
+      },
+    });
+    expect(standardRes.isError).toBeFalsy();
+    expect(standardRes.structuredContent).toMatchObject({ id: 'chatcmpl-1' });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('https://api.deepseek.com/chat/completions');
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toMatchObject({
+      model: 'deepseek-flash',
+      stream: false,
+      tool_choice: 'required',
+    });
+
+    // Beta prefix continuation routes to /beta/chat/completions
+    const betaRes = await client.callTool({
+      name: 'deepseek_create_chat_completion',
+      arguments: {
+        model: 'deepseek-flash',
+        messages: [
+          { role: 'user', content: 'Write a haiku' },
+          { role: 'assistant', content: 'Soft wind', prefix: true, reasoning_content: 'Start gently.' },
+        ],
+      },
+    });
+    expect(betaRes.isError).toBeFalsy();
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('https://api.deepseek.com/beta/chat/completions');
+
+    // Invalid: latest_reminder not followed by user
+    const badReminder = await client.callTool({
+      name: 'deepseek_create_chat_completion',
+      arguments: {
+        model: 'deepseek-flash',
+        messages: [
+          { role: 'latest_reminder', content: '2026-12-29,星期二,东京,Web,中文' },
+          { role: 'system', content: 'hi' },
+        ],
+      },
+    });
+    expect(badReminder.isError).toBe(true);
+
+    // Invalid: file with both file_id and file_data
+    const badFile = await client.callTool({
+      name: 'deepseek_create_chat_completion',
+      arguments: {
+        model: 'deepseek-flash',
+        messages: [
+          {
+            role: 'user',
+            content: [{ type: 'file', file_id: 'file-1', file_data: 'data:image/png;base64,YQ==' }],
+          },
+        ],
+      },
+    });
+    expect(badFile.isError).toBe(true);
+
+    // Invalid: named function tool_choice in thinking mode
+    const badToolChoice = await client.callTool({
+      name: 'deepseek_create_chat_completion',
+      arguments: {
+        model: 'deepseek-flash',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', function: { name: 'get_time' } }],
+        tool_choice: { type: 'function', function: { name: 'get_time' } },
+      },
+    });
+    expect(badToolChoice.isError).toBe(true);
+
+    // Invalid: required tool_choice in thinking mode without web tools
+    const badRequired = await client.callTool({
+      name: 'deepseek_create_chat_completion',
+      arguments: {
+        model: 'deepseek-flash',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', function: { name: 'get_time' } }],
+        tool_choice: 'required',
+      },
+    });
+    expect(badRequired.isError).toBe(true);
+
+    // Invalid: top_logprobs without logprobs: true
+    const badLogprobs = await client.callTool({
+      name: 'deepseek_create_chat_completion',
+      arguments: {
+        model: 'deepseek-flash',
+        messages: [{ role: 'user', content: 'hi' }],
+        top_logprobs: 5,
+      },
+    });
+    expect(badLogprobs.isError).toBe(true);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('calls deepseek_create_response and enforces Responses API constraints', async () => {
+    const mockResponse = {
+      id: 'resp-1',
+      object: 'response',
+      created_at: 1793084842,
+      status: 'completed',
+      model: 'deepseek-flash',
+      output: [
+        {
+          type: 'message',
+          id: 'msg-1',
+          status: 'completed',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: '{"ok":true}' }],
+        },
+      ],
+      usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+    };
+
+    const fetchMock = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(new Response(JSON.stringify(mockResponse), { status: 200 }));
+
+    const { client } = await setupConnectedClient(fetchMock);
+
+    const okRes = await client.callTool({
+      name: 'deepseek_create_response',
+      arguments: {
+        model: 'deepseek-flash',
+        instructions: 'Return JSON only.',
+        input: [
+          {
+            role: 'user',
+            content: [
+              { type: 'input_text', text: 'Analyze' },
+              { type: 'input_image', image_url: 'https://example.com/pic.png', detail: 'low' },
+              { type: 'input_file', file_id: 'file-api-doc1' },
+            ],
+          },
+        ],
+        text: {
+          format: {
+            type: 'json_schema',
+            name: 'result',
+            schema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+          },
+        },
+        tools: [
+          { type: 'function', name: 'lookup', parameters: { type: 'object' } },
+          { type: 'tool_search', execution: 'client' },
+        ],
+      },
+    });
+    expect(okRes.isError).toBeFalsy();
+    expect(okRes.structuredContent).toMatchObject({ id: 'resp-1', status: 'completed' });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('https://api.deepseek.com/responses');
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toMatchObject({
+      stream: false,
+      instructions: 'Return JSON only.',
+    });
+
+    // Invalid: neither input nor instructions
+    const missingInput = await client.callTool({
+      name: 'deepseek_create_response',
+      arguments: { model: 'deepseek-flash' },
+    });
+    expect(missingInput.isError).toBe(true);
+
+    // Invalid: json_schema without schema
+    const badSchema = await client.callTool({
+      name: 'deepseek_create_response',
+      arguments: {
+        model: 'deepseek-flash',
+        input: 'hi',
+        text: { format: { type: 'json_schema', name: 'empty' } },
+      },
+    });
+    expect(badSchema.isError).toBe(true);
+
+    // Invalid: web_search combined with deepseek_web_search
+    const badTools = await client.callTool({
+      name: 'deepseek_create_response',
+      arguments: {
+        model: 'deepseek-v4-pro',
+        input: 'hi',
+        tools: [{ type: 'web_search' }, { type: 'deepseek_web_search' }],
+      },
+    });
+    expect(badTools.isError).toBe(true);
+
+    // Invalid: image in assistant message
+    const assistantImg = await client.callTool({
+      name: 'deepseek_create_response',
+      arguments: {
+        model: 'deepseek-flash',
+        input: [
+          {
+            role: 'assistant',
+            content: [{ type: 'input_image', image_url: 'https://example.com/pic.png' }],
+          },
+        ],
+      },
+    });
+    expect(assistantImg.isError).toBe(true);
+
+    // Invalid: input_image with both image_url and file_id
+    const bothImgFields = await client.callTool({
+      name: 'deepseek_create_response',
+      arguments: {
+        model: 'deepseek-flash',
+        input: [
+          {
+            role: 'user',
+            content: [{ type: 'input_image', image_url: 'https://example.com/a.png', file_id: 'file-1' }],
+          },
+        ],
+      },
+    });
+    expect(bothImgFields.isError).toBe(true);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('calls deepseek_create_message, adds anthropic-beta for file blocks, and validates constraints', async () => {
+    const mockMessage = {
+      id: 'msg-1',
+      type: 'message',
+      role: 'assistant',
+      model: 'deepseek-flash',
+      content: [{ type: 'text', text: 'Done.' }],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 12, output_tokens: 4, cache_read_input_tokens: 0 },
+    };
+
+    const fetchMock = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(new Response(JSON.stringify(mockMessage), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(mockMessage), { status: 200 }));
+
+    const { client } = await setupConnectedClient(fetchMock);
+
+    // Without file source: no anthropic-beta header
+    const plainRes = await client.callTool({
+      name: 'deepseek_create_message',
+      arguments: {
+        model: 'deepseek-flash',
+        messages: [{ role: 'user', content: 'Hello' }],
+        system: 'Be concise.',
+        thinking: { type: 'disabled' },
+        tools: [{ name: 'get_weather', input_schema: { type: 'object' } }],
+        tool_choice: { type: 'tool', name: 'get_weather' },
+      },
+    });
+    expect(plainRes.isError).toBeFalsy();
+    expect(plainRes.structuredContent).toMatchObject({ id: 'msg-1', stop_reason: 'end_turn' });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('https://api.deepseek.com/anthropic/v1/messages');
+    expect((fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>)['anthropic-beta']).toBeUndefined();
+
+    // With nested file source inside tool_result: auto-sets anthropic-beta header
+    const fileRes = await client.callTool({
+      name: 'deepseek_create_message',
+      arguments: {
+        model: 'deepseek-flash',
+        messages: [
+          {
+            role: 'assistant',
+            content: [{ type: 'tool_use', id: 'tu_1', name: 'read_doc', input: {} }],
+          },
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'tu_1',
+                content: [{ type: 'image', source: { type: 'file', file_id: 'file-api-img1' } }],
+              },
+              { type: 'text', text: 'What is in this image?' },
+            ],
+          },
+        ],
+      },
+    });
+    expect(fileRes.isError).toBeFalsy();
+    expect((fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>)['anthropic-beta']).toBe(
+      'files-api-2025-04-14',
+    );
+
+    // Invalid: tool_result after text block
+    const badOrder = await client.callTool({
+      name: 'deepseek_create_message',
+      arguments: {
+        model: 'deepseek-flash',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Hi' },
+              { type: 'tool_result', tool_use_id: 'tu_1', content: 'ok' },
+            ],
+          },
+        ],
+      },
+    });
+    expect(badOrder.isError).toBe(true);
+
+    // Invalid: system message between assistant tool_use and tool_result
+    const badSystem = await client.callTool({
+      name: 'deepseek_create_message',
+      arguments: {
+        model: 'deepseek-flash',
+        messages: [
+          { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_1', name: 'fn', input: {} }] },
+          { role: 'system', content: 'Update prompt' },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'ok' }] },
+        ],
+      },
+    });
+    expect(badSystem.isError).toBe(true);
+
+    // Invalid: tool_choice any in thinking mode with only client tools
+    const badAny = await client.callTool({
+      name: 'deepseek_create_message',
+      arguments: {
+        model: 'deepseek-flash',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ name: 'fn', input_schema: { type: 'object' } }],
+        tool_choice: { type: 'any' },
+      },
+    });
+    expect(badAny.isError).toBe(true);
+
+    // Invalid: defer_loading combined with deepseek_web_search
+    const badDefer = await client.callTool({
+      name: 'deepseek_create_message',
+      arguments: {
+        model: 'deepseek-flash',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [
+          { type: 'deepseek_web_search', name: 'deepseek_web_search' },
+          { name: 'deferred_fn', defer_loading: true },
+        ],
+      },
+    });
+    expect(badDefer.isError).toBe(true);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('calls deepseek_create_completion and validates echo exclusivity', async () => {
+    const mockFim = {
+      id: 'cmpl-1',
+      object: 'text_completion',
+      created: 1793084841,
+      model: 'deepseek-flash',
+      system_fingerprint: 'fp-1',
+      choices: [{ text: 'return a + b', index: 0, logprobs: null, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 },
+    };
+
+    const fetchMock = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(new Response(JSON.stringify(mockFim), { status: 200 }));
+
+    const { client } = await setupConnectedClient(fetchMock);
+
+    const okRes = await client.callTool({
+      name: 'deepseek_create_completion',
+      arguments: {
+        model: 'deepseek-flash',
+        prompt: 'def add(a, b):\n  ',
+        suffix: '\n',
+        max_tokens: 32,
+        temperature: 0,
+      },
+    });
+    expect(okRes.isError).toBeFalsy();
+    expect(okRes.structuredContent).toMatchObject({ id: 'cmpl-1', object: 'text_completion' });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('https://api.deepseek.com/beta/completions');
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toMatchObject({
+      model: 'deepseek-flash',
+      prompt: 'def add(a, b):\n  ',
+      suffix: '\n',
+      stream: false,
+    });
+
+    // Invalid: echo: true with suffix
+    const badSuffix = await client.callTool({
+      name: 'deepseek_create_completion',
+      arguments: {
+        model: 'deepseek-flash',
+        prompt: 'hello',
+        suffix: 'world',
+        echo: true,
+      },
+    });
+    expect(badSuffix.isError).toBe(true);
+
+    // Invalid: echo: true with logprobs
+    const badLogprobs = await client.callTool({
+      name: 'deepseek_create_completion',
+      arguments: {
+        model: 'deepseek-flash',
+        prompt: 'hello',
+        logprobs: 5,
+        echo: true,
+      },
+    });
+    expect(badLogprobs.isError).toBe(true);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

@@ -2,7 +2,7 @@
 
 # deepseek-tools-mcp
 
-**面向 DeepSeek API 的 stdio Model Context Protocol (MCP) 服务** —— 支持模型列表查询、余额查询、文件管理、网页与图片搜索、网页抓取、OCR、语音合成（TTS）和语音识别（ASR）。
+**面向 DeepSeek API 的 stdio Model Context Protocol (MCP) 服务** —— 支持对话补全、Responses、Anthropic 兼容 Messages、FIM 补全、模型列表查询、余额查询、文件管理、网页与图片搜索、网页抓取、OCR、语音合成（TTS）和语音识别（ASR）。
 
 ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)
@@ -21,11 +21,12 @@
 
 ## 简介
 
-`deepseek-tools-mcp` 通过 `stdio` 将 11 个 DeepSeek API 接口封装为强类型的 MCP 工具。项目基于 Node.js 22+ 原生 `fetch`、[`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2 与 Zod v4 构建，提供带字段描述的 JSON Schema 自动发现、结构化输出（`outputSchema` + `structuredContent`），以及针对文件、URL 和流式响应的严格前置校验。
+`deepseek-tools-mcp` 通过 `stdio` 将 15 个 DeepSeek API 接口封装为强类型的 MCP 工具。项目基于 Node.js 22+ 原生 `fetch`、[`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2 与 Zod v4 构建，提供带字段描述的 JSON Schema 自动发现、结构化输出（`outputSchema` + `structuredContent`），以及针对文件、URL 和流式响应的严格前置校验。
 
 ## 功能特性
 
-- **完整覆盖 11 个 DeepSeek API** —— 模型列表、账户余额、Files API（上传/列出/查询/删除）、网页与图片搜索、网页抓取、OCR、TTS 与 ASR。
+- **完整覆盖 15 个 DeepSeek API** —— Chat Completions、Responses、Anthropic 兼容 Messages、FIM 补全（Beta）、模型列表、账户余额、Files API（上传/列出/查询/删除）、网页与图片搜索、网页抓取、OCR、TTS 与 ASR。
+- **感知协议差异的推理路由** —— Chat Completions 传入 `prefix: true` 时自动路由到 `/beta/chat/completions`；Messages API 引用 Files API 文件时自动附加 `anthropic-beta: files-api-2025-04-14` 请求头；FIM 补全调用 `/beta/completions`。
 - **灵活的二进制输入** —— 文件上传、OCR、ASR 与以图搜图均支持本地文件路径或纯标准 Base64 输入（以图搜图额外支持 HTTP/HTTPS URL）。
 - **安全的流式 TTS** —— 先将音频流写入同级临时文件，完成后再原子重命名，避免产生截断文件；并支持按需返回内联 Base64 MCP `audio` 内容块。
 - **适配上传与 OCR 协议细节** —— Files API 文档解析严格将 `purpose` 置于 `file` 字段之前；OCR 严格仅发送 `purpose` 和 `file` 两个表单字段，透明解析响应开头的保活换行符，并识别 HTTP 200 响应体中嵌入的 `{ "error": ... }` 错误。
@@ -125,6 +126,10 @@ npm run build
 
 | 工具名称 | 接口端点 | 模式 | 主要限制 |
 |----------|----------|------|----------|
+| [`deepseek_create_chat_completion`](#deepseek_create_chat_completion) | `POST /chat/completions`（或 `/beta/chat/completions`） | 只读 | 非流式（`stream: false`）；`max_tokens`: 1–393,216；`stop`: 1–16（每项 512 B） |
+| [`deepseek_create_response`](#deepseek_create_response) | `POST /responses` | 只读 | 非流式（`stream: false`）；无状态（`input` 与 `instructions` 至少传一个） |
+| [`deepseek_create_message`](#deepseek_create_message) | `POST /anthropic/v1/messages` | 只读 | 非流式（`stream: false`）；引用 `file` 时自动附带 `anthropic-beta`；`stop_sequences`: 1–16 |
+| [`deepseek_create_completion`](#deepseek_create_completion) | `POST /beta/completions` | 只读 | 非流式（`stream: false`）；`echo: true` 与 `suffix`/`logprobs` 互斥 |
 | [`deepseek_list_models`](#deepseek_list_models) | `GET /models` | 只读 | — |
 | [`deepseek_get_user_balance`](#deepseek_get_user_balance) | `GET /user/balance` | 只读 | — |
 | [`deepseek_create_file`](#deepseek_create_file) | `POST /files` | 上传文件 | 图片 64 MiB；PDF/Word/PPT 100 MiB；文本/表格/电子书 32 MiB；文件名 512 B；25 GiB / 10,000 文件 |
@@ -137,9 +142,57 @@ npm run build
 | [`deepseek_tts`](#deepseek_tts) | `POST /v1/tools/tts` | 写入文件 | 10,000 计费字符（中文=2，其他=1），请求体 64 KiB，最长 30 分钟音频，最多 50 并发请求 |
 | [`deepseek_asr`](#deepseek_asr) | `POST /v1/tools/asr` | 只读 | 8 MiB、120 秒、最多 50 并发请求 |
 
-> **范围说明：** `deepseek_tts` 目前仅封装 HTTP 流式接口（`POST /v1/tools/tts`）。由于 MCP 工具调用属于单次请求/响应模式，暂不包含 WebSocket 流式接口（`wss://api.deepseek.com/v1/tools/tts`）。
+> **范围说明：** `deepseek_create_chat_completion`、`deepseek_create_response`、`deepseek_create_message` 和 `deepseek_create_completion` 始终以 `stream: false` 调用（由于 MCP 工具调用属于单次请求/响应模式，暂不提供 SSE 流式输出）。`deepseek_tts` 目前仅封装 HTTP 流式接口（`POST /v1/tools/tts`），暂不包含 WebSocket 流式接口（`wss://api.deepseek.com/v1/tools/tts`）。
 
 ### 工具详细说明
+
+<a id="deepseek_create_chat_completion"></a>
+<details>
+<summary><strong><code>deepseek_create_chat_completion</code></strong> —— 对话补全（Chat Completions API）</summary>
+
+封装 `POST /chat/completions`（当任意 `assistant` 消息设置 `prefix: true` 时自动路由到 `POST /beta/chat/completions`）。
+
+- **必填：** `model`（如 `"deepseek-flash"`、`"deepseek-v4-pro"`）、`messages`（支持 `system`、`user`、`assistant`、`tool`、`latest_reminder` 角色）。
+- **主要参数：** `thinking`、`reasoning_effort`、`max_tokens`（`1–393,216`）、`response_format`（`text` / `json_object`）、`stop`、`temperature`、`top_p`、`tools`（`function`、`deepseek_web_search`、`deepseek_read_url`）、`tool_choice`、`safety_check`、`title`、`logprobs`、`top_logprobs`、`user_id`。
+- **前置校验：** `latest_reminder` 必须紧邻在 `user` 消息之前；`file` 内容块必须在 `file_id` 与 `file_data` 中二选一；指定 `top_logprobs` 时 `logprobs` 必须为 `true`；思考模式下拒绝指定具体函数及无联网工具时的 `tool_choice: "required"`。
+
+</details>
+
+<a id="deepseek_create_response"></a>
+<details>
+<summary><strong><code>deepseek_create_response</code></strong> —— 创建无状态响应（Responses API）</summary>
+
+封装 `POST /responses`（OpenAI Responses 格式）。
+
+- **必填：** `model`，以及 `input`（字符串或 item 数组）与 `instructions` 至少传一个。
+- **主要参数：** `reasoning`（`{ effort }`）、`max_output_tokens`、`temperature`、`top_p`、`text`（`format`: `text`、`json_object` 或含 `name` + `schema` 的 `json_schema`）、`tools`（`function`、`custom` `apply_patch`、`web_search`、客户端 `tool_search`、`deepseek_web_search`、`deepseek_read_url`）、`tool_choice`、`top_logprobs`、`user`、`safety_check`、`title`。
+- **前置校验：** 禁止 `assistant` 消息携带 `input_image`；强制 `input_image` 中 `image_url` 与 `file_id` 互斥；禁止混用 `web_search`/`tool_search` 与 `deepseek_web_search`/`deepseek_read_url`；校验 `json_schema` 必填字段。
+
+</details>
+
+<a id="deepseek_create_message"></a>
+<details>
+<summary><strong><code>deepseek_create_message</code></strong> —— 创建 Anthropic 兼容消息（Messages API）</summary>
+
+封装 `POST /anthropic/v1/messages`。当任意 `image` 或 `document` 内容块（含 `tool_result.content` 内部）包含 `source.type: "file"` 时，自动附加 `anthropic-beta: files-api-2025-04-14` 请求头。
+
+- **必填：** `model`（DeepSeek 模型 ID 或 Claude 别名）、`messages`（支持 `user`、`assistant`、`system`、`latest_reminder`）。
+- **主要参数：** `system`、`max_tokens`、`thinking`（`enabled` / `disabled` / `adaptive`）、`output_config`（`{ effort }`）、`stop_sequences`、`temperature`、`top_p`、`tools`（客户端工具省略 `type`；服务端工具支持 `deepseek_web_search`、`deepseek_read_url`、`web_search_*` 及 `defer_loading`）、`tool_choice`、`metadata`（`{ user_id }`）、`safety_check`、`title`。
+- **前置校验：** `user` 消息中所有 `tool_result` 必须位于文本/图片块之前；`system` 消息不能出现在 `assistant tool_use` 与其 `tool_result` 之间；`latest_reminder` 必须紧邻在 `user` 之前；校验延迟加载规则及思考模式下的 `tool_choice` 限制。
+
+</details>
+
+<a id="deepseek_create_completion"></a>
+<details>
+<summary><strong><code>deepseek_create_completion</code></strong> —— FIM 补全（Beta）</summary>
+
+封装 `POST /beta/completions`。
+
+- **必填：** `model`、`prompt`。
+- **主要参数：** `suffix`、`echo`、`logprobs`（`0–20`）、`max_tokens`（`>= 0`）、`stop`、`temperature`、`top_p`。
+- **前置校验：** 禁止 `echo: true` 与 `suffix` 或 `logprobs` 同时使用；校验 `stop` 序列数量与 UTF-8 字节上限。
+
+</details>
 
 <a id="deepseek_list_models"></a>
 <details>
@@ -327,6 +380,7 @@ npm run build
 | `DEEPSEEK_API_KEY` | 是（调用时） | — | 在 `Authorization` 头中发送的 Bearer API Key。 |
 | `DEEPSEEK_BASE_URL` | 否 | `https://api.deepseek.com` | API 基础地址（自动去除末尾斜杠）。 |
 | `DEEPSEEK_TIMEOUT_MS` | 否 | `60000` | `models`、`balance`、列出/查询/删除文件、`search`、`fetch` 请求超时时间（毫秒）。 |
+| `DEEPSEEK_INFERENCE_TIMEOUT_MS` | 否 | `300000` | `create_chat_completion`、`create_response`、`create_message`、`create_completion` 请求超时时间（毫秒）。 |
 | `DEEPSEEK_FILES_TIMEOUT_MS` | 否 | `210000` | `deepseek_create_file` 上传与文档同步解析超时时间（毫秒）。 |
 | `DEEPSEEK_OCR_TIMEOUT_MS` | 否 | `210000` | `ocr` 请求超时时间（毫秒，略高于服务端 180s 限制）。 |
 | `DEEPSEEK_TTS_TIMEOUT_MS` | 否 | `180000` | `tts` HTTP 流式请求超时时间（毫秒）。 |
@@ -349,7 +403,7 @@ deepseek_tools_mcp/
 ├── .github/workflows/ci.yml  # GitHub Actions CI（类型检查、构建、测试）
 ├── src/
 │   ├── index.ts              # CLI 入口（serveStdio）
-│   ├── server.ts             # 注册全部 11 个工具的 McpServer 工厂
+│   ├── server.ts             # 注册全部 15 个工具的 McpServer 工厂
 │   ├── config.ts             # 环境变量加载与接口限制常量
 │   ├── client.ts             # DeepSeekClient 与 DeepSeekApiError
 │   ├── types.ts              # 共享请求/响应 TypeScript 类型
@@ -358,7 +412,7 @@ deepseek_tools_mcp/
 └── tests/
     ├── client.test.ts             # 客户端、鉴权、错误解析与超时测试
     ├── validation.test.ts         # URL、文件名、file_id、Base64、文件与 TTS 字符测试
-    ├── tools.test.ts              # 基于 InMemoryTransport + mock fetch 的 11 工具测试
+    ├── tools.test.ts              # 基于 InMemoryTransport + mock fetch 的 15 工具测试
     └── server.integration.test.ts # 针对 dist/index.js 的真实 stdio 握手测试
 ```
 
@@ -374,6 +428,10 @@ npm start           # 启动编译后的 stdio 服务
 
 ## API 参考文档
 
+- [Chat Completions API](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/)
+- [Responses API](https://api-docs.deepseek.com/zh-cn/api/create-response/)
+- [Messages API](https://api-docs.deepseek.com/zh-cn/api/create-message/)
+- [FIM 补全 API（Beta）](https://api-docs.deepseek.com/zh-cn/api/create-completion/)
 - [获取模型列表](https://api-docs.deepseek.com/zh-cn/api/list-models/)
 - [查询余额](https://api-docs.deepseek.com/zh-cn/api/get-user-balance/)
 - [上传文件](https://api-docs.deepseek.com/zh-cn/api/create-file/)

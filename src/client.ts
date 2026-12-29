@@ -181,6 +181,7 @@ export class DeepSeekClient {
     options: {
       method?: 'GET' | 'POST' | 'DELETE';
       body?: unknown;
+      headers?: Record<string, string>;
       timeoutMs?: number;
       checkEmbeddedError?: 'ocr';
     } = {},
@@ -189,6 +190,7 @@ export class DeepSeekClient {
     const method = options.method ?? 'GET';
     const timeoutMs = options.timeoutMs ?? this.config.timeoutMs;
     const headers: Record<string, string> = {
+      ...options.headers,
       Authorization: `Bearer ${apiKey}`,
       Accept: 'application/json',
     };
