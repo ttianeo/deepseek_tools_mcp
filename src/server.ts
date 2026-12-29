@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
 import { McpServer } from '@modelcontextprotocol/server';
 import { DeepSeekClient } from './client.js';
 import { loadConfig, type DeepSeekConfig } from './config.js';
