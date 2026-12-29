@@ -551,8 +551,12 @@ describe('DeepSeek MCP tools', () => {
       'expires_after[seconds]',
       'file',
     ]);
+    expect(form1.get('purpose')).toBe('text_recognition');
     expect(form1.get('expires_after[anchor]')).toBe('created_at');
     expect(form1.get('expires_after[seconds]')).toBe('3600');
+    const file1 = form1.get('file') as File;
+    expect(file1.name).toBe('report.pdf');
+    expect(Buffer.from(await file1.arrayBuffer()).equals(Buffer.from('%PDF-1.4'))).toBe(true);
 
     // Base64 upload without expiration
     const res2 = await client.callTool({
@@ -566,6 +570,70 @@ describe('DeepSeek MCP tools', () => {
     expect(res2.isError).toBeFalsy();
     const form2 = fetchMock.mock.calls[1]?.[1]?.body as FormData;
     expect(Array.from(form2.keys())).toEqual(['purpose', 'file']);
+    expect(form2.get('purpose')).toBe('user_data');
+    const file2 = form2.get('file') as File;
+    expect(file2.name).toBe('photo.png');
+    expect(Buffer.from(await file2.arrayBuffer()).equals(Buffer.from('PNG!'))).toBe(true);
+
+    // 33 MiB non-image user_data file rejected locally (32 MiB limit)
+    const { open } = await import('node:fs/promises');
+    const largeTextPath = path.join(dir, 'large.txt');
+    const largeTextHandle = await open(largeTextPath, 'w');
+    try {
+      await largeTextHandle.write(Buffer.from('plain text content'), 0);
+      await largeTextHandle.truncate(33 * 1024 * 1024);
+    } finally {
+      await largeTextHandle.close();
+    }
+    const callsBeforeLargeText = fetchMock.mock.calls.length;
+    const tooLargeText = await client.callTool({
+      name: 'deepseek_create_file',
+      arguments: {
+        purpose: 'user_data',
+        file_path: largeTextPath,
+      },
+    });
+    expect(tooLargeText.isError).toBe(true);
+    expect((tooLargeText.content as Array<{ text: string }>)[0]?.text).toContain('32 MiB');
+    expect(fetchMock).toHaveBeenCalledTimes(callsBeforeLargeText);
+
+    // 33 MiB image (PNG magic header) under user_data passes local 64 MiB limit
+    const largePngPath = path.join(dir, 'large.bin');
+    const largePngHandle = await open(largePngPath, 'w');
+    try {
+      await largePngHandle.write(
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        0,
+      );
+      await largePngHandle.truncate(33 * 1024 * 1024);
+    } finally {
+      await largePngHandle.close();
+    }
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          id: 'file-api-img-big',
+          object: 'file',
+          bytes: 33 * 1024 * 1024,
+          created_at: 1762790002,
+          filename: 'large.bin',
+          purpose: 'user_data',
+        }),
+        { status: 200 },
+      ),
+    );
+    const largeImgRes = await client.callTool({
+      name: 'deepseek_create_file',
+      arguments: {
+        purpose: 'user_data',
+        file_path: largePngPath,
+      },
+    });
+    expect(largeImgRes.isError).toBeFalsy();
+    expect(fetchMock).toHaveBeenCalledTimes(callsBeforeLargeText + 1);
+    const form3 = fetchMock.mock.calls[callsBeforeLargeText]?.[1]?.body as FormData;
+    expect(form3.get('purpose')).toBe('user_data');
+    expect((form3.get('file') as File).size).toBe(33 * 1024 * 1024);
 
     // Filename exceeding 512 UTF-8 bytes
     const tooLongName = await client.callTool({

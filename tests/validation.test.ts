@@ -2,7 +2,13 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { decodeBase64Strict, readLocalFileWithLimit, resolveBinaryInput } from '../src/utils/files.js';
+import {
+  decodeBase64Strict,
+  isSupportedImageMagic,
+  readLocalFileWithLimit,
+  resolveBinaryBlobInput,
+  resolveBinaryInput,
+} from '../src/utils/files.js';
 import {
   countTtsBilledChars,
   sanitizeFilename,
@@ -130,5 +136,59 @@ describe('validateFileId', () => {
     expect(() => validateFileId('file?x=1')).toThrow(/delimiters/);
     expect(() => validateFileId('file#frag')).toThrow(/delimiters/);
     expect(() => validateFileId('file 123')).toThrow(/delimiters/);
+  });
+});
+
+describe('isSupportedImageMagic', () => {
+  it('recognizes JPEG, PNG, GIF87a, GIF89a, and WebP magic headers', () => {
+    expect(isSupportedImageMagic(Buffer.from([0xff, 0xd8, 0xff, 0xe0]))).toBe(true);
+    expect(isSupportedImageMagic(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
+    expect(isSupportedImageMagic(Buffer.from('GIF87a'))).toBe(true);
+    expect(isSupportedImageMagic(Buffer.from('GIF89a'))).toBe(true);
+    expect(isSupportedImageMagic(Buffer.from('RIFF\x00\x00\x00\x00WEBP'))).toBe(true);
+  });
+
+  it('rejects non-image or truncated headers', () => {
+    expect(isSupportedImageMagic(Buffer.from('plain text'))).toBe(false);
+    expect(isSupportedImageMagic(Buffer.from('%PDF-1.4'))).toBe(false);
+    expect(isSupportedImageMagic(Buffer.from('RIFF\x00\x00\x00\x00WAVE'))).toBe(false);
+    expect(isSupportedImageMagic(Buffer.from([0xff, 0xd8]))).toBe(false);
+  });
+});
+
+describe('resolveBinaryBlobInput', () => {
+  it('returns file-backed Blob for file_path and validates header before reading full Base64', async () => {
+    const dir = await makeTempDir();
+    const imgPath = path.join(dir, 'sample.png');
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+    await writeFile(imgPath, pngBytes);
+
+    const fromPath = await resolveBinaryBlobInput({
+      filePath: imgPath,
+      maxBytes: 64,
+      label: 'upload',
+      validateSize: async (_len, readHeader) => {
+        expect(isSupportedImageMagic(await readHeader())).toBe(true);
+      },
+    });
+    expect(fromPath.filename).toBe('sample.png');
+    expect(Buffer.from(await fromPath.blob.arrayBuffer()).equals(pngBytes)).toBe(true);
+
+    let peekedIsImage: boolean | undefined;
+    await expect(
+      resolveBinaryBlobInput({
+        fileBase64: Buffer.from('not an image at all').toString('base64'),
+        filename: 'notes.txt',
+        maxBytes: 64,
+        label: 'upload',
+        validateSize: async (_len, readHeader) => {
+          peekedIsImage = isSupportedImageMagic(await readHeader());
+          if (!peekedIsImage) {
+            throw new Error('rejected non-image');
+          }
+        },
+      }),
+    ).rejects.toThrow(/rejected non-image/);
+    expect(peekedIsImage).toBe(false);
   });
 });
