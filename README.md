@@ -141,6 +141,7 @@ Add to `.vscode/mcp.json`:
 
 ### Tool Reference
 
+<a id="deepseek_list_models"></a>
 <details>
 <summary><strong><code>deepseek_list_models</code></strong> — List available DeepSeek models</summary>
 
@@ -148,6 +149,7 @@ Takes no parameters. Returns `{ object: "list", data: [...] }` with each model's
 
 </details>
 
+<a id="deepseek_get_user_balance"></a>
 <details>
 <summary><strong><code>deepseek_get_user_balance</code></strong> — Check account balance</summary>
 
@@ -155,6 +157,7 @@ Takes no parameters. Returns `{ is_available, balance_infos }` with `currency` (
 
 </details>
 
+<a id="deepseek_create_file"></a>
 <details>
 <summary><strong><code>deepseek_create_file</code></strong> — Upload a file to the Files API</summary>
 
@@ -173,6 +176,7 @@ Takes no parameters. Returns `{ is_available, balance_infos }` with `currency` (
 
 </details>
 
+<a id="deepseek_list_files"></a>
 <details>
 <summary><strong><code>deepseek_list_files</code></strong> — List uploaded files</summary>
 
@@ -187,6 +191,7 @@ Returns `{ object: "list", data: [...], first_id, last_id, has_more }`. Files up
 
 </details>
 
+<a id="deepseek_retrieve_file"></a>
 <details>
 <summary><strong><code>deepseek_retrieve_file</code></strong> — Retrieve file metadata</summary>
 
@@ -198,6 +203,7 @@ Returns `{ id, object, bytes, created_at, filename, purpose, expires_at? }`.
 
 </details>
 
+<a id="deepseek_delete_file"></a>
 <details>
 <summary><strong><code>deepseek_delete_file</code></strong> — Delete an uploaded file</summary>
 
@@ -209,6 +215,7 @@ Returns `{ id, object: "file", deleted: true }`. Marked as `destructiveHint: tru
 
 </details>
 
+<a id="deepseek_search"></a>
 <details>
 <summary><strong><code>deepseek_search</code></strong> — Web & image search</summary>
 
@@ -241,6 +248,7 @@ Returns `{ id, object: "file", deleted: true }`. Marked as `destructiveHint: tru
 
 </details>
 
+<a id="deepseek_fetch"></a>
 <details>
 <summary><strong><code>deepseek_fetch</code></strong> — Fetch a web page as Markdown</summary>
 
@@ -252,6 +260,7 @@ Returns `{ title, content }` where `content` is the extracted Markdown body.
 
 </details>
 
+<a id="deepseek_ocr"></a>
 <details>
 <summary><strong><code>deepseek_ocr</code></strong> — Document & image OCR</summary>
 
@@ -271,6 +280,7 @@ Returns `{ title, content }` where `content` is the extracted Markdown body.
 
 </details>
 
+<a id="deepseek_tts"></a>
 <details>
 <summary><strong><code>deepseek_tts</code></strong> — Text to speech</summary>
 
@@ -296,6 +306,7 @@ Synthesized audio is streamed to a temporary sibling file and atomically renamed
 
 </details>
 
+<a id="deepseek_asr"></a>
 <details>
 <summary><strong><code>deepseek_asr</code></strong> — Speech to text</summary>
 

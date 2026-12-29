@@ -141,6 +141,7 @@ npm run build
 
 ### 工具详细说明
 
+<a id="deepseek_list_models"></a>
 <details>
 <summary><strong><code>deepseek_list_models</code></strong> —— 获取可用模型列表</summary>
 
@@ -148,6 +149,7 @@ npm run build
 
 </details>
 
+<a id="deepseek_get_user_balance"></a>
 <details>
 <summary><strong><code>deepseek_get_user_balance</code></strong> —— 查询账户余额</summary>
 
@@ -155,6 +157,7 @@ npm run build
 
 </details>
 
+<a id="deepseek_create_file"></a>
 <details>
 <summary><strong><code>deepseek_create_file</code></strong> —— 上传文件到 Files API</summary>
 
@@ -173,6 +176,7 @@ npm run build
 
 </details>
 
+<a id="deepseek_list_files"></a>
 <details>
 <summary><strong><code>deepseek_list_files</code></strong> —— 列出已上传文件</summary>
 
@@ -187,6 +191,7 @@ npm run build
 
 </details>
 
+<a id="deepseek_retrieve_file"></a>
 <details>
 <summary><strong><code>deepseek_retrieve_file</code></strong> —— 查询文件详情</summary>
 
@@ -198,6 +203,7 @@ npm run build
 
 </details>
 
+<a id="deepseek_delete_file"></a>
 <details>
 <summary><strong><code>deepseek_delete_file</code></strong> —— 删除已上传文件</summary>
 
@@ -209,6 +215,7 @@ npm run build
 
 </details>
 
+<a id="deepseek_search"></a>
 <details>
 <summary><strong><code>deepseek_search</code></strong> —— 网页与图片搜索</summary>
 
@@ -241,6 +248,7 @@ npm run build
 
 </details>
 
+<a id="deepseek_fetch"></a>
 <details>
 <summary><strong><code>deepseek_fetch</code></strong> —— 抓取网页并转换为 Markdown</summary>
 
@@ -252,6 +260,7 @@ npm run build
 
 </details>
 
+<a id="deepseek_ocr"></a>
 <details>
 <summary><strong><code>deepseek_ocr</code></strong> —— 文档与图片 OCR</summary>
 
@@ -271,6 +280,7 @@ npm run build
 
 </details>
 
+<a id="deepseek_tts"></a>
 <details>
 <summary><strong><code>deepseek_tts</code></strong> —— 语音合成</summary>
 
@@ -296,6 +306,7 @@ npm run build
 
 </details>
 
+<a id="deepseek_asr"></a>
 <details>
 <summary><strong><code>deepseek_asr</code></strong> —— 语音识别</summary>
 
