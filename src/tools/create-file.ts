@@ -7,10 +7,11 @@ import type { DeepSeekClient } from '../client.js';
 import {
   MAX_FILENAME_BYTES,
   MAX_FILE_DOCUMENT_BYTES,
-  MAX_FILE_USER_DATA_BYTES,
+  MAX_FILE_USER_DATA_IMAGE_BYTES,
+  MAX_FILE_USER_DATA_OTHER_BYTES,
 } from '../config.js';
 import type { FileObject } from '../types.js';
-import { resolveBinaryInput } from '../utils/files.js';
+import { isSupportedImageMagic, resolveBinaryBlobInput } from '../utils/files.js';
 import { formatErrorResult, formatJsonResult } from '../utils/results.js';
 import { ValidationError } from '../utils/validation.js';
 
@@ -93,13 +94,25 @@ export function registerCreateFileTool(server: McpServer, client: DeepSeekClient
     },
     async (input) => {
       try {
-        const maxBytes =
-          input.purpose === 'user_data' ? MAX_FILE_USER_DATA_BYTES : MAX_FILE_DOCUMENT_BYTES;
-        const binary = await resolveBinaryInput({
+        const isUserData = input.purpose === 'user_data';
+        const binary = await resolveBinaryBlobInput({
           filePath: input.file_path,
           fileBase64: input.file_base64,
           filename: input.filename,
-          maxBytes,
+          maxBytes: isUserData ? MAX_FILE_USER_DATA_IMAGE_BYTES : MAX_FILE_DOCUMENT_BYTES,
+          validateSize: isUserData
+            ? async (byteLength, readHeader) => {
+                if (byteLength <= MAX_FILE_USER_DATA_OTHER_BYTES) {
+                  return;
+                }
+                const header = await readHeader();
+                if (!isSupportedImageMagic(header)) {
+                  throw new ValidationError(
+                    `Invalid file upload: non-image user_data file size (${byteLength} bytes) exceeds maximum allowed (${MAX_FILE_USER_DATA_OTHER_BYTES} bytes / 32 MiB). Only JPEG, PNG, GIF, and WebP images may be up to ${MAX_FILE_USER_DATA_IMAGE_BYTES} bytes (64 MiB).`,
+                  );
+                }
+              }
+            : undefined,
           label: 'file upload',
         });
 
@@ -117,7 +130,7 @@ export function registerCreateFileTool(server: McpServer, client: DeepSeekClient
           formData.append('expires_after[anchor]', 'created_at');
           formData.append('expires_after[seconds]', String(input.expires_after_seconds));
         }
-        formData.append('file', new Blob([new Uint8Array(binary.data)]), binary.filename);
+        formData.append('file', binary.blob, binary.filename);
 
         const result = await client.requestMultipartJson<FileObject>(
           '/files',
