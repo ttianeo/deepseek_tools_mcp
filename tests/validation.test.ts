@@ -197,21 +197,30 @@ describe('resolveBinaryBlobInput', () => {
     expect(fromPath.filename).toBe('sample.png');
     expect(Buffer.from(await fromPath.blob.arrayBuffer()).equals(pngBytes)).toBe(true);
 
+    const nonImageBase64 = Buffer.from('not an image at all').toString('base64');
+    const bufferFromSpy = vi.spyOn(Buffer, 'from');
     let peekedIsImage: boolean | undefined;
-    await expect(
-      resolveBinaryBlobInput({
-        fileBase64: Buffer.from('not an image at all').toString('base64'),
-        filename: 'notes.txt',
-        maxBytes: 64,
-        label: 'upload',
-        validateSize: async (_len, readHeader) => {
-          peekedIsImage = isSupportedImageMagic(await readHeader());
-          if (!peekedIsImage) {
-            throw new Error('rejected non-image');
-          }
-        },
-      }),
-    ).rejects.toThrow(/rejected non-image/);
+    try {
+      await expect(
+        resolveBinaryBlobInput({
+          fileBase64: nonImageBase64,
+          filename: 'notes.txt',
+          maxBytes: 64,
+          label: 'upload',
+          validateSize: async (_len, readHeader) => {
+            peekedIsImage = isSupportedImageMagic(await readHeader());
+            if (!peekedIsImage) {
+              throw new Error('rejected non-image');
+            }
+          },
+        }),
+      ).rejects.toThrow(/rejected non-image/);
+
+      const base64Calls = bufferFromSpy.mock.calls.filter((args) => args[1] === 'base64');
+      expect(base64Calls).toEqual([[nonImageBase64.slice(0, 16), 'base64']]);
+    } finally {
+      bufferFromSpy.mockRestore();
+    }
     expect(peekedIsImage).toBe(false);
   });
 
