@@ -1,7 +1,24 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const fsSpies = vi.hoisted(() => ({
+  openAsBlob: vi.fn(),
+  readFile: vi.fn(),
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  fsSpies.openAsBlob.mockImplementation(actual.openAsBlob);
+  return { ...actual, openAsBlob: fsSpies.openAsBlob };
+});
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  fsSpies.readFile.mockImplementation(actual.readFile);
+  return { ...actual, readFile: fsSpies.readFile };
+});
 import {
   decodeBase64Strict,
   isSupportedImageMagic,
@@ -157,11 +174,14 @@ describe('isSupportedImageMagic', () => {
 });
 
 describe('resolveBinaryBlobInput', () => {
-  it('returns file-backed Blob for file_path and validates header before reading full Base64', async () => {
+  it('uses openAsBlob (without readFile) for file_path and validates header before decoding full Base64', async () => {
     const dir = await makeTempDir();
     const imgPath = path.join(dir, 'sample.png');
     const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
     await writeFile(imgPath, pngBytes);
+
+    fsSpies.openAsBlob.mockClear();
+    fsSpies.readFile.mockClear();
 
     const fromPath = await resolveBinaryBlobInput({
       filePath: imgPath,
@@ -171,6 +191,9 @@ describe('resolveBinaryBlobInput', () => {
         expect(isSupportedImageMagic(await readHeader())).toBe(true);
       },
     });
+    expect(fsSpies.openAsBlob).toHaveBeenCalledTimes(1);
+    expect(fsSpies.openAsBlob).toHaveBeenCalledWith(imgPath);
+    expect(fsSpies.readFile).not.toHaveBeenCalled();
     expect(fromPath.filename).toBe('sample.png');
     expect(Buffer.from(await fromPath.blob.arrayBuffer()).equals(pngBytes)).toBe(true);
 
@@ -190,5 +213,21 @@ describe('resolveBinaryBlobInput', () => {
       }),
     ).rejects.toThrow(/rejected non-image/);
     expect(peekedIsImage).toBe(false);
+  });
+
+  it('rejects file_path uploads if file size changes between stat and openAsBlob', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'race.bin');
+    await writeFile(filePath, Buffer.alloc(10, 1));
+
+    fsSpies.openAsBlob.mockResolvedValueOnce(new Blob([Buffer.alloc(128, 2)]));
+
+    await expect(
+      resolveBinaryBlobInput({
+        filePath,
+        maxBytes: 64,
+        label: 'upload',
+      }),
+    ).rejects.toThrow(/file size changed during validation/);
   });
 });

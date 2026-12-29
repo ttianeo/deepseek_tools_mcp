@@ -3,7 +3,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { createWriteStream, openAsBlob } from 'node:fs';
-import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -106,17 +106,6 @@ function peekBase64Header(cleaned: string, maxHeaderBytes: number): Uint8Array {
   const charsNeeded = Math.ceil(maxHeaderBytes / 3) * 4;
   const prefix = cleaned.slice(0, Math.min(cleaned.length, charsNeeded));
   return Buffer.from(prefix, 'base64').subarray(0, maxHeaderBytes);
-}
-
-async function readFileHeader(resolvedPath: string, maxHeaderBytes: number): Promise<Uint8Array> {
-  const handle = await open(resolvedPath, 'r');
-  try {
-    const buffer = Buffer.alloc(maxHeaderBytes);
-    const { bytesRead } = await handle.read(buffer, 0, maxHeaderBytes, 0);
-    return buffer.subarray(0, bytesRead);
-  } finally {
-    await handle.close();
-  }
 }
 
 async function statRegularFileWithLimit(
@@ -246,10 +235,18 @@ export async function resolveBinaryBlobInput(
   if (hasPath) {
     const info = await statRegularFileWithLimit(options.filePath!, options.maxBytes, 'file_path');
     const finalName = options.filename !== undefined ? sanitizeFilename(options.filename) : info.filename;
-    if (options.validateSize) {
-      await options.validateSize(info.size, () => readFileHeader(info.resolvedPath, IMAGE_MAGIC_HEADER_BYTES));
-    }
     const blob = await openAsBlob(info.resolvedPath);
+    if (blob.size !== info.size) {
+      throw new ValidationError(
+        `Invalid file_path: file size changed during validation (expected ${info.size} bytes, got ${blob.size} bytes).`,
+      );
+    }
+    if (options.validateSize) {
+      await options.validateSize(blob.size, async () => {
+        const headerBuffer = await blob.slice(0, IMAGE_MAGIC_HEADER_BYTES).arrayBuffer();
+        return new Uint8Array(headerBuffer);
+      });
+    }
     return { blob, filename: finalName };
   }
 
