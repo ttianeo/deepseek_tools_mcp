@@ -2,12 +2,12 @@
 
 # DeepSeek Tools MCP
 
-**面向 15 个 DeepSeek API 的 stdio Model Context Protocol（MCP）服务 —— 覆盖推理、模型与余额查询、文件管理、网页与图片搜索、网页抓取、OCR、语音合成（TTS）与语音识别（ASR），内置严格前置校验与密钥脱敏。**
+**面向 15 个 DeepSeek API 的 `stdio` 与 Streamable HTTP Model Context Protocol（MCP）服务 —— 覆盖推理、模型与余额查询、文件管理、网页与图片搜索、网页抓取、OCR、语音合成（TTS）与语音识别（ASR），内置严格前置校验与密钥脱敏。**
 
 <p>
   <a href="https://www.npmjs.com/package/@tianeo/deepseek-tools-mcp"><img src="https://img.shields.io/npm/v/%40tianeo%2Fdeepseek-tools-mcp?logo=npm&color=CB3837" alt="npm version" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white" alt="Node.js >= 22" />
-  <img src="https://img.shields.io/badge/MCP-stdio-4A90E2" alt="MCP stdio" />
+  <img src="https://img.shields.io/badge/MCP-stdio%20%7C%20Streamable%20HTTP-4A90E2" alt="MCP stdio | Streamable HTTP" />
   <img src="https://img.shields.io/badge/Tools-15%20DeepSeek%20APIs-4D6BFE" alt="Tools 15 DeepSeek APIs" />
   <a href="https://github.com/ttianeo/deepseek_tools_mcp/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-blue" alt="License MITNC-1.1" /></a>
 </p>
@@ -33,11 +33,11 @@
 
 ## 简介
 
-`deepseek-tools-mcp` 是基于标准 `stdio` 的 Model Context Protocol（MCP）服务，将 15 个 DeepSeek API 接口封装为强类型 MCP 工具。项目基于 Node.js 22+ 原生 `fetch`、[`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2 与 Zod v4 构建，提供 JSON Schema 自动发现、结构化输出（`outputSchema` + `structuredContent`）、协议感知路由，以及针对文件、URL 与流式响应的严格前置校验。
+`deepseek-tools-mcp` 是同时支持 `stdio` 与无状态 **Streamable HTTP** 传输的标准 Model Context Protocol（MCP）服务，将 15 个 DeepSeek API 接口封装为强类型 MCP 工具。项目基于 Node.js 22+ 原生 `fetch` 与 `node:http`、[`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2 与 Zod v4 构建，提供 JSON Schema 自动发现、结构化输出（`outputSchema` + `structuredContent`）、协议感知路由，以及针对文件、URL 与流式响应的严格前置校验。
 
 ```mermaid
 flowchart LR
-    AI["MCP 客户端<br/>（Cursor / VS Code / CLI）"] -->|"MCP stdio<br/>15 个强类型工具"| Server["deepseek-tools-mcp<br/>（Zod v4 · 前置校验 · 密钥脱敏）"]
+    AI["MCP 客户端<br/>（Cursor / VS Code / CLI）"] -->|"MCP stdio / Streamable HTTP<br/>15 个强类型工具"| Server["deepseek-tools-mcp<br/>（Zod v4 · 前置校验 · 密钥脱敏）"]
     Server -->|"HTTPS（原生 fetch）<br/>Bearer 鉴权"| API["DeepSeek API<br/>推理 · 模型 · 余额<br/>文件 · 搜索 · 抓取 · OCR · TTS · ASR"]
     Server <-->|"本地文件 I/O<br/>二进制输入与原子写入 TTS"| Disk["本地文件<br/>（路径 / Base64 / output_path）"]
 ```
@@ -51,7 +51,8 @@ flowchart LR
 - **适配上传与 OCR 协议细节**：Files API 文档解析严格将 `purpose` 置于 `file` 字段之前；OCR 仅发送 `purpose` 和 `file` 表单字段，透明解析响应开头的保活换行符，并识别 HTTP 200 响应体中嵌入的 `{ "error": ... }` 错误。
 - **严格的前置校验**：发起网络请求前即校验 URL 安全性、纯文件名与 `file_id`、Base64 `data:` 前缀、文件大小上限及 TTS 计费字符上限。
 - **延迟校验 API Key 与密钥脱敏**：未配置 `DEEPSEEK_API_KEY` 时仍可启动并响应 `tools/list`，调用时返回可操作的 `isError` 提示，并将上游错误信息中回显的密钥替换为 `[REDACTED]`。
-- **零第三方 HTTP 依赖**：直接使用 Node.js 22+ 内置的 `fetch`、`FormData`、`Blob` 与 `AbortSignal.timeout`。
+- **双传输协议支持**：默认使用 `stdio`，并支持以无状态 **Streamable HTTP** 模式运行（`--transport http` / `MCP_TRANSPORT=http`），内置回环地址 DNS 重绑定防护（`Host`/`Origin` 校验）、可选 Bearer Token 鉴权与 `/health` 健康检查端点。
+- **零第三方 HTTP 依赖**：直接使用 Node.js 22+ 内置的 `fetch`、`node:http`、`FormData`、`Blob` 与 `AbortSignal.timeout`。
 
 ## 环境要求
 
@@ -62,10 +63,16 @@ flowchart LR
 
 ## 快速开始
 
-使用 `npx` 直接运行服务：
+使用 `npx` 直接运行服务（默认 `stdio` 模式）：
 
 ```bash
 npx -y @tianeo/deepseek-tools-mcp
+```
+
+或以 **Streamable HTTP** 模式启动（默认监听 `http://127.0.0.1:3000/mcp`）：
+
+```bash
+DEEPSEEK_API_KEY="your-deepseek-api-key" npx -y @tianeo/deepseek-tools-mcp --transport http --port 3000
 ```
 
 在 MCP 客户端中加入通用 `mcpServers` 配置并填入 `DEEPSEEK_API_KEY`：
@@ -86,7 +93,35 @@ npx -y @tianeo/deepseek-tools-mcp
 
 ## 客户端配置
 
-本服务遵循标准 `stdio` MCP 协议，支持各类兼容 MCP 的客户端。
+本服务遵循标准 `stdio` 与 **Streamable HTTP** MCP 协议，支持各类兼容 MCP 的客户端。
+
+<details>
+<summary><strong>Streamable HTTP 客户端</strong>（远程 / 共享部署）</summary>
+
+以 Streamable HTTP 模式启动服务：
+
+```bash
+DEEPSEEK_API_KEY="your-deepseek-api-key" \
+MCP_HTTP_AUTH_TOKEN="your-mcp-bearer-token" \
+npx -y @tianeo/deepseek-tools-mcp --transport http --host 127.0.0.1 --port 3000 --path /mcp
+```
+
+然后在支持 Streamable HTTP 的 MCP 客户端中连接 `http://127.0.0.1:3000/mcp`（可通过 `GET /health` 探活）：
+
+```json
+{
+  "mcpServers": {
+    "deepseek-tools": {
+      "url": "http://127.0.0.1:3000/mcp",
+      "headers": {
+        "Authorization": "Bearer your-mcp-bearer-token"
+      }
+    }
+  }
+}
+```
+
+</details>
 
 <details>
 <summary><strong>Cursor</strong></summary>
@@ -425,6 +460,14 @@ DEEPSEEK_API_KEY = "your-deepseek-api-key"
 | `DEEPSEEK_ASR_TIMEOUT_MS` | 否 | `180000` | `asr` 上传与识别超时时间（毫秒）。 |
 | `DEEPSEEK_TTS_OUTPUT_DIR` | 否 | `<os.tmpdir()>/deepseek-tools-mcp-tts` | `deepseek_tts` 未传 `output_path` 时的默认输出目录。 |
 | `DEEPSEEK_TTS_MAX_INLINE_BYTES` | 否 | `1048576`（1 MiB） | `return_audio` 为 `"auto"` 时附带内联 Base64 音频的最大字节数。 |
+| `MCP_TRANSPORT` | 否 | `stdio` | 传输模式：`stdio` 或 `http`（别名 `streamable-http`），可被 `--transport` / `--http` / `--stdio` 覆盖。 |
+| `MCP_HTTP_HOST` | 否 | `127.0.0.1` | Streamable HTTP 监听主机，可被 `--host` 覆盖。 |
+| `MCP_HTTP_PORT` | 否 | `3000` | Streamable HTTP 监听端口（传 `0` 自动分配随机端口），可被 `--port` 覆盖。 |
+| `MCP_HTTP_PATH` | 否 | `/mcp` | Streamable HTTP MCP 端点路径，可被 `--path` 覆盖。 |
+| `MCP_HTTP_ALLOWED_HOSTS` | 否 | 回环地址默认允许 localhost | 逗号分隔的允许 `Host` 请求头主机名列表，用于防止 DNS 重绑定攻击。 |
+| `MCP_HTTP_ALLOWED_ORIGINS` | 否 | 回环地址默认允许 localhost | 逗号分隔的允许 `Origin` 请求头主机名列表，用于防止 DNS 重绑定攻击。 |
+| `MCP_HTTP_AUTH_TOKEN` | 否 | — | 可选的静态 Bearer Token；配置后要求 Streamable HTTP 请求携带 `Authorization: Bearer <token>`。 |
+| `MCP_HTTP_MAX_BODY_BYTES` | 否 | `4194304`（4 MiB） | Streamable HTTP 接口允许的最大 POST 请求体字节数（上传大体积 Base64 时可调大）。 |
 
 在 `mcpServers` 中覆盖可选默认值示例：
 
@@ -484,7 +527,8 @@ MCP 工具调用属于单次请求/响应模式，因此推理类工具固定使
 ## 安全
 
 - **可操作的错误信息且不盲目重试**：解析 OpenAI 兼容的 `{ error: { message, type, code } }` 错误体，将 HTTP `408`、`429`、`500`、`503` 与 `504`（及瞬态 OCR 错误）标记为可重试，并对 `400`（`Content Exists Risk`）、`401`、`402`、`403`、`404`、`413` 给出明确处理建议，不自动重试以避免重复计费或占满并发槽位。
-- **密钥脱敏**：`DEEPSEEK_API_KEY` 永不打印至 `stdout` 或 `stderr`，若上游错误响应意外回显密钥也会被替换为 `[REDACTED]`。
+- **密钥脱敏**：`DEEPSEEK_API_KEY` 与 `MCP_HTTP_AUTH_TOKEN` 永不打印至 `stdout` 或 `stderr`，若上游错误响应意外回显密钥也会被替换为 `[REDACTED]`。
+- **Streamable HTTP 安全加固**：默认仅绑定 `127.0.0.1`，在回环地址上自动启用 `Host` 与 `Origin` DNS 重绑定校验，支持通过 `MCP_HTTP_AUTH_TOKEN` 进行恒定时间 Bearer Token 校验，并强制限制 POST 请求体大小（超限返回 `413`）。
 - **纯净 `stdio` 通道**：诊断日志仅输出至 `stderr`，`stdout` 严格保留给 MCP 协议帧。
 - **输入校验**：在读入内存或发起请求前拒绝带 `data:` 前缀的 Base64、包含凭据的 URL、含路径分隔符的上传 `filename` / `file_id` 以及超限文件。
 

@@ -13,6 +13,11 @@ export const DEFAULT_FILES_TIMEOUT_MS = 210_000;
 export const DEFAULT_INFERENCE_TIMEOUT_MS = 300_000;
 export const DEFAULT_TTS_MAX_INLINE_BYTES = 1_048_576; // 1 MiB
 export const DEFAULT_TTS_OUTPUT_DIR = path.join(os.tmpdir(), 'deepseek-tools-mcp-tts');
+export const DEFAULT_TRANSPORT: TransportMode = 'stdio';
+export const DEFAULT_HTTP_HOST = '127.0.0.1';
+export const DEFAULT_HTTP_PORT = 3000;
+export const DEFAULT_HTTP_PATH = '/mcp';
+export const DEFAULT_HTTP_MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB
 
 export const MAX_URL_LENGTH = 8_192;
 export const MAX_SEARCH_IMAGE_BYTES = 32 * 1024 * 1024; // 32 MiB
@@ -116,6 +121,202 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): DeepSeekConfig
       'DEEPSEEK_TTS_MAX_INLINE_BYTES',
       DEFAULT_TTS_MAX_INLINE_BYTES,
       0,
+    ),
+  };
+}
+
+export type TransportMode = 'stdio' | 'http';
+
+export interface HttpServerConfig {
+  host: string;
+  port: number;
+  path: string;
+  allowedHosts?: string[];
+  allowedOrigins?: string[];
+  authToken?: string;
+  maxBodyBytes: number;
+}
+
+export interface CliOptions {
+  transport?: TransportMode;
+  host?: string;
+  port?: number;
+  path?: string;
+  help: boolean;
+}
+
+function parseTransportValue(raw: string, source: string): TransportMode {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'stdio') {
+    return 'stdio';
+  }
+  if (normalized === 'http' || normalized === 'streamable-http') {
+    return 'http';
+  }
+  throw new Error(
+    `Invalid ${source}: expected "stdio" or "http" (or "streamable-http"), received "${raw}".`,
+  );
+}
+
+function parsePortValue(raw: string, source: string): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${source}: expected an integer between 0 and 65535, received "${raw}".`);
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) {
+    throw new Error(`Invalid ${source}: expected an integer between 0 and 65535, received "${raw}".`);
+  }
+  return parsed;
+}
+
+function normalizeHttpPathValue(raw: string, source: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === '' || /[\s?#]/.test(trimmed)) {
+    throw new Error(`Invalid ${source}: expected a URL pathname without whitespace, query, or fragment, received "${raw}".`);
+  }
+  const withLeadingSlash = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  if (withLeadingSlash === '/') {
+    return '/';
+  }
+  return withLeadingSlash.replace(/\/+$/, '') || '/';
+}
+
+function parseCommaSeparatedList(raw: string | undefined): string[] | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const items = raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  return items.length > 0 ? items : undefined;
+}
+
+export function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (normalized === 'localhost' || normalized === '::1' || normalized === '0:0:0:0:0:0:0:1') {
+    return true;
+  }
+  return /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(normalized);
+}
+
+export function parseCliArgs(argv: readonly string[]): CliOptions {
+  const options: CliOptions = { help: false };
+
+  const readFlagValue = (index: number, flagName: string, inlineValue?: string): [string, number] => {
+    if (inlineValue !== undefined) {
+      if (inlineValue === '') {
+        throw new Error(`Missing value for ${flagName}.`);
+      }
+      return [inlineValue, index];
+    }
+    const next = argv[index + 1];
+    if (next === undefined || next.startsWith('-')) {
+      throw new Error(`Missing value for ${flagName}.`);
+    }
+    return [next, index + 1];
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === '-h' || arg === '--help') {
+      options.help = true;
+      continue;
+    }
+    if (arg === '--http') {
+      options.transport = 'http';
+      continue;
+    }
+    if (arg === '--stdio') {
+      options.transport = 'stdio';
+      continue;
+    }
+
+    const eqIndex = arg.indexOf('=');
+    const flag = eqIndex >= 0 ? arg.slice(0, eqIndex) : arg;
+    const inlineValue = eqIndex >= 0 ? arg.slice(eqIndex + 1) : undefined;
+
+    switch (flag) {
+      case '--transport': {
+        const [value, nextIndex] = readFlagValue(i, '--transport', inlineValue);
+        options.transport = parseTransportValue(value, '--transport');
+        i = nextIndex;
+        break;
+      }
+      case '--host': {
+        const [value, nextIndex] = readFlagValue(i, '--host', inlineValue);
+        const trimmed = value.trim();
+        if (trimmed === '') {
+          throw new Error('Invalid --host: hostname must not be empty.');
+        }
+        options.host = trimmed;
+        i = nextIndex;
+        break;
+      }
+      case '--port': {
+        const [value, nextIndex] = readFlagValue(i, '--port', inlineValue);
+        options.port = parsePortValue(value, '--port');
+        i = nextIndex;
+        break;
+      }
+      case '--path': {
+        const [value, nextIndex] = readFlagValue(i, '--path', inlineValue);
+        options.path = normalizeHttpPathValue(value, '--path');
+        i = nextIndex;
+        break;
+      }
+      default:
+        throw new Error(`Unknown CLI option "${arg}". Run with --help for usage.`);
+    }
+  }
+
+  return options;
+}
+
+export function loadTransportMode(
+  env: NodeJS.ProcessEnv = process.env,
+  cli: Partial<CliOptions> = {},
+): TransportMode {
+  if (cli.transport !== undefined) {
+    return cli.transport;
+  }
+  const raw = env.MCP_TRANSPORT;
+  if (raw === undefined || raw.trim() === '') {
+    return DEFAULT_TRANSPORT;
+  }
+  return parseTransportValue(raw, 'environment variable MCP_TRANSPORT');
+}
+
+export function loadHttpConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  cli: Partial<CliOptions> = {},
+): HttpServerConfig {
+  const host = cli.host ?? (env.MCP_HTTP_HOST?.trim() || DEFAULT_HTTP_HOST);
+  const port =
+    cli.port ??
+    (env.MCP_HTTP_PORT !== undefined && env.MCP_HTTP_PORT.trim() !== ''
+      ? parsePortValue(env.MCP_HTTP_PORT, 'environment variable MCP_HTTP_PORT')
+      : DEFAULT_HTTP_PORT);
+  const pathValue =
+    cli.path ??
+    (env.MCP_HTTP_PATH !== undefined && env.MCP_HTTP_PATH.trim() !== ''
+      ? normalizeHttpPathValue(env.MCP_HTTP_PATH, 'environment variable MCP_HTTP_PATH')
+      : DEFAULT_HTTP_PATH);
+  const authToken = env.MCP_HTTP_AUTH_TOKEN?.trim();
+
+  return {
+    host,
+    port,
+    path: pathValue,
+    allowedHosts: parseCommaSeparatedList(env.MCP_HTTP_ALLOWED_HOSTS),
+    allowedOrigins: parseCommaSeparatedList(env.MCP_HTTP_ALLOWED_ORIGINS),
+    authToken: authToken && authToken.length > 0 ? authToken : undefined,
+    maxBodyBytes: parseIntegerEnv(
+      env.MCP_HTTP_MAX_BODY_BYTES,
+      'MCP_HTTP_MAX_BODY_BYTES',
+      DEFAULT_HTTP_MAX_BODY_BYTES,
+      1,
     ),
   };
 }

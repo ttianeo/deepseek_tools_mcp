@@ -2,12 +2,12 @@
 
 # DeepSeek Tools MCP
 
-**A stdio Model Context Protocol (MCP) server for 15 DeepSeek APIs — inference, models, balance, files, web and image search, page fetch, OCR, TTS, and ASR — with strict pre-flight validation and secret redaction.**
+**A `stdio` & Streamable HTTP Model Context Protocol (MCP) server for 15 DeepSeek APIs — inference, models, balance, files, web and image search, page fetch, OCR, TTS, and ASR — with strict pre-flight validation and secret redaction.**
 
 <p>
   <a href="https://www.npmjs.com/package/@tianeo/deepseek-tools-mcp"><img src="https://img.shields.io/npm/v/%40tianeo%2Fdeepseek-tools-mcp?logo=npm&color=CB3837" alt="npm version" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white" alt="Node.js >= 22" />
-  <img src="https://img.shields.io/badge/MCP-stdio-4A90E2" alt="MCP stdio" />
+  <img src="https://img.shields.io/badge/MCP-stdio%20%7C%20Streamable%20HTTP-4A90E2" alt="MCP stdio | Streamable HTTP" />
   <img src="https://img.shields.io/badge/Tools-15%20DeepSeek%20APIs-4D6BFE" alt="Tools 15 DeepSeek APIs" />
   <a href="https://github.com/ttianeo/deepseek_tools_mcp/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-blue" alt="License MITNC-1.1" /></a>
 </p>
@@ -33,11 +33,11 @@
 
 ## Overview
 
-`deepseek-tools-mcp` is a standard Model Context Protocol (MCP) server over `stdio` that exposes 15 DeepSeek API endpoints as strongly typed MCP tools. Built on Node.js 22+'s native `fetch`, [`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2, and Zod v4, it provides JSON Schema discovery, structured outputs (`outputSchema` + `structuredContent`), protocol-aware routing, and defensive pre-flight checks for files, URLs, and streaming responses.
+`deepseek-tools-mcp` is a standard Model Context Protocol (MCP) server supporting both `stdio` and stateless **Streamable HTTP** transports, exposing 15 DeepSeek API endpoints as strongly typed MCP tools. Built on Node.js 22+'s native `fetch` and `node:http`, [`@modelcontextprotocol/server`](https://github.com/modelcontextprotocol/typescript-sdk) v2, and Zod v4, it provides JSON Schema discovery, structured outputs (`outputSchema` + `structuredContent`), protocol-aware routing, and defensive pre-flight checks for files, URLs, and streaming responses.
 
 ```mermaid
 flowchart LR
-    AI["MCP Client<br/>(Cursor / VS Code / CLI)"] -->|"MCP stdio<br/>15 typed tools"| Server["deepseek-tools-mcp<br/>(Zod v4 · Pre-flight Checks · Redaction)"]
+    AI["MCP Client<br/>(Cursor / VS Code / CLI)"] -->|"MCP stdio / Streamable HTTP<br/>15 typed tools"| Server["deepseek-tools-mcp<br/>(Zod v4 · Pre-flight Checks · Redaction)"]
     Server -->|"HTTPS (native fetch)<br/>Bearer Auth"| API["DeepSeek API<br/>Inference · Models · Balance<br/>Files · Search · Fetch · OCR · TTS · ASR"]
     Server <-->|"Local I/O<br/>binary inputs & atomic TTS write"| Disk["Local Files<br/>(paths / Base64 / output_path)"]
 ```
@@ -51,7 +51,8 @@ flowchart LR
 - **Protocol-aware uploads and OCR**: Sends `purpose` before `file` for Files API document parsing, sends only `purpose` and `file` for OCR, strips leading keep-alive newlines transparently, and detects embedded HTTP 200 `{ "error": ... }` failures.
 - **Strict pre-flight validation**: Rejects unsafe URLs, path separators in upload `filename` and `file_id`, `data:` URI prefixes on Base64 inputs, oversized files, and TTS billed-character overflows before making network calls.
 - **Lazy API key handling and secret redaction**: Starts and responds to `tools/list` without `DEEPSEEK_API_KEY`, returns actionable `isError` hints when unset, and redacts echoed keys from error messages.
-- **Zero-dependency HTTP layer**: Uses Node.js 22+ built-in `fetch`, `FormData`, `Blob`, and `AbortSignal.timeout`.
+- **Dual MCP transports**: Runs over `stdio` by default or as a stateless **Streamable HTTP** server (`--transport http` / `MCP_TRANSPORT=http`) with built-in localhost DNS rebinding protection (`Host`/`Origin` validation), optional Bearer token auth, and a `/health` probe endpoint.
+- **Zero-dependency HTTP layer**: Uses Node.js 22+ built-in `fetch`, `node:http`, `FormData`, `Blob`, and `AbortSignal.timeout`.
 
 ## Prerequisites
 
@@ -62,10 +63,16 @@ No manual clone or build is required — `npx` downloads the prebuilt package di
 
 ## Quick Start
 
-Run the server directly with `npx`:
+Run the server directly with `npx` (defaults to `stdio`):
 
 ```bash
 npx -y @tianeo/deepseek-tools-mcp
+```
+
+Or start it as a **Streamable HTTP** server (default `http://127.0.0.1:3000/mcp`):
+
+```bash
+DEEPSEEK_API_KEY="your-deepseek-api-key" npx -y @tianeo/deepseek-tools-mcp --transport http --port 3000
 ```
 
 Add the standard `mcpServers` entry to your MCP client:
@@ -86,7 +93,35 @@ Add the standard `mcpServers` entry to your MCP client:
 
 ## Client Setup
 
-The server speaks standard MCP over `stdio` and works across MCP-compatible clients.
+The server speaks standard MCP over `stdio` and **Streamable HTTP** and works across MCP-compatible clients.
+
+<details>
+<summary><strong>Streamable HTTP Client</strong> (remote / shared server)</summary>
+
+Start the server in Streamable HTTP mode:
+
+```bash
+DEEPSEEK_API_KEY="your-deepseek-api-key" \
+MCP_HTTP_AUTH_TOKEN="your-mcp-bearer-token" \
+npx -y @tianeo/deepseek-tools-mcp --transport http --host 127.0.0.1 --port 3000 --path /mcp
+```
+
+Then connect any Streamable HTTP-capable MCP client to `http://127.0.0.1:3000/mcp` (health check available at `GET /health`):
+
+```json
+{
+  "mcpServers": {
+    "deepseek-tools": {
+      "url": "http://127.0.0.1:3000/mcp",
+      "headers": {
+        "Authorization": "Bearer your-mcp-bearer-token"
+      }
+    }
+  }
+}
+```
+
+</details>
 
 <details>
 <summary><strong>Cursor</strong></summary>
@@ -425,6 +460,14 @@ All runtime settings are configured through environment variables.
 | `DEEPSEEK_ASR_TIMEOUT_MS` | No | `180000` | Timeout in ms for `asr` upload and recognition. |
 | `DEEPSEEK_TTS_OUTPUT_DIR` | No | `<os.tmpdir()>/deepseek-tools-mcp-tts` | Directory used when `output_path` is omitted in `deepseek_tts`. |
 | `DEEPSEEK_TTS_MAX_INLINE_BYTES` | No | `1048576` (1 MiB) | Max byte threshold for inline Base64 audio when `return_audio` is `"auto"`. |
+| `MCP_TRANSPORT` | No | `stdio` | Transport mode: `stdio` or `http` (alias `streamable-http`). Overridden by `--transport`, `--http`, or `--stdio`. |
+| `MCP_HTTP_HOST` | No | `127.0.0.1` | Bind host for Streamable HTTP mode. Overridden by `--host`. |
+| `MCP_HTTP_PORT` | No | `3000` | Bind port for Streamable HTTP mode (`0` for an ephemeral port). Overridden by `--port`. |
+| `MCP_HTTP_PATH` | No | `/mcp` | Endpoint pathname for Streamable HTTP mode. Overridden by `--path`. |
+| `MCP_HTTP_ALLOWED_HOSTS` | No | localhost allowlist on loopback | Comma-separated allowed `Host` header hostnames for DNS rebinding protection. |
+| `MCP_HTTP_ALLOWED_ORIGINS` | No | localhost allowlist on loopback | Comma-separated allowed `Origin` header hostnames for DNS rebinding protection. |
+| `MCP_HTTP_AUTH_TOKEN` | No | — | Optional static Bearer token required in the `Authorization` header for Streamable HTTP MCP requests. |
+| `MCP_HTTP_MAX_BODY_BYTES` | No | `4194304` (4 MiB) | Maximum POST body size in bytes accepted by the Streamable HTTP endpoint (raise if sending large Base64 payloads). |
 
 Example overriding optional defaults in `mcpServers`:
 
@@ -484,7 +527,8 @@ MCP tool calls are single request/response invocations, so inference tools alway
 ## Security
 
 - **Actionable errors without blind retries**: Parses OpenAI-compatible `{ error: { message, type, code } }` responses, flags HTTP `408`, `429`, `500`, `503`, and `504` (plus transient OCR errors) as retryable, and gives clear hints for `400` (`Content Exists Risk`), `401`, `402`, `403`, `404`, and `413` without auto-retrying (avoiding duplicate billing or extra concurrency usage).
-- **Secret redaction**: `DEEPSEEK_API_KEY` is never logged to `stdout` or `stderr`, and any echoed key inside upstream error messages is replaced with `[REDACTED]`.
+- **Secret redaction**: `DEEPSEEK_API_KEY` and `MCP_HTTP_AUTH_TOKEN` are never logged to `stdout` or `stderr`, and any echoed key inside upstream error messages is replaced with `[REDACTED]`.
+- **Streamable HTTP hardening**: Binds to `127.0.0.1` by default, automatically enforces `Host` and `Origin` DNS rebinding checks on loopback interfaces, supports constant-time Bearer token verification via `MCP_HTTP_AUTH_TOKEN`, and enforces request body size limits (`413`).
 - **Clean `stdio` transport**: Diagnostics are written exclusively to `stderr`; `stdout` is reserved strictly for MCP protocol frames.
 - **Input hygiene**: Rejects `data:` URI prefixes on Base64 inputs, URLs with embedded credentials, path separators in upload `filename` and `file_id` values, and oversized files before reading them into memory.
 
