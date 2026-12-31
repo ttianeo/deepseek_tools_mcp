@@ -20,6 +20,7 @@
   <a href="#features">Features</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#client-setup">Client Setup</a> ·
+  <a href="#running-as-a-service">Service Mode</a> ·
   <a href="#usage">Usage</a> ·
   <a href="#mcp-reference">Tools</a> ·
   <a href="#configuration">Configuration</a> ·
@@ -63,18 +64,6 @@ No manual clone or build is required — `npx` downloads the prebuilt package di
 
 ## Quick Start
 
-Run the server directly with `npx` (defaults to `stdio`):
-
-```bash
-npx -y @tianeo/deepseek-tools-mcp
-```
-
-Or start it as a **Streamable HTTP** server (default `http://127.0.0.1:3000/mcp`; no server-side `DEEPSEEK_API_KEY` is used — each client supplies its own DeepSeek API key):
-
-```bash
-npx -y @tianeo/deepseek-tools-mcp --transport http --port 3000
-```
-
 Add the standard `mcpServers` entry to your MCP client:
 
 ```json
@@ -93,35 +82,7 @@ Add the standard `mcpServers` entry to your MCP client:
 
 ## Client Setup
 
-The server speaks standard MCP over `stdio` and **Streamable HTTP** and works across MCP-compatible clients.
-
-<details>
-<summary><strong>Streamable HTTP Client</strong> (remote / shared server)</summary>
-
-Start the server in Streamable HTTP mode (no preset `DEEPSEEK_API_KEY` is read or used on the server):
-
-```bash
-npx -y @tianeo/deepseek-tools-mcp --transport http --host 127.0.0.1 --port 3000 --path /mcp
-```
-
-Then configure your Streamable HTTP-capable MCP client with your own DeepSeek API key via `Authorization: Bearer <DEEPSEEK_API_KEY>` (or `X-DeepSeek-API-Key: <DEEPSEEK_API_KEY>`). Health check is available at `GET /health`:
-
-```json
-{
-  "mcpServers": {
-    "deepseek-tools": {
-      "url": "http://127.0.0.1:3000/mcp",
-      "headers": {
-        "Authorization": "Bearer your-deepseek-api-key"
-      }
-    }
-  }
-}
-```
-
-> If you also set `MCP_HTTP_AUTH_TOKEN` on the server to protect the HTTP endpoint, pass `MCP_HTTP_AUTH_TOKEN` in `Authorization: Bearer ...` and pass the client's DeepSeek API key in `X-DeepSeek-API-Key` — `MCP_HTTP_AUTH_TOKEN` is never forwarded to DeepSeek.
-
-</details>
+The server speaks standard MCP over `stdio` and works across MCP-compatible clients.
 
 <details>
 <summary><strong>Cursor</strong></summary>
@@ -223,6 +184,31 @@ Add to `opencode.json`:
 ```
 
 </details>
+
+## Running as a Service
+
+To run a standalone stateless **Streamable HTTP** MCP server instance (default endpoint `http://127.0.0.1:3000/mcp`, health check at `GET /health`):
+
+```bash
+npx -y @tianeo/deepseek-tools-mcp --transport http --host 127.0.0.1 --port 3000 --path /mcp
+```
+
+In HTTP mode, the server never uses any preset `DEEPSEEK_API_KEY`. Each client supplies its own official DeepSeek API key via `Authorization: Bearer <DEEPSEEK_API_KEY>` (or `X-DeepSeek-API-Key`):
+
+```json
+{
+  "mcpServers": {
+    "deepseek-tools": {
+      "url": "http://127.0.0.1:3000/mcp",
+      "headers": {
+        "Authorization": "Bearer your-deepseek-api-key"
+      }
+    }
+  }
+}
+```
+
+> If `MCP_HTTP_AUTH_TOKEN` is configured on the server to guard the HTTP endpoint, send that token in `Authorization: Bearer ...` and pass the DeepSeek API key in `X-DeepSeek-API-Key` (the endpoint token is never forwarded to DeepSeek). See [Configuration](#configuration) for `MCP_HTTP_*` options.
 
 ## Usage
 

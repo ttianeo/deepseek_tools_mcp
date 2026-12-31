@@ -20,6 +20,7 @@
   <a href="#主要特性">主要特性</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#客户端配置">客户端配置</a> ·
+  <a href="#以服务模式运行">服务模式</a> ·
   <a href="#使用示例">使用示例</a> ·
   <a href="#mcp-接口参考">工具列表</a> ·
   <a href="#配置项">配置项</a> ·
@@ -63,18 +64,6 @@ flowchart LR
 
 ## 快速开始
 
-使用 `npx` 直接运行服务（默认 `stdio` 模式）：
-
-```bash
-npx -y @tianeo/deepseek-tools-mcp
-```
-
-或以 **Streamable HTTP** 模式启动（默认监听 `http://127.0.0.1:3000/mcp`；服务端不使用任何预置 `DEEPSEEK_API_KEY`，由调用方客户端传入自己的 DeepSeek API Key）：
-
-```bash
-npx -y @tianeo/deepseek-tools-mcp --transport http --port 3000
-```
-
 在 MCP 客户端中加入通用 `mcpServers` 配置并填入 `DEEPSEEK_API_KEY`：
 
 ```json
@@ -93,35 +82,7 @@ npx -y @tianeo/deepseek-tools-mcp --transport http --port 3000
 
 ## 客户端配置
 
-本服务遵循标准 `stdio` 与 **Streamable HTTP** MCP 协议，支持各类兼容 MCP 的客户端。
-
-<details>
-<summary><strong>Streamable HTTP 客户端</strong>（远程 / 共享部署）</summary>
-
-以 Streamable HTTP 模式启动服务（服务端不会读取或使用预置 `DEEPSEEK_API_KEY`）：
-
-```bash
-npx -y @tianeo/deepseek-tools-mcp --transport http --host 127.0.0.1 --port 3000 --path /mcp
-```
-
-然后在支持 Streamable HTTP 的 MCP 客户端中配置客户端自己的 DeepSeek API Key（通过 `Authorization: Bearer <DEEPSEEK_API_KEY>` 或 `X-DeepSeek-API-Key: <DEEPSEEK_API_KEY>` 传入；可通过 `GET /health` 探活）：
-
-```json
-{
-  "mcpServers": {
-    "deepseek-tools": {
-      "url": "http://127.0.0.1:3000/mcp",
-      "headers": {
-        "Authorization": "Bearer your-deepseek-api-key"
-      }
-    }
-  }
-}
-```
-
-> 若服务端同时配置了 `MCP_HTTP_AUTH_TOKEN` 用于保护 HTTP 端点，请将 `MCP_HTTP_AUTH_TOKEN` 放在 `Authorization: Bearer ...` 中，并通过 `X-DeepSeek-API-Key` 传入客户端的 DeepSeek API Key——服务端绝不会把 `MCP_HTTP_AUTH_TOKEN` 转发给 DeepSeek。
-
-</details>
+本服务遵循标准 `stdio` MCP 协议，支持各类兼容 MCP 的客户端。
 
 <details>
 <summary><strong>Cursor</strong></summary>
@@ -223,6 +184,31 @@ DEEPSEEK_API_KEY = "your-deepseek-api-key"
 ```
 
 </details>
+
+## 以服务模式运行
+
+如需独立部署一个无状态的 **Streamable HTTP** MCP 服务实例（默认端点 `http://127.0.0.1:3000/mcp`，健康检查 `GET /health`）：
+
+```bash
+npx -y @tianeo/deepseek-tools-mcp --transport http --host 127.0.0.1 --port 3000 --path /mcp
+```
+
+HTTP 模式下服务端不使用任何预置 `DEEPSEEK_API_KEY`，由客户端按请求传入自己的官方 DeepSeek API Key（支持 `Authorization: Bearer <DEEPSEEK_API_KEY>` 或 `X-DeepSeek-API-Key`）：
+
+```json
+{
+  "mcpServers": {
+    "deepseek-tools": {
+      "url": "http://127.0.0.1:3000/mcp",
+      "headers": {
+        "Authorization": "Bearer your-deepseek-api-key"
+      }
+    }
+  }
+}
+```
+
+> 若服务端配置了 `MCP_HTTP_AUTH_TOKEN` 用于保护 HTTP 端点，请将该令牌放在 `Authorization: Bearer ...` 中，并通过 `X-DeepSeek-API-Key` 传入 DeepSeek API Key（端点令牌绝不会转发给 DeepSeek）。更多 `MCP_HTTP_*` 环境变量见[配置项](#配置项)。
 
 ## 使用示例
 
