@@ -51,7 +51,7 @@ flowchart LR
 - **Protocol-aware uploads and OCR**: Sends `purpose` before `file` for Files API document parsing, sends only `purpose` and `file` for OCR, strips leading keep-alive newlines transparently, and detects embedded HTTP 200 `{ "error": ... }` failures.
 - **Strict pre-flight validation**: Rejects unsafe URLs, path separators in upload `filename` and `file_id`, `data:` URI prefixes on Base64 inputs, oversized files, and TTS billed-character overflows before making network calls.
 - **Lazy API key handling and secret redaction**: Starts and responds to `tools/list` without `DEEPSEEK_API_KEY`, returns actionable `isError` hints when unset, and redacts echoed keys from error messages.
-- **Dual MCP transports**: Runs over `stdio` by default or as a stateless **Streamable HTTP** server (`--transport http` / `MCP_TRANSPORT=http`) with built-in localhost DNS rebinding protection (`Host`/`Origin` validation), optional Bearer token auth, and a `/health` probe endpoint.
+- **Dual MCP transports**: Runs over `stdio` by default or as a stateless **Streamable HTTP** server (`--transport http` / `MCP_TRANSPORT=http`) with per-request client DeepSeek API key forwarding (no preset server key), built-in localhost DNS rebinding protection (`Host`/`Origin` validation), optional gateway Bearer token auth, and a `/health` probe endpoint.
 - **Zero-dependency HTTP layer**: Uses Node.js 22+ built-in `fetch`, `node:http`, `FormData`, `Blob`, and `AbortSignal.timeout`.
 
 ## Prerequisites
@@ -69,10 +69,10 @@ Run the server directly with `npx` (defaults to `stdio`):
 npx -y @tianeo/deepseek-tools-mcp
 ```
 
-Or start it as a **Streamable HTTP** server (default `http://127.0.0.1:3000/mcp`):
+Or start it as a **Streamable HTTP** server (default `http://127.0.0.1:3000/mcp`; no server-side `DEEPSEEK_API_KEY` is used — each client supplies its own DeepSeek API key):
 
 ```bash
-DEEPSEEK_API_KEY="your-deepseek-api-key" npx -y @tianeo/deepseek-tools-mcp --transport http --port 3000
+npx -y @tianeo/deepseek-tools-mcp --transport http --port 3000
 ```
 
 Add the standard `mcpServers` entry to your MCP client:
@@ -98,15 +98,13 @@ The server speaks standard MCP over `stdio` and **Streamable HTTP** and works ac
 <details>
 <summary><strong>Streamable HTTP Client</strong> (remote / shared server)</summary>
 
-Start the server in Streamable HTTP mode:
+Start the server in Streamable HTTP mode (no preset `DEEPSEEK_API_KEY` is read or used on the server):
 
 ```bash
-DEEPSEEK_API_KEY="your-deepseek-api-key" \
-MCP_HTTP_AUTH_TOKEN="your-mcp-bearer-token" \
 npx -y @tianeo/deepseek-tools-mcp --transport http --host 127.0.0.1 --port 3000 --path /mcp
 ```
 
-Then connect any Streamable HTTP-capable MCP client to `http://127.0.0.1:3000/mcp` (health check available at `GET /health`):
+Then configure your Streamable HTTP-capable MCP client with your own DeepSeek API key via `Authorization: Bearer <DEEPSEEK_API_KEY>` (or `X-DeepSeek-API-Key: <DEEPSEEK_API_KEY>`). Health check is available at `GET /health`:
 
 ```json
 {
@@ -114,12 +112,14 @@ Then connect any Streamable HTTP-capable MCP client to `http://127.0.0.1:3000/mc
     "deepseek-tools": {
       "url": "http://127.0.0.1:3000/mcp",
       "headers": {
-        "Authorization": "Bearer your-mcp-bearer-token"
+        "Authorization": "Bearer your-deepseek-api-key"
       }
     }
   }
 }
 ```
+
+> If you also set `MCP_HTTP_AUTH_TOKEN` on the server to protect the HTTP endpoint, pass `MCP_HTTP_AUTH_TOKEN` in `Authorization: Bearer ...` and pass the client's DeepSeek API key in `X-DeepSeek-API-Key` — `MCP_HTTP_AUTH_TOKEN` is never forwarded to DeepSeek.
 
 </details>
 
@@ -450,7 +450,7 @@ All runtime settings are configured through environment variables.
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `DEEPSEEK_API_KEY` | Yes (at call time) | — | Bearer API key sent in the `Authorization` header. |
+| `DEEPSEEK_API_KEY` | Yes (`stdio` only, at call time) | — | Bearer API key sent in the `Authorization` header in `stdio` mode. **Ignored in Streamable HTTP mode**, where clients must supply their own DeepSeek API key per request (`Authorization: Bearer <key>` or `X-DeepSeek-API-Key`). |
 | `DEEPSEEK_BASE_URL` | No | `https://api.deepseek.com` | Base API URL (`http://` or `https://`; trailing slashes are stripped). |
 | `DEEPSEEK_TIMEOUT_MS` | No | `60000` | Timeout in ms for `models`, `balance`, `list/retrieve/delete files`, `search`, and `fetch`. |
 | `DEEPSEEK_INFERENCE_TIMEOUT_MS` | No | `300000` | Timeout in ms for `create_chat_completion`, `create_response`, `create_message`, and `create_completion`. |
@@ -466,7 +466,7 @@ All runtime settings are configured through environment variables.
 | `MCP_HTTP_PATH` | No | `/mcp` | Endpoint pathname for Streamable HTTP mode. Overridden by `--path`. |
 | `MCP_HTTP_ALLOWED_HOSTS` | No | localhost allowlist on loopback | Comma-separated allowed `Host` header hostnames for DNS rebinding protection. |
 | `MCP_HTTP_ALLOWED_ORIGINS` | No | localhost allowlist on loopback | Comma-separated allowed `Origin` header hostnames for DNS rebinding protection. |
-| `MCP_HTTP_AUTH_TOKEN` | No | — | Optional static Bearer token required in the `Authorization` header for Streamable HTTP MCP requests. |
+| `MCP_HTTP_AUTH_TOKEN` | No | — | Optional static Bearer token for protecting the HTTP endpoint. When set, clients must supply their DeepSeek API key via `X-DeepSeek-API-Key` (the gateway token is never forwarded to DeepSeek). |
 | `MCP_HTTP_MAX_BODY_BYTES` | No | `4194304` (4 MiB) | Maximum POST body size in bytes accepted by the Streamable HTTP endpoint (raise if sending large Base64 payloads). |
 
 Example overriding optional defaults in `mcpServers`:
@@ -527,8 +527,8 @@ MCP tool calls are single request/response invocations, so inference tools alway
 ## Security
 
 - **Actionable errors without blind retries**: Parses OpenAI-compatible `{ error: { message, type, code } }` responses, flags HTTP `408`, `429`, `500`, `503`, and `504` (plus transient OCR errors) as retryable, and gives clear hints for `400` (`Content Exists Risk`), `401`, `402`, `403`, `404`, and `413` without auto-retrying (avoiding duplicate billing or extra concurrency usage).
-- **Secret redaction**: `DEEPSEEK_API_KEY` and `MCP_HTTP_AUTH_TOKEN` are never logged to `stdout` or `stderr`, and any echoed key inside upstream error messages is replaced with `[REDACTED]`.
-- **Streamable HTTP hardening**: Binds to `127.0.0.1` by default, automatically enforces `Host` and `Origin` DNS rebinding checks on loopback interfaces, supports constant-time Bearer token verification via `MCP_HTTP_AUTH_TOKEN`, and enforces request body size limits (`413`).
+- **Secret redaction**: `DEEPSEEK_API_KEY`, client-forwarded API keys, and `MCP_HTTP_AUTH_TOKEN` are never logged to `stdout` or `stderr`, and any echoed key inside upstream error messages is replaced with `[REDACTED]`.
+- **Streamable HTTP hardening**: Never uses preset server-side `DEEPSEEK_API_KEY` (forwards only the per-request client DeepSeek API key), binds to `127.0.0.1` by default, automatically enforces `Host` and `Origin` DNS rebinding checks on loopback interfaces, supports constant-time endpoint auth via `MCP_HTTP_AUTH_TOKEN`, and enforces request body size limits (`413`).
 - **Clean `stdio` transport**: Diagnostics are written exclusively to `stderr`; `stdout` is reserved strictly for MCP protocol frames.
 - **Input hygiene**: Rejects `data:` URI prefixes on Base64 inputs, URLs with embedded credentials, path separators in upload `filename` and `file_id` values, and oversized files before reading them into memory.
 

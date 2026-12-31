@@ -36,8 +36,12 @@ HTTP environment variables:
   MCP_HTTP_PATH             Endpoint path (default: ${DEFAULT_HTTP_PATH})
   MCP_HTTP_ALLOWED_HOSTS    Comma-separated allowed Host header hostnames
   MCP_HTTP_ALLOWED_ORIGINS  Comma-separated allowed Origin header hostnames
-  MCP_HTTP_AUTH_TOKEN       Optional static Bearer token required on MCP requests
+  MCP_HTTP_AUTH_TOKEN       Optional static Bearer token for MCP endpoint access
   MCP_HTTP_MAX_BODY_BYTES   Max POST body size in bytes (default: ${DEFAULT_HTTP_MAX_BODY_BYTES})
+
+Note: In Streamable HTTP mode, DEEPSEEK_API_KEY is never used as a preset key.
+Clients must supply their DeepSeek API key per request via "Authorization: Bearer <key>"
+or "X-DeepSeek-API-Key" ("X-DeepSeek-API-Key" is required when MCP_HTTP_AUTH_TOKEN is set).
 `;
   process.stdout.write(usage);
 }
@@ -80,6 +84,11 @@ async function main(): Promise<void> {
   });
 
   console.error(`deepseek-tools-mcp server listening on ${running.url} (streamable-http)`);
+  if (config.apiKey) {
+    console.error(
+      'Note: DEEPSEEK_API_KEY is ignored in Streamable HTTP mode; clients must provide their own DeepSeek API key per request.',
+    );
+  }
   if (!isLoopbackHost(httpConfig.host)) {
     const missingGuards: string[] = [];
     if (!httpConfig.allowedHosts) {

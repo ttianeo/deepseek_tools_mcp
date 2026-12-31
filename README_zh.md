@@ -51,7 +51,7 @@ flowchart LR
 - **适配上传与 OCR 协议细节**：Files API 文档解析严格将 `purpose` 置于 `file` 字段之前；OCR 仅发送 `purpose` 和 `file` 表单字段，透明解析响应开头的保活换行符，并识别 HTTP 200 响应体中嵌入的 `{ "error": ... }` 错误。
 - **严格的前置校验**：发起网络请求前即校验 URL 安全性、纯文件名与 `file_id`、Base64 `data:` 前缀、文件大小上限及 TTS 计费字符上限。
 - **延迟校验 API Key 与密钥脱敏**：未配置 `DEEPSEEK_API_KEY` 时仍可启动并响应 `tools/list`，调用时返回可操作的 `isError` 提示，并将上游错误信息中回显的密钥替换为 `[REDACTED]`。
-- **双传输协议支持**：默认使用 `stdio`，并支持以无状态 **Streamable HTTP** 模式运行（`--transport http` / `MCP_TRANSPORT=http`），内置回环地址 DNS 重绑定防护（`Host`/`Origin` 校验）、可选 Bearer Token 鉴权与 `/health` 健康检查端点。
+- **双传输协议支持**：默认使用 `stdio`，并支持以无状态 **Streamable HTTP** 模式运行（`--transport http` / `MCP_TRANSPORT=http`）；HTTP 模式不使用服务端预置密钥，仅按请求转发客户端提供的 DeepSeek API Key，并内置回环地址 DNS 重绑定防护（`Host`/`Origin` 校验）、可选服务端访问令牌与 `/health` 健康检查端点。
 - **零第三方 HTTP 依赖**：直接使用 Node.js 22+ 内置的 `fetch`、`node:http`、`FormData`、`Blob` 与 `AbortSignal.timeout`。
 
 ## 环境要求
@@ -69,10 +69,10 @@ flowchart LR
 npx -y @tianeo/deepseek-tools-mcp
 ```
 
-或以 **Streamable HTTP** 模式启动（默认监听 `http://127.0.0.1:3000/mcp`）：
+或以 **Streamable HTTP** 模式启动（默认监听 `http://127.0.0.1:3000/mcp`；服务端不使用任何预置 `DEEPSEEK_API_KEY`，由调用方客户端传入自己的 DeepSeek API Key）：
 
 ```bash
-DEEPSEEK_API_KEY="your-deepseek-api-key" npx -y @tianeo/deepseek-tools-mcp --transport http --port 3000
+npx -y @tianeo/deepseek-tools-mcp --transport http --port 3000
 ```
 
 在 MCP 客户端中加入通用 `mcpServers` 配置并填入 `DEEPSEEK_API_KEY`：
@@ -98,15 +98,13 @@ DEEPSEEK_API_KEY="your-deepseek-api-key" npx -y @tianeo/deepseek-tools-mcp --tra
 <details>
 <summary><strong>Streamable HTTP 客户端</strong>（远程 / 共享部署）</summary>
 
-以 Streamable HTTP 模式启动服务：
+以 Streamable HTTP 模式启动服务（服务端不会读取或使用预置 `DEEPSEEK_API_KEY`）：
 
 ```bash
-DEEPSEEK_API_KEY="your-deepseek-api-key" \
-MCP_HTTP_AUTH_TOKEN="your-mcp-bearer-token" \
 npx -y @tianeo/deepseek-tools-mcp --transport http --host 127.0.0.1 --port 3000 --path /mcp
 ```
 
-然后在支持 Streamable HTTP 的 MCP 客户端中连接 `http://127.0.0.1:3000/mcp`（可通过 `GET /health` 探活）：
+然后在支持 Streamable HTTP 的 MCP 客户端中配置客户端自己的 DeepSeek API Key（通过 `Authorization: Bearer <DEEPSEEK_API_KEY>` 或 `X-DeepSeek-API-Key: <DEEPSEEK_API_KEY>` 传入；可通过 `GET /health` 探活）：
 
 ```json
 {
@@ -114,12 +112,14 @@ npx -y @tianeo/deepseek-tools-mcp --transport http --host 127.0.0.1 --port 3000 
     "deepseek-tools": {
       "url": "http://127.0.0.1:3000/mcp",
       "headers": {
-        "Authorization": "Bearer your-mcp-bearer-token"
+        "Authorization": "Bearer your-deepseek-api-key"
       }
     }
   }
 }
 ```
+
+> 若服务端同时配置了 `MCP_HTTP_AUTH_TOKEN` 用于保护 HTTP 端点，请将 `MCP_HTTP_AUTH_TOKEN` 放在 `Authorization: Bearer ...` 中，并通过 `X-DeepSeek-API-Key` 传入客户端的 DeepSeek API Key——服务端绝不会把 `MCP_HTTP_AUTH_TOKEN` 转发给 DeepSeek。
 
 </details>
 
@@ -450,7 +450,7 @@ DEEPSEEK_API_KEY = "your-deepseek-api-key"
 
 | 环境变量 | 必填 | 默认值 | 说明 |
 |----------|------|--------|------|
-| `DEEPSEEK_API_KEY` | 是（调用时） | — | 在 `Authorization` 头中发送的 Bearer API Key。 |
+| `DEEPSEEK_API_KEY` | 是（仅 `stdio` 调用时） | — | `stdio` 模式下在 `Authorization` 头中发送的 Bearer API Key。**Streamable HTTP 模式下会被忽略**，客户端必须按请求自行提供 DeepSeek API Key（`Authorization: Bearer <key>` 或 `X-DeepSeek-API-Key`）。 |
 | `DEEPSEEK_BASE_URL` | 否 | `https://api.deepseek.com` | API 基础地址（支持 `http://` 或 `https://`，自动去除末尾斜杠）。 |
 | `DEEPSEEK_TIMEOUT_MS` | 否 | `60000` | `models`、`balance`、列出/查询/删除文件、`search`、`fetch` 请求超时时间（毫秒）。 |
 | `DEEPSEEK_INFERENCE_TIMEOUT_MS` | 否 | `300000` | `create_chat_completion`、`create_response`、`create_message`、`create_completion` 请求超时时间（毫秒）。 |
@@ -466,7 +466,7 @@ DEEPSEEK_API_KEY = "your-deepseek-api-key"
 | `MCP_HTTP_PATH` | 否 | `/mcp` | Streamable HTTP MCP 端点路径，可被 `--path` 覆盖。 |
 | `MCP_HTTP_ALLOWED_HOSTS` | 否 | 回环地址默认允许 localhost | 逗号分隔的允许 `Host` 请求头主机名列表，用于防止 DNS 重绑定攻击。 |
 | `MCP_HTTP_ALLOWED_ORIGINS` | 否 | 回环地址默认允许 localhost | 逗号分隔的允许 `Origin` 请求头主机名列表，用于防止 DNS 重绑定攻击。 |
-| `MCP_HTTP_AUTH_TOKEN` | 否 | — | 可选的静态 Bearer Token；配置后要求 Streamable HTTP 请求携带 `Authorization: Bearer <token>`。 |
+| `MCP_HTTP_AUTH_TOKEN` | 否 | — | 可选的静态 Bearer Token，用于保护 HTTP 端点访问；配置后客户端须通过 `X-DeepSeek-API-Key` 传入 DeepSeek API Key（该网关令牌绝不会转发给 DeepSeek）。 |
 | `MCP_HTTP_MAX_BODY_BYTES` | 否 | `4194304`（4 MiB） | Streamable HTTP 接口允许的最大 POST 请求体字节数（上传大体积 Base64 时可调大）。 |
 
 在 `mcpServers` 中覆盖可选默认值示例：
@@ -527,8 +527,8 @@ MCP 工具调用属于单次请求/响应模式，因此推理类工具固定使
 ## 安全
 
 - **可操作的错误信息且不盲目重试**：解析 OpenAI 兼容的 `{ error: { message, type, code } }` 错误体，将 HTTP `408`、`429`、`500`、`503` 与 `504`（及瞬态 OCR 错误）标记为可重试，并对 `400`（`Content Exists Risk`）、`401`、`402`、`403`、`404`、`413` 给出明确处理建议，不自动重试以避免重复计费或占满并发槽位。
-- **密钥脱敏**：`DEEPSEEK_API_KEY` 与 `MCP_HTTP_AUTH_TOKEN` 永不打印至 `stdout` 或 `stderr`，若上游错误响应意外回显密钥也会被替换为 `[REDACTED]`。
-- **Streamable HTTP 安全加固**：默认仅绑定 `127.0.0.1`，在回环地址上自动启用 `Host` 与 `Origin` DNS 重绑定校验，支持通过 `MCP_HTTP_AUTH_TOKEN` 进行恒定时间 Bearer Token 校验，并强制限制 POST 请求体大小（超限返回 `413`）。
+- **密钥脱敏**：`DEEPSEEK_API_KEY`、客户端透传的 API Key 与 `MCP_HTTP_AUTH_TOKEN` 永不打印至 `stdout` 或 `stderr`，若上游错误响应意外回显密钥也会被替换为 `[REDACTED]`。
+- **Streamable HTTP 安全加固**：绝不使用服务端预置的 `DEEPSEEK_API_KEY`（仅转发客户端单次请求提供的 DeepSeek API Key），默认仅绑定 `127.0.0.1`，在回环地址上自动启用 `Host` 与 `Origin` DNS 重绑定校验，支持通过 `MCP_HTTP_AUTH_TOKEN` 进行恒定时间端点鉴权，并强制限制 POST 请求体大小（超限返回 `413`）。
 - **纯净 `stdio` 通道**：诊断日志仅输出至 `stderr`，`stdout` 严格保留给 MCP 协议帧。
 - **输入校验**：在读入内存或发起请求前拒绝带 `data:` 前缀的 Base64、包含凭据的 URL、含路径分隔符的上传 `filename` / `file_id` 以及超限文件。
 

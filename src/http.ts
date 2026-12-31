@@ -12,7 +12,7 @@ import {
 import crypto from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
-import { DeepSeekClient } from './client.js';
+import { DeepSeekClient, type DeepSeekClientOptions, type FetchLike } from './client.js';
 import {
   isLoopbackHost,
   loadConfig,
@@ -26,7 +26,7 @@ type NodeRequestInit = RequestInit & { duplex?: 'half' };
 
 export interface CreateHttpFetchHandlerOptions {
   config?: DeepSeekConfig;
-  client?: DeepSeekClient;
+  fetchImpl?: FetchLike;
   httpConfig?: HttpServerConfig;
   onerror?: (error: Error) => void;
 }
@@ -70,15 +70,44 @@ function constantTimeEquals(a: string, b: string): boolean {
   return crypto.timingSafeEqual(digestA, digestB);
 }
 
-function verifyStaticBearerToken(authHeader: string | null, expectedToken: string): boolean {
+function extractBearerToken(authHeader: string | null): string | undefined {
   if (!authHeader) {
-    return false;
+    return undefined;
   }
   const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
-  if (!match || !match[1]) {
+  const token = match?.[1]?.trim();
+  if (!token || /[\s\r\n]/.test(token)) {
+    return undefined;
+  }
+  return token;
+}
+
+function verifyStaticBearerToken(authHeader: string | null, expectedToken: string): boolean {
+  const token = extractBearerToken(authHeader);
+  if (!token) {
     return false;
   }
-  return constantTimeEquals(match[1].trim(), expectedToken);
+  return constantTimeEquals(token, expectedToken);
+}
+
+/**
+ * Extract the client-supplied DeepSeek API key from inbound HTTP headers.
+ * Checks `X-DeepSeek-API-Key` first, then falls back to `Authorization: Bearer <key>`
+ * when `allowAuthorizationBearer` is enabled (disabled if `MCP_HTTP_AUTH_TOKEN` owns
+ * the `Authorization` header). Never falls back to any server-side preset key.
+ */
+export function extractClientApiKey(
+  headers: Headers,
+  options: { allowAuthorizationBearer?: boolean } = {},
+): string | undefined {
+  const explicitKey = headers.get('x-deepseek-api-key')?.trim();
+  if (explicitKey && !/[\s\r\n]/.test(explicitKey)) {
+    return explicitKey;
+  }
+  if (options.allowAuthorizationBearer !== false) {
+    return extractBearerToken(headers.get('authorization'));
+  }
+  return undefined;
 }
 
 function jsonResponse(body: unknown, status: number, extraHeaders?: Record<string, string>): Response {
@@ -101,22 +130,49 @@ function parseRequestPathname(requestUrl: string): string {
 
 /**
  * Create a Web-Standard fetch handler wrapping the MCP Streamable HTTP handler
- * with Host/Origin DNS rebinding validation, optional Bearer token auth, and a
- * lightweight `/health` endpoint.
+ * with Host/Origin DNS rebinding validation, optional Bearer token auth,
+ * per-request client DeepSeek API key forwarding (never using preset keys),
+ * and a lightweight `/health` endpoint.
  */
 export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = {}): HttpFetchHandler {
-  const config = options.config ?? loadConfig();
-  const client = options.client ?? new DeepSeekClient(config);
+  const baseConfig: DeepSeekConfig = {
+    ...(options.config ?? loadConfig()),
+    apiKey: undefined,
+  };
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const httpConfig = options.httpConfig ?? loadHttpConfig();
+  const hasStaticAuthToken = httpConfig.authToken !== undefined;
+
+  const clientOptions: DeepSeekClientOptions = {
+    missingApiKeyMessage: hasStaticAuthToken
+      ? 'DeepSeek API key is missing. Configure your DeepSeek API key in the "X-DeepSeek-API-Key" request header and retry.'
+      : 'DeepSeek API key is missing. Configure your DeepSeek API key in the "Authorization: Bearer <DEEPSEEK_API_KEY>" or "X-DeepSeek-API-Key" request header and retry.',
+    invalidApiKeyHint: 'Verify that the DeepSeek API key provided by the client is valid.',
+  };
 
   const loopback = isLoopbackHost(httpConfig.host);
   const effectiveAllowedHosts = httpConfig.allowedHosts ?? (loopback ? localhostAllowedHostnames() : undefined);
   const effectiveAllowedOrigins = httpConfig.allowedOrigins ?? (loopback ? localhostAllowedOrigins() : undefined);
 
-  const mcpHandler = createMcpHandler(() => createServer({ config, client }), {
-    maxRequestBodySize: httpConfig.maxBodyBytes,
-    onerror: options.onerror,
-  });
+  const mcpHandler = createMcpHandler(
+    (ctx) => {
+      const requestApiKey = ctx.requestInfo
+        ? extractClientApiKey(ctx.requestInfo.headers, {
+            allowAuthorizationBearer: !hasStaticAuthToken,
+          })
+        : undefined;
+      const requestConfig: DeepSeekConfig = {
+        ...baseConfig,
+        apiKey: requestApiKey,
+      };
+      const requestClient = new DeepSeekClient(requestConfig, fetchImpl, clientOptions);
+      return createServer({ config: requestConfig, client: requestClient });
+    },
+    {
+      maxRequestBodySize: httpConfig.maxBodyBytes,
+      onerror: options.onerror,
+    },
+  );
 
   const fetch = async (request: Request): Promise<Response> => {
     if (effectiveAllowedHosts) {
@@ -341,13 +397,23 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
     res.on('close', onResponseClose);
 
     void (async () => {
+      let webRequest: Request | undefined;
       try {
-        const webRequest = buildWebRequest(req, fallbackAuthority, abortController.signal);
+        webRequest = buildWebRequest(req, fallbackAuthority, abortController.signal);
         const webResponse = await handler.fetch(webRequest);
         await writeWebResponse(req, res, webResponse);
       } catch (error) {
-        const err = error instanceof Error ? error : new Error(String(error));
-        options.onerror?.(err);
+        const rawErr = error instanceof Error ? error : new Error(String(error));
+        const clientKey = webRequest
+          ? extractClientApiKey(webRequest.headers, {
+              allowAuthorizationBearer: httpConfig.authToken === undefined,
+            })
+          : undefined;
+        const sanitizedErr =
+          clientKey && rawErr.message.includes(clientKey)
+            ? new Error(rawErr.message.replaceAll(clientKey, '[REDACTED]'))
+            : rawErr;
+        options.onerror?.(sanitizedErr);
         if (!res.headersSent && !res.destroyed) {
           res.statusCode = 500;
           res.setHeader('content-type', 'application/json; charset=utf-8');

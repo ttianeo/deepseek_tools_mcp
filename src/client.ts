@@ -6,6 +6,15 @@ import type { DeepSeekErrorEnvelope } from './types.js';
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
+export interface DeepSeekClientOptions {
+  missingApiKeyMessage?: string;
+  invalidApiKeyHint?: string;
+}
+
+const DEFAULT_MISSING_API_KEY_MESSAGE =
+  'DEEPSEEK_API_KEY is not configured. Set the DEEPSEEK_API_KEY environment variable and retry.';
+const DEFAULT_INVALID_API_KEY_HINT = 'Verify that DEEPSEEK_API_KEY is valid.';
+
 const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 503, 504]);
 
 const NON_RETRYABLE_OCR_MESSAGES = [
@@ -65,7 +74,7 @@ function isRetryableOcrError(message: string, type?: string, code?: string | nul
   return lower.includes('temporarily unavailable') || lower.includes('service is busy') || lower.includes('internal server error');
 }
 
-function getStatusHint(status: number, rawMessage: string): string {
+function getStatusHint(status: number, rawMessage: string, invalidApiKeyHint: string): string {
   switch (status) {
     case 400:
       if (rawMessage.includes('Content Exists Risk')) {
@@ -73,7 +82,7 @@ function getStatusHint(status: number, rawMessage: string): string {
       }
       return 'Check the request parameters and payload format before retrying.';
     case 401:
-      return 'Verify that DEEPSEEK_API_KEY is valid.';
+      return invalidApiKeyHint;
     case 402:
       return 'Insufficient account balance. Top up your DeepSeek account before retrying.';
     case 403:
@@ -116,10 +125,18 @@ function extractErrorEnvelope(payload: unknown): DeepSeekErrorEnvelope['error'] 
 export class DeepSeekClient {
   private readonly config: DeepSeekConfig;
   private readonly fetchImpl: FetchLike;
+  private readonly missingApiKeyMessage: string;
+  private readonly invalidApiKeyHint: string;
 
-  constructor(config: DeepSeekConfig, fetchImpl: FetchLike = globalThis.fetch) {
+  constructor(
+    config: DeepSeekConfig,
+    fetchImpl: FetchLike = globalThis.fetch,
+    options: DeepSeekClientOptions = {},
+  ) {
     this.config = config;
     this.fetchImpl = fetchImpl;
+    this.missingApiKeyMessage = options.missingApiKeyMessage ?? DEFAULT_MISSING_API_KEY_MESSAGE;
+    this.invalidApiKeyHint = options.invalidApiKeyHint ?? DEFAULT_INVALID_API_KEY_HINT;
   }
 
   getConfig(): DeepSeekConfig {
@@ -129,7 +146,7 @@ export class DeepSeekClient {
   private requireApiKey(): string {
     if (!this.config.apiKey) {
       throw new DeepSeekApiError({
-        message: 'DEEPSEEK_API_KEY is not configured. Set the DEEPSEEK_API_KEY environment variable and retry.',
+        message: this.missingApiKeyMessage,
         retryable: false,
       });
     }
@@ -157,7 +174,7 @@ export class DeepSeekClient {
       response.statusText ||
       'Unknown API error';
     const sanitizedMessage = redactSecret(baseMessage, apiKey);
-    const hint = getStatusHint(response.status, sanitizedMessage);
+    const hint = getStatusHint(response.status, sanitizedMessage, this.invalidApiKeyHint);
     const retryable = isRetryableHttpStatus(response.status);
     const parts = [`DeepSeek API error (HTTP ${response.status}): ${sanitizedMessage}`];
     if (hint) {

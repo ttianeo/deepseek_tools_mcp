@@ -3,7 +3,6 @@ import { spawn } from 'node:child_process';
 import http from 'node:http';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { DeepSeekClient } from '../src/client.js';
 import {
   DEFAULT_HTTP_HOST,
   DEFAULT_HTTP_MAX_BODY_BYTES,
@@ -15,7 +14,7 @@ import {
   loadTransportMode,
   parseCliArgs,
 } from '../src/config.js';
-import { startHttpServer } from '../src/http.js';
+import { extractClientApiKey, startHttpServer } from '../src/http.js';
 
 const DIST_ENTRY = path.resolve(import.meta.dirname, '..', 'dist', 'index.js');
 
@@ -158,35 +157,75 @@ describe('transport and HTTP config parsing', () => {
     expect(isLoopbackHost('192.168.1.10')).toBe(false);
     expect(isLoopbackHost('example.com')).toBe(false);
   });
+
+  it('extracts client DeepSeek API keys from request headers safely', () => {
+    expect(extractClientApiKey(new Headers({ Authorization: 'Bearer sk-bearer-key' }))).toBe('sk-bearer-key');
+    expect(extractClientApiKey(new Headers({ 'X-DeepSeek-API-Key': 'sk-header-key' }))).toBe('sk-header-key');
+    expect(
+      extractClientApiKey(
+        new Headers({
+          Authorization: 'Bearer sk-bearer-key',
+          'X-DeepSeek-API-Key': 'sk-header-key',
+        }),
+      ),
+    ).toBe('sk-header-key');
+    expect(
+      extractClientApiKey(new Headers({ Authorization: 'Bearer sk-gateway-token' }), {
+        allowAuthorizationBearer: false,
+      }),
+    ).toBeUndefined();
+    expect(
+      extractClientApiKey(
+        new Headers({
+          Authorization: 'Bearer sk-gateway-token',
+          'X-DeepSeek-API-Key': 'sk-user-key',
+        }),
+        { allowAuthorizationBearer: false },
+      ),
+    ).toBe('sk-user-key');
+    expect(extractClientApiKey(new Headers({ Authorization: 'Basic dXNlcjpwYXNz' }))).toBeUndefined();
+    expect(extractClientApiKey(new Headers({ Authorization: 'Bearer   ' }))).toBeUndefined();
+    expect(extractClientApiKey(new Headers({ 'X-DeepSeek-API-Key': 'sk-bad key' }))).toBeUndefined();
+  });
 });
 
 describe('Streamable HTTP server integration', () => {
-  it('serves MCP clients over Streamable HTTP, lists all 15 tools, and invokes tools', async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(
+  it('ignores preset DEEPSEEK_API_KEY and forwards each client-provided key per request', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+      if (auth === 'Bearer sk-invalid-client-key') {
+        return new Response(
+          JSON.stringify({ error: { message: 'Authentication Fails: sk-invalid-client-key' } }),
+          { status: 401, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(
         JSON.stringify({
           object: 'list',
           data: [{ id: 'deepseek-flash', object: 'model', owned_by: 'deepseek' }],
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
-      ),
-    );
-    const config = loadConfig({ DEEPSEEK_API_KEY: 'sk-http-test' });
-    const deepSeekClient = new DeepSeekClient(config, fetchMock);
+      );
+    });
+
+    // Even when the server config contains a preset apiKey, HTTP mode must never use it.
+    const config = loadConfig({ DEEPSEEK_API_KEY: 'sk-server-preset-must-not-be-used' });
 
     const running = await startHttpServer({
       config,
-      client: deepSeekClient,
+      fetchImpl: fetchMock,
       httpConfig: loadHttpConfig({ MCP_HTTP_PORT: '0' }),
     });
 
-    const client = new Client({ name: 'http-integration-test', version: '1.0.0' });
-    const transport = new StreamableHTTPClientTransport(new URL(running.url));
+    const clientNoKey = new Client({ name: 'client-no-key', version: '1.0.0' });
+    const clientBearer = new Client({ name: 'client-bearer', version: '1.0.0' });
+    const clientHeader = new Client({ name: 'client-header', version: '1.0.0' });
+    const clientInvalid = new Client({ name: 'client-invalid', version: '1.0.0' });
 
     try {
-      await client.connect(transport);
-
-      const { tools } = await client.listTools();
+      // 1. Client without key can inspect tools/list, but tool calls fail without calling upstream.
+      await clientNoKey.connect(new StreamableHTTPClientTransport(new URL(running.url)));
+      const { tools } = await clientNoKey.listTools();
       expect(tools.map((t) => t.name).sort()).toEqual(EXPECTED_TOOL_NAMES);
 
       const searchTool = tools.find((t) => t.name === 'deepseek_search');
@@ -194,29 +233,83 @@ describe('Streamable HTTP server integration', () => {
         ?.query;
       expect(queryProp?.description).toContain('Search query');
 
-      const modelsRes = await client.callTool({ name: 'deepseek_list_models', arguments: {} });
-      expect(modelsRes.isError).toBeUndefined();
-      expect(modelsRes.structuredContent).toEqual({
+      const missingKeyRes = await clientNoKey.callTool({ name: 'deepseek_list_models', arguments: {} });
+      expect(missingKeyRes.isError).toBe(true);
+      expect((missingKeyRes.content as Array<{ text: string }>)[0]?.text).toContain('Authorization: Bearer');
+      expect((missingKeyRes.content as Array<{ text: string }>)[0]?.text).toContain('X-DeepSeek-API-Key');
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // 2. Client passing DeepSeek API key via Authorization: Bearer forwards its own key.
+      await clientBearer.connect(
+        new StreamableHTTPClientTransport(new URL(running.url), {
+          requestInit: { headers: { Authorization: 'Bearer sk-client-bearer-key' } },
+        }),
+      );
+      const bearerRes = await clientBearer.callTool({ name: 'deepseek_list_models', arguments: {} });
+      expect(bearerRes.isError).toBeUndefined();
+      expect(bearerRes.structuredContent).toEqual({
         object: 'list',
         data: [{ id: 'deepseek-flash', object: 'model', owned_by: 'deepseek' }],
       });
       expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect((fetchMock.mock.calls[0]![1]?.headers as Record<string, string>).Authorization).toBe(
+        'Bearer sk-client-bearer-key',
+      );
 
-      // Invalid arguments still return isError cleanly.
-      const invalidRes = await client.callTool({
+      // 3. Client passing DeepSeek API key via X-DeepSeek-API-Key forwards its own key.
+      await clientHeader.connect(
+        new StreamableHTTPClientTransport(new URL(running.url), {
+          requestInit: { headers: { 'X-DeepSeek-API-Key': 'sk-client-header-key' } },
+        }),
+      );
+      const headerRes = await clientHeader.callTool({ name: 'deepseek_list_models', arguments: {} });
+      expect(headerRes.isError).toBeUndefined();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect((fetchMock.mock.calls[1]![1]?.headers as Record<string, string>).Authorization).toBe(
+        'Bearer sk-client-header-key',
+      );
+
+      // 4. Upstream 401 redacts the client key and hints about the client-provided key.
+      await clientInvalid.connect(
+        new StreamableHTTPClientTransport(new URL(running.url), {
+          requestInit: { headers: { Authorization: 'Bearer sk-invalid-client-key' } },
+        }),
+      );
+      const invalidKeyRes = await clientInvalid.callTool({ name: 'deepseek_list_models', arguments: {} });
+      expect(invalidKeyRes.isError).toBe(true);
+      const errText = (invalidKeyRes.content as Array<{ text: string }>)[0]?.text ?? '';
+      expect(errText).toContain('[REDACTED]');
+      expect(errText).not.toContain('sk-invalid-client-key');
+      expect(errText).toContain('provided by the client');
+
+      // 5. Invalid arguments still return isError cleanly.
+      const invalidArgsRes = await clientBearer.callTool({
         name: 'deepseek_search',
         arguments: { type: 'text', count: 999 },
       });
-      expect(invalidRes.isError).toBe(true);
+      expect(invalidArgsRes.isError).toBe(true);
     } finally {
-      await client.close();
+      await Promise.all([
+        clientNoKey.close(),
+        clientBearer.close(),
+        clientHeader.close(),
+        clientInvalid.close(),
+      ]);
       await running.close();
     }
   });
 
-  it('supports 2025-era stateless Streamable HTTP JSON-RPC requests', async () => {
+  it('supports 2025-era stateless Streamable HTTP JSON-RPC requests with client key forwarding', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ object: 'list', data: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+
     const running = await startHttpServer({
-      config: loadConfig({}),
+      config: loadConfig({ DEEPSEEK_API_KEY: 'sk-preset-ignored' }),
+      fetchImpl: fetchMock,
       httpConfig: loadHttpConfig({ MCP_HTTP_PORT: '0' }),
     });
 
@@ -260,6 +353,28 @@ describe('Streamable HTTP server integration', () => {
       const listBody = await listRes.text();
       expect(listBody).toContain('deepseek_list_models');
       expect(listBody).toContain('deepseek_ocr');
+
+      const callRes = await fetch(running.url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          'mcp-protocol-version': '2025-06-18',
+          authorization: 'Bearer sk-legacy-client-key',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'deepseek_list_models', arguments: {} },
+        }),
+      });
+      expect(callRes.status).toBe(200);
+      await callRes.text();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect((fetchMock.mock.calls[0]![1]?.headers as Record<string, string>).Authorization).toBe(
+        'Bearer sk-legacy-client-key',
+      );
     } finally {
       await running.close();
     }
@@ -319,12 +434,20 @@ describe('Streamable HTTP server integration', () => {
     }
   });
 
-  it('enforces MCP_HTTP_AUTH_TOKEN and maxBodyBytes when configured', async () => {
+  it('enforces MCP_HTTP_AUTH_TOKEN without leaking it upstream and requires X-DeepSeek-API-Key', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ object: 'list', data: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+
     const running = await startHttpServer({
-      config: loadConfig({}),
+      config: loadConfig({ DEEPSEEK_API_KEY: 'sk-preset-ignored' }),
+      fetchImpl: fetchMock,
       httpConfig: loadHttpConfig({
         MCP_HTTP_PORT: '0',
-        MCP_HTTP_AUTH_TOKEN: 'top-secret-bearer',
+        MCP_HTTP_AUTH_TOKEN: 'top-secret-gateway-token',
         MCP_HTTP_MAX_BODY_BYTES: '256',
       }),
     });
@@ -356,32 +479,54 @@ describe('Streamable HTTP server integration', () => {
         headers: {
           'content-type': 'application/json',
           accept: 'application/json, text/event-stream',
-          authorization: 'Bearer top-secret-bearer',
+          authorization: 'Bearer top-secret-gateway-token',
         },
         body: JSON.stringify({ padding: 'x'.repeat(512) }),
       });
       expect(oversized.status).toBe(413);
 
-      // Valid token with StreamableHTTPClientTransport succeeds
-      const client = new Client({ name: 'authed-client', version: '1.0.0' });
-      const transport = new StreamableHTTPClientTransport(new URL(running.url), {
-        requestInit: {
-          headers: {
-            Authorization: 'Bearer top-secret-bearer',
-          },
-        },
-      });
+      // Valid gateway token alone must NOT be forwarded as DeepSeek API key.
+      const gatewayOnlyClient = new Client({ name: 'gateway-only', version: '1.0.0' });
       try {
-        await client.connect(transport);
-        const { tools } = await client.listTools();
+        await gatewayOnlyClient.connect(
+          new StreamableHTTPClientTransport(new URL(running.url), {
+            requestInit: {
+              headers: { Authorization: 'Bearer top-secret-gateway-token' },
+            },
+          }),
+        );
+        const { tools } = await gatewayOnlyClient.listTools();
         expect(tools.length).toBe(15);
 
-        // Missing DEEPSEEK_API_KEY still returns actionable isError
-        const res = await client.callTool({ name: 'deepseek_list_models', arguments: {} });
-        expect(res.isError).toBe(true);
-        expect((res.content as Array<{ text: string }>)[0]?.text).toContain('DEEPSEEK_API_KEY');
+        const missingDsKey = await gatewayOnlyClient.callTool({ name: 'deepseek_list_models', arguments: {} });
+        expect(missingDsKey.isError).toBe(true);
+        expect((missingDsKey.content as Array<{ text: string }>)[0]?.text).toContain('X-DeepSeek-API-Key');
+        expect(fetchMock).not.toHaveBeenCalled();
       } finally {
-        await client.close();
+        await gatewayOnlyClient.close();
+      }
+
+      // Gateway token + X-DeepSeek-API-Key forwards only the client's DeepSeek API key.
+      const fullClient = new Client({ name: 'gateway-plus-ds-key', version: '1.0.0' });
+      try {
+        await fullClient.connect(
+          new StreamableHTTPClientTransport(new URL(running.url), {
+            requestInit: {
+              headers: {
+                Authorization: 'Bearer top-secret-gateway-token',
+                'X-DeepSeek-API-Key': 'sk-end-user-deepseek-key',
+              },
+            },
+          }),
+        );
+        const res = await fullClient.callTool({ name: 'deepseek_list_models', arguments: {} });
+        expect(res.isError).toBeUndefined();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect((fetchMock.mock.calls[0]![1]?.headers as Record<string, string>).Authorization).toBe(
+          'Bearer sk-end-user-deepseek-key',
+        );
+      } finally {
+        await fullClient.close();
       }
     } finally {
       await running.close();
@@ -403,7 +548,7 @@ describe('Streamable HTTP server integration', () => {
     });
     expect(helpOutput.code).toBe(0);
     expect(helpOutput.stdout).toContain('--transport');
-    expect(helpOutput.stdout).toContain('MCP_HTTP_PORT');
+    expect(helpOutput.stdout).toContain('X-DeepSeek-API-Key');
 
     // Start real CLI process in HTTP mode on ephemeral port
     const child = spawn(process.execPath, [DIST_ENTRY, '--transport', 'http', '--port', '0'], {
