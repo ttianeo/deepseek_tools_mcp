@@ -193,6 +193,12 @@ To run a standalone stateless **Streamable HTTP** MCP server instance (default e
 npx -y @tianeo/deepseek-tools-mcp --transport http --host 127.0.0.1 --port 3000 --path /mcp
 ```
 
+Or run the prebuilt multi-arch container image (`linux/amd64`, `linux/arm64`) from GitHub Container Registry (defaults to Streamable HTTP mode on `0.0.0.0:3000`):
+
+```bash
+docker run -p 3000:3000 ghcr.io/ttianeo/deepseek_tools_mcp:latest
+```
+
 Console logs are written to `stderr` by default (`--log-level info --log-format text`, with `request_id` correlation and secret redaction). Pass `--log-format json` for structured NDJSON logs, `--log-level debug` to include `/health` probes, `/metrics` scrapes, and successful upstream DeepSeek API calls, or `--log-level silent` to disable HTTP console logs:
 
 ```bash

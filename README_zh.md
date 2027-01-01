@@ -193,6 +193,12 @@ DEEPSEEK_API_KEY = "your-deepseek-api-key"
 npx -y @tianeo/deepseek-tools-mcp --transport http --host 127.0.0.1 --port 3000 --path /mcp
 ```
 
+也可以直接运行 GitHub Container Registry 提供的多架构容器镜像（`linux/amd64`、`linux/arm64`，默认以 Streamable HTTP 模式监听 `0.0.0.0:3000`）：
+
+```bash
+docker run -p 3000:3000 ghcr.io/ttianeo/deepseek_tools_mcp:latest
+```
+
 HTTP 模式默认将控制台日志输出至 `stderr`（`--log-level info --log-format text`，内置 `request_id` 关联与密钥脱敏）。可通过 `--log-format json` 切换为结构化 NDJSON 日志，通过 `--log-level debug` 输出 `/health` 探测、`/metrics` 抓取与上游 DeepSeek API 成功调用日志，或通过 `--log-level silent` 关闭控制台日志：
 
 ```bash
