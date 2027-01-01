@@ -9,6 +9,7 @@ import {
   originValidationResponse,
   type McpHttpHandler,
 } from '@modelcontextprotocol/server';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
@@ -20,14 +21,26 @@ import {
   type DeepSeekConfig,
   type HttpServerConfig,
 } from './config.js';
+import {
+  createConsoleLogger,
+  redactSecrets,
+  type ConsoleLogger,
+  type LogFields,
+} from './logger.js';
 import { createServer, SERVER_NAME, SERVER_VERSION } from './server.js';
 
 type NodeRequestInit = RequestInit & { duplex?: 'half' };
+
+interface RequestContext {
+  requestId: string;
+  logger: ConsoleLogger;
+}
 
 export interface CreateHttpFetchHandlerOptions {
   config?: DeepSeekConfig;
   fetchImpl?: FetchLike;
   httpConfig?: HttpServerConfig;
+  logger?: ConsoleLogger;
   onerror?: (error: Error) => void;
 }
 
@@ -122,17 +135,31 @@ function jsonResponse(body: unknown, status: number, extraHeaders?: Record<strin
 
 function parseRequestPathname(requestUrl: string): string {
   try {
-    return new URL(requestUrl).pathname;
+    return new URL(requestUrl, 'http://localhost').pathname;
   } catch {
     return '/';
   }
+}
+
+const VALID_REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
+function resolveRequestId(headers: Headers): string {
+  const inbound = headers.get('x-request-id')?.trim();
+  if (inbound && VALID_REQUEST_ID_PATTERN.test(inbound)) {
+    return inbound;
+  }
+  return crypto.randomBytes(4).toString('hex');
+}
+
+function roundDurationMs(durationMs: number): number {
+  return Math.round(durationMs * 10) / 10;
 }
 
 /**
  * Create a Web-Standard fetch handler wrapping the MCP Streamable HTTP handler
  * with Host/Origin DNS rebinding validation, optional Bearer token auth,
  * per-request client DeepSeek API key forwarding (never using preset keys),
- * and a lightweight `/health` endpoint.
+ * structured console logging, and a lightweight `/health` endpoint.
  */
 export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = {}): HttpFetchHandler {
   const baseConfig: DeepSeekConfig = {
@@ -142,6 +169,17 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const httpConfig = options.httpConfig ?? loadHttpConfig();
   const hasStaticAuthToken = httpConfig.authToken !== undefined;
+  const logger = (
+    options.logger ??
+    createConsoleLogger({
+      level: httpConfig.logLevel,
+      format: httpConfig.logFormat,
+      secrets: [httpConfig.authToken],
+    })
+  ).withExtraSecrets([httpConfig.authToken]);
+
+  const requestContexts = new WeakMap<Request, RequestContext>();
+  const requestContextStorage = new AsyncLocalStorage<RequestContext>();
 
   const clientOptions: DeepSeekClientOptions = {
     missingApiKeyMessage: hasStaticAuthToken
@@ -161,23 +199,120 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
             allowAuthorizationBearer: !hasStaticAuthToken,
           })
         : undefined;
+      const reqCtx =
+        (ctx.requestInfo ? requestContexts.get(ctx.requestInfo) : undefined) ??
+        requestContextStorage.getStore();
+      const reqLogger = (reqCtx?.logger ?? logger).withExtraSecrets([requestApiKey]);
+
       const requestConfig: DeepSeekConfig = {
         ...baseConfig,
         apiKey: requestApiKey,
       };
-      const requestClient = new DeepSeekClient(requestConfig, fetchImpl, clientOptions);
-      return createServer({ config: requestConfig, client: requestClient });
+      const requestClient = new DeepSeekClient(requestConfig, fetchImpl, {
+        ...clientOptions,
+        onApiCall: (event) => {
+          const fields: LogFields = {
+            method: event.method,
+            path: event.normalizedPath,
+            status: event.status,
+            outcome: event.outcome,
+            duration_ms: roundDurationMs(event.durationMs),
+            retryable: event.retryable,
+            error_code: event.errorCode ?? undefined,
+          };
+          if (event.outcome === 'ok') {
+            reqLogger.debug('deepseek.api.call', fields);
+          } else {
+            reqLogger.warn('deepseek.api.call', fields);
+          }
+        },
+      });
+      return createServer({
+        config: requestConfig,
+        client: requestClient,
+        onToolCall: (event) => {
+          const fields: LogFields = {
+            tool: event.toolName,
+            outcome: event.outcome,
+            duration_ms: roundDurationMs(event.durationMs),
+          };
+          if (event.outcome === 'error') {
+            if (event.errorMessage) {
+              fields.error = event.errorMessage;
+            }
+            reqLogger.warn('mcp.tool.call', fields);
+          } else {
+            reqLogger.info('mcp.tool.call', fields);
+          }
+        },
+      });
     },
     {
       maxRequestBodySize: httpConfig.maxBodyBytes,
-      onerror: options.onerror,
+      logger: logger.toSdkLogger(),
+      onerror: (error) => {
+        const reqCtx = requestContextStorage.getStore();
+        const activeLogger = reqCtx?.logger ?? logger;
+        const sanitizedMessage = redactSecrets(error.message, [httpConfig.authToken]);
+        const sanitizedError =
+          sanitizedMessage !== error.message ? new Error(sanitizedMessage) : error;
+        activeLogger.error('http.error', { error: sanitizedError.message });
+        options.onerror?.(sanitizedError);
+      },
     },
   );
 
   const fetch = async (request: Request): Promise<Response> => {
+    const startedAt = performance.now();
+    const requestId = resolveRequestId(request.headers);
+    const requestApiKey = extractClientApiKey(request.headers, {
+      allowAuthorizationBearer: !hasStaticAuthToken,
+    });
+    const reqLogger = logger.child({ request_id: requestId }).withExtraSecrets([requestApiKey]);
+    const reqCtx: RequestContext = { requestId, logger: reqLogger };
+    requestContexts.set(request, reqCtx);
+
+    const pathname = parseRequestPathname(request.url);
+    const method = request.method.toUpperCase();
+
+    const logRejection = (
+      reason: 'host' | 'origin' | 'auth' | 'not_found' | 'method_not_allowed',
+      status: number,
+    ): void => {
+      const fields: LogFields = {
+        reason,
+        method,
+        path: pathname,
+        status,
+        duration_ms: roundDurationMs(performance.now() - startedAt),
+      };
+      if (status === 401 || status === 403) {
+        reqLogger.warn('http.request.rejected', fields);
+      } else {
+        reqLogger.info('http.request.rejected', fields);
+      }
+    };
+
+    const logCompletion = (status: number, isHealthRoute: boolean): void => {
+      const fields: LogFields = {
+        method,
+        path: pathname,
+        status,
+        duration_ms: roundDurationMs(performance.now() - startedAt),
+      };
+      if (status >= 500) {
+        reqLogger.error('http.request', fields);
+      } else if (isHealthRoute) {
+        reqLogger.debug('http.request', fields);
+      } else {
+        reqLogger.info('http.request', fields);
+      }
+    };
+
     if (effectiveAllowedHosts) {
       const hostRejection = hostHeaderValidationResponse(request, effectiveAllowedHosts);
       if (hostRejection) {
+        logRejection('host', hostRejection.status);
         return hostRejection;
       }
     }
@@ -185,16 +320,14 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
     if (effectiveAllowedOrigins) {
       const originRejection = originValidationResponse(request, effectiveAllowedOrigins);
       if (originRejection) {
+        logRejection('origin', originRejection.status);
         return originRejection;
       }
     }
 
-    const pathname = parseRequestPathname(request.url);
-    const method = request.method.toUpperCase();
-
     if (httpConfig.path !== '/health' && pathname === '/health') {
       if (method === 'GET') {
-        return jsonResponse(
+        const response = jsonResponse(
           {
             status: 'ok',
             name: SERVER_NAME,
@@ -203,24 +336,32 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
           },
           200,
         );
+        logCompletion(response.status, true);
+        return response;
       }
       if (method === 'HEAD') {
-        return new Response(null, {
+        const response = new Response(null, {
           status: 200,
           headers: { 'content-type': 'application/json; charset=utf-8' },
         });
+        logCompletion(response.status, true);
+        return response;
       }
-      return jsonResponse({ error: 'Method Not Allowed' }, 405, { Allow: 'GET, HEAD' });
+      const response = jsonResponse({ error: 'Method Not Allowed' }, 405, { Allow: 'GET, HEAD' });
+      logRejection('method_not_allowed', response.status);
+      return response;
     }
 
     if (pathname !== httpConfig.path) {
-      return jsonResponse({ error: 'Not Found' }, 404);
+      const response = jsonResponse({ error: 'Not Found' }, 404);
+      logRejection('not_found', response.status);
+      return response;
     }
 
     if (httpConfig.authToken !== undefined) {
       const authorized = verifyStaticBearerToken(request.headers.get('authorization'), httpConfig.authToken);
       if (!authorized) {
-        return jsonResponse(
+        const response = jsonResponse(
           {
             jsonrpc: '2.0',
             error: {
@@ -232,10 +373,14 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
           401,
           { 'WWW-Authenticate': 'Bearer' },
         );
+        logRejection('auth', response.status);
+        return response;
       }
     }
 
-    return mcpHandler.fetch(request);
+    const response = await requestContextStorage.run(reqCtx, () => mcpHandler.fetch(request));
+    logCompletion(response.status, false);
+    return response;
   };
 
   return {
@@ -383,7 +528,15 @@ async function writeWebResponse(req: IncomingMessage, res: ServerResponse, respo
  */
 export async function startHttpServer(options: StartHttpServerOptions = {}): Promise<RunningHttpServer> {
   const httpConfig = options.httpConfig ?? loadHttpConfig();
-  const handler = createHttpFetchHandler({ ...options, httpConfig });
+  const logger = (
+    options.logger ??
+    createConsoleLogger({
+      level: httpConfig.logLevel,
+      format: httpConfig.logFormat,
+      secrets: [httpConfig.authToken],
+    })
+  ).withExtraSecrets([httpConfig.authToken]);
+  const handler = createHttpFetchHandler({ ...options, httpConfig, logger });
 
   let fallbackAuthority = `${formatHostForAuthority(httpConfig.host)}:${httpConfig.port}`;
 
@@ -409,10 +562,16 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
               allowAuthorizationBearer: httpConfig.authToken === undefined,
             })
           : undefined;
+        const sanitizedMessage = redactSecrets(rawErr.message, [httpConfig.authToken, clientKey]);
         const sanitizedErr =
-          clientKey && rawErr.message.includes(clientKey)
-            ? new Error(rawErr.message.replaceAll(clientKey, '[REDACTED]'))
-            : rawErr;
+          sanitizedMessage !== rawErr.message ? new Error(sanitizedMessage) : rawErr;
+        logger
+          .withExtraSecrets([httpConfig.authToken, clientKey])
+          .error('http.error', {
+            method: (req.method ?? 'GET').toUpperCase(),
+            path: parseRequestPathname(webRequest?.url ?? req.url ?? '/'),
+            error: sanitizedErr.message,
+          });
         options.onerror?.(sanitizedErr);
         if (!res.headersSent && !res.destroyed) {
           res.statusCode = 500;

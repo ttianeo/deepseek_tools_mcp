@@ -23,9 +23,62 @@ import { registerTtsTool } from './tools/tts.js';
 export const SERVER_NAME = 'deepseek-tools-mcp';
 export const SERVER_VERSION = '0.1.0';
 
+export interface ToolCallEvent {
+  toolName: string;
+  durationMs: number;
+  outcome: 'ok' | 'error';
+  errorMessage?: string;
+}
+
 export interface CreateServerOptions {
   config?: DeepSeekConfig;
   client?: DeepSeekClient;
+  onToolCall?: (event: ToolCallEvent) => void;
+}
+
+const MAX_TOOL_ERROR_SUMMARY_LENGTH = 500;
+
+function truncateErrorSummary(message: string): string {
+  const trimmed = message.trim();
+  if (trimmed.length <= MAX_TOOL_ERROR_SUMMARY_LENGTH) {
+    return trimmed;
+  }
+  return `${trimmed.slice(0, MAX_TOOL_ERROR_SUMMARY_LENGTH)}...`;
+}
+
+function extractToolErrorMessage(result: unknown): string | undefined {
+  if (typeof result !== 'object' || result === null || !('content' in result)) {
+    return undefined;
+  }
+  const content = (result as { content?: unknown }).content;
+  if (!Array.isArray(content)) {
+    return undefined;
+  }
+  for (const item of content) {
+    if (
+      typeof item === 'object' &&
+      item !== null &&
+      (item as { type?: unknown }).type === 'text' &&
+      typeof (item as { text?: unknown }).text === 'string'
+    ) {
+      const summary = truncateErrorSummary((item as { text: string }).text);
+      if (summary.length > 0) {
+        return summary;
+      }
+    }
+  }
+  return undefined;
+}
+
+function emitToolCallSafely(
+  onToolCall: (event: ToolCallEvent) => void,
+  event: ToolCallEvent,
+): void {
+  try {
+    onToolCall(event);
+  } catch {
+    // Never allow observability observers to break tool execution.
+  }
 }
 
 export function createServer(options: CreateServerOptions = {}): McpServer {
@@ -37,21 +90,69 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     version: SERVER_VERSION,
   });
 
-  registerCreateChatCompletionTool(server, client);
-  registerCreateResponseTool(server, client);
-  registerCreateMessageTool(server, client);
-  registerCreateCompletionTool(server, client);
-  registerListModelsTool(server, client);
-  registerGetBalanceTool(server, client);
-  registerCreateFileTool(server, client);
-  registerListFilesTool(server, client);
-  registerRetrieveFileTool(server, client);
-  registerDeleteFileTool(server, client);
-  registerSearchTool(server, client);
-  registerFetchTool(server, client);
-  registerOcrTool(server, client);
-  registerTtsTool(server, client);
-  registerAsrTool(server, client);
+  const onToolCall = options.onToolCall;
+  const originalRegisterTool = server.registerTool.bind(server);
+
+  if (onToolCall) {
+    const wrappedRegisterTool = (name: string, toolConfig: unknown, cb: unknown): unknown => {
+      if (typeof cb !== 'function') {
+        return (originalRegisterTool as (...args: unknown[]) => unknown)(name, toolConfig, cb);
+      }
+      const wrappedCb = async (...cbArgs: unknown[]): Promise<unknown> => {
+        const startedAt = performance.now();
+        try {
+          const result = await (cb as (...args: unknown[]) => unknown)(...cbArgs);
+          const durationMs = performance.now() - startedAt;
+          const isError =
+            typeof result === 'object' &&
+            result !== null &&
+            (result as { isError?: unknown }).isError === true;
+          emitToolCallSafely(onToolCall, {
+            toolName: name,
+            durationMs,
+            outcome: isError ? 'error' : 'ok',
+            ...(isError ? { errorMessage: extractToolErrorMessage(result) } : {}),
+          });
+          return result;
+        } catch (error) {
+          const durationMs = performance.now() - startedAt;
+          const rawMessage = error instanceof Error ? error.message : String(error);
+          emitToolCallSafely(onToolCall, {
+            toolName: name,
+            durationMs,
+            outcome: 'error',
+            errorMessage: truncateErrorSummary(rawMessage),
+          });
+          throw error;
+        }
+      };
+      return (originalRegisterTool as (...args: unknown[]) => unknown)(name, toolConfig, wrappedCb);
+    };
+
+    server.registerTool = wrappedRegisterTool as typeof server.registerTool;
+  }
+
+  try {
+    registerCreateChatCompletionTool(server, client);
+    registerCreateResponseTool(server, client);
+    registerCreateMessageTool(server, client);
+    registerCreateCompletionTool(server, client);
+    registerListModelsTool(server, client);
+    registerGetBalanceTool(server, client);
+    registerCreateFileTool(server, client);
+    registerListFilesTool(server, client);
+    registerRetrieveFileTool(server, client);
+    registerDeleteFileTool(server, client);
+    registerSearchTool(server, client);
+    registerFetchTool(server, client);
+    registerOcrTool(server, client);
+    registerTtsTool(server, client);
+    registerAsrTool(server, client);
+  } finally {
+    if (onToolCall) {
+      server.registerTool = originalRegisterTool;
+    }
+  }
 
   return server;
 }

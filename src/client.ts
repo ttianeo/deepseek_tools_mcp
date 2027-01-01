@@ -6,9 +6,49 @@ import type { DeepSeekErrorEnvelope } from './types.js';
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
+export type UpstreamApiCallOutcome =
+  | 'ok'
+  | 'http_error'
+  | 'timeout'
+  | 'network_error'
+  | 'invalid_json'
+  | 'ocr_error'
+  | 'missing_api_key';
+
+export interface UpstreamApiCallEvent {
+  method: string;
+  pathname: string;
+  normalizedPath: string;
+  durationMs: number;
+  status?: number;
+  outcome: UpstreamApiCallOutcome;
+  retryable?: boolean;
+  errorCode?: string | null;
+}
+
 export interface DeepSeekClientOptions {
   missingApiKeyMessage?: string;
   invalidApiKeyHint?: string;
+  onApiCall?: (event: UpstreamApiCallEvent) => void;
+}
+
+/**
+ * Normalize an upstream DeepSeek API pathname for structured logging and metrics:
+ * strips query strings and fragments, collapses trailing slashes, and replaces
+ * dynamic resource IDs (such as `/files/<id>`) with bounded placeholders.
+ */
+export function normalizeUpstreamPath(pathname: string): string {
+  const withoutQuery = pathname.split(/[?#]/, 1)[0]?.trim() ?? '';
+  if (withoutQuery.length === 0 || withoutQuery === '/') {
+    return '/';
+  }
+  const withLeadingSlash = withoutQuery.startsWith('/') ? withoutQuery : `/${withoutQuery}`;
+  const trimmed = withLeadingSlash.replace(/\/+$/, '') || '/';
+  const fileMatch = /^\/files\/[^/]+(\/.*)?$/.exec(trimmed);
+  if (fileMatch) {
+    return `/files/:file_id${fileMatch[1] ?? ''}`;
+  }
+  return trimmed;
 }
 
 const DEFAULT_MISSING_API_KEY_MESSAGE =
@@ -127,6 +167,7 @@ export class DeepSeekClient {
   private readonly fetchImpl: FetchLike;
   private readonly missingApiKeyMessage: string;
   private readonly invalidApiKeyHint: string;
+  private readonly onApiCall?: (event: UpstreamApiCallEvent) => void;
 
   constructor(
     config: DeepSeekConfig,
@@ -137,6 +178,18 @@ export class DeepSeekClient {
     this.fetchImpl = fetchImpl;
     this.missingApiKeyMessage = options.missingApiKeyMessage ?? DEFAULT_MISSING_API_KEY_MESSAGE;
     this.invalidApiKeyHint = options.invalidApiKeyHint ?? DEFAULT_INVALID_API_KEY_HINT;
+    this.onApiCall = options.onApiCall;
+  }
+
+  private emitApiCall(event: UpstreamApiCallEvent): void {
+    if (!this.onApiCall) {
+      return;
+    }
+    try {
+      this.onApiCall(event);
+    } catch {
+      // Never allow observability observers to disrupt upstream API calls.
+    }
   }
 
   getConfig(): DeepSeekConfig {
@@ -203,8 +256,11 @@ export class DeepSeekClient {
       checkEmbeddedError?: 'ocr';
     } = {},
   ): Promise<T> {
-    const apiKey = this.requireApiKey();
     const method = options.method ?? 'GET';
+    const startedAt = performance.now();
+    const normalizedPath = normalizeUpstreamPath(pathname);
+
+    const apiKey = this.requireApiKeyOrEmit(method, pathname, normalizedPath, startedAt);
     const timeoutMs = options.timeoutMs ?? this.config.timeoutMs;
     const headers: Record<string, string> = {
       ...options.headers,
@@ -219,6 +275,10 @@ export class DeepSeekClient {
     }
 
     const response = await this.performFetch(
+      method,
+      pathname,
+      normalizedPath,
+      startedAt,
       this.buildUrl(pathname),
       { method, headers, body },
       timeoutMs,
@@ -226,10 +286,29 @@ export class DeepSeekClient {
     );
 
     if (!response.ok) {
-      throw await this.toHttpError(response, apiKey);
+      const apiError = await this.toHttpError(response, apiKey);
+      this.emitApiCall({
+        method,
+        pathname,
+        normalizedPath,
+        durationMs: performance.now() - startedAt,
+        status: apiError.status,
+        outcome: 'http_error',
+        retryable: apiError.retryable,
+        errorCode: apiError.code,
+      });
+      throw apiError;
     }
 
-    return this.parseJsonResponse<T>(response, apiKey, options.checkEmbeddedError);
+    return this.parseJsonResponse<T>(
+      method,
+      pathname,
+      normalizedPath,
+      startedAt,
+      response,
+      apiKey,
+      options.checkEmbeddedError,
+    );
   }
 
   /**
@@ -242,51 +321,131 @@ export class DeepSeekClient {
     timeoutMs: number,
     options: { checkEmbeddedError?: 'ocr' } = {},
   ): Promise<T> {
-    const apiKey = this.requireApiKey();
+    const method = 'POST';
+    const startedAt = performance.now();
+    const normalizedPath = normalizeUpstreamPath(pathname);
+
+    const apiKey = this.requireApiKeyOrEmit(method, pathname, normalizedPath, startedAt);
     const headers: Record<string, string> = {
       Authorization: `Bearer ${apiKey}`,
       Accept: 'application/json',
     };
 
     const response = await this.performFetch(
+      method,
+      pathname,
+      normalizedPath,
+      startedAt,
       this.buildUrl(pathname),
-      { method: 'POST', headers, body: formData },
+      { method, headers, body: formData },
       timeoutMs,
       apiKey,
     );
 
     if (!response.ok) {
-      throw await this.toHttpError(response, apiKey);
+      const apiError = await this.toHttpError(response, apiKey);
+      this.emitApiCall({
+        method,
+        pathname,
+        normalizedPath,
+        durationMs: performance.now() - startedAt,
+        status: apiError.status,
+        outcome: 'http_error',
+        retryable: apiError.retryable,
+        errorCode: apiError.code,
+      });
+      throw apiError;
     }
 
-    return this.parseJsonResponse<T>(response, apiKey, options.checkEmbeddedError);
+    return this.parseJsonResponse<T>(
+      method,
+      pathname,
+      normalizedPath,
+      startedAt,
+      response,
+      apiKey,
+      options.checkEmbeddedError,
+    );
   }
 
   /**
    * Perform a JSON POST request and return the raw OK Response for streaming reads.
    */
   async requestStream(pathname: string, body: unknown, timeoutMs: number): Promise<Response> {
-    const apiKey = this.requireApiKey();
+    const method = 'POST';
+    const startedAt = performance.now();
+    const normalizedPath = normalizeUpstreamPath(pathname);
+
+    const apiKey = this.requireApiKeyOrEmit(method, pathname, normalizedPath, startedAt);
     const headers: Record<string, string> = {
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
     };
 
     const response = await this.performFetch(
+      method,
+      pathname,
+      normalizedPath,
+      startedAt,
       this.buildUrl(pathname),
-      { method: 'POST', headers, body: JSON.stringify(body) },
+      { method, headers, body: JSON.stringify(body) },
       timeoutMs,
       apiKey,
     );
 
     if (!response.ok) {
-      throw await this.toHttpError(response, apiKey);
+      const apiError = await this.toHttpError(response, apiKey);
+      this.emitApiCall({
+        method,
+        pathname,
+        normalizedPath,
+        durationMs: performance.now() - startedAt,
+        status: apiError.status,
+        outcome: 'http_error',
+        retryable: apiError.retryable,
+        errorCode: apiError.code,
+      });
+      throw apiError;
     }
+
+    this.emitApiCall({
+      method,
+      pathname,
+      normalizedPath,
+      durationMs: performance.now() - startedAt,
+      status: response.status,
+      outcome: 'ok',
+    });
 
     return response;
   }
 
+  private requireApiKeyOrEmit(
+    method: string,
+    pathname: string,
+    normalizedPath: string,
+    startedAt: number,
+  ): string {
+    try {
+      return this.requireApiKey();
+    } catch (error) {
+      this.emitApiCall({
+        method,
+        pathname,
+        normalizedPath,
+        durationMs: performance.now() - startedAt,
+        outcome: 'missing_api_key',
+        retryable: false,
+      });
+      throw error;
+    }
+  }
+
   private async performFetch(
+    method: string,
+    pathname: string,
+    normalizedPath: string,
+    startedAt: number,
     url: string,
     init: RequestInit,
     timeoutMs: number,
@@ -299,11 +458,27 @@ export class DeepSeekClient {
       });
     } catch (error) {
       if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+        this.emitApiCall({
+          method,
+          pathname,
+          normalizedPath,
+          durationMs: performance.now() - startedAt,
+          outcome: 'timeout',
+          retryable: true,
+        });
         throw new DeepSeekApiError({
           message: `DeepSeek API request timed out after ${timeoutMs}ms.`,
           retryable: true,
         });
       }
+      this.emitApiCall({
+        method,
+        pathname,
+        normalizedPath,
+        durationMs: performance.now() - startedAt,
+        outcome: 'network_error',
+        retryable: true,
+      });
       const message = error instanceof Error ? redactSecret(error.message, apiKey) : String(error);
       throw new DeepSeekApiError({
         message: `DeepSeek API network error: ${message}`,
@@ -313,16 +488,45 @@ export class DeepSeekClient {
   }
 
   private async parseJsonResponse<T>(
+    method: string,
+    pathname: string,
+    normalizedPath: string,
+    startedAt: number,
     response: Response,
     apiKey: string,
     checkEmbeddedError?: 'ocr',
   ): Promise<T> {
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (error) {
+      const isTimeout = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+      this.emitApiCall({
+        method,
+        pathname,
+        normalizedPath,
+        durationMs: performance.now() - startedAt,
+        status: response.status,
+        outcome: isTimeout ? 'timeout' : 'network_error',
+        retryable: true,
+      });
+      throw error;
+    }
+
     let parsed: unknown;
     try {
       // JSON.parse naturally ignores leading keep-alive newlines sent by the OCR API.
       parsed = JSON.parse(text);
     } catch {
+      this.emitApiCall({
+        method,
+        pathname,
+        normalizedPath,
+        durationMs: performance.now() - startedAt,
+        status: response.status,
+        outcome: 'invalid_json',
+        retryable: false,
+      });
       throw new DeepSeekApiError({
         message: `DeepSeek API returned invalid JSON: ${redactSecret(text.slice(0, 300), apiKey)}`,
         status: response.status,
@@ -338,6 +542,16 @@ export class DeepSeekClient {
         const hint = retryable
           ? 'Transient error. You may retry later.'
           : 'Fix the input file or request before retrying.';
+        this.emitApiCall({
+          method,
+          pathname,
+          normalizedPath,
+          durationMs: performance.now() - startedAt,
+          status: response.status,
+          outcome: 'ocr_error',
+          retryable,
+          errorCode: envelope.code ?? null,
+        });
         throw new DeepSeekApiError({
           message: `DeepSeek OCR error: ${message} ${hint}`,
           status: response.status,
@@ -347,6 +561,15 @@ export class DeepSeekClient {
         });
       }
     }
+
+    this.emitApiCall({
+      method,
+      pathname,
+      normalizedPath,
+      durationMs: performance.now() - startedAt,
+      status: response.status,
+      outcome: 'ok',
+    });
 
     return parsed as T;
   }

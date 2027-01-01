@@ -52,7 +52,7 @@ flowchart LR
 - **适配上传与 OCR 协议细节**：Files API 文档解析严格将 `purpose` 置于 `file` 字段之前；OCR 仅发送 `purpose` 和 `file` 表单字段，透明解析响应开头的保活换行符，并识别 HTTP 200 响应体中嵌入的 `{ "error": ... }` 错误。
 - **严格的前置校验**：发起网络请求前即校验 URL 安全性、纯文件名与 `file_id`、Base64 `data:` 前缀、文件大小上限及 TTS 计费字符上限。
 - **延迟校验 API Key 与密钥脱敏**：未配置 `DEEPSEEK_API_KEY` 时仍可启动并响应 `tools/list`，调用时返回可操作的 `isError` 提示，并将上游错误信息中回显的密钥替换为 `[REDACTED]`。
-- **双传输协议支持**：默认使用 `stdio`，并支持以无状态 **Streamable HTTP** 模式运行（`--transport http` / `MCP_TRANSPORT=http`）；HTTP 模式不使用服务端预置密钥，仅按请求转发客户端提供的 DeepSeek API Key，并内置回环地址 DNS 重绑定防护（`Host`/`Origin` 校验）、可选服务端访问令牌与 `/health` 健康检查端点。
+- **双传输协议支持**：默认使用 `stdio`，并支持以无状态 **Streamable HTTP** 模式运行（`--transport http` / `MCP_TRANSPORT=http`）；HTTP 模式不使用服务端预置密钥，仅按请求转发客户端提供的 DeepSeek API Key，并内置回环地址 DNS 重绑定防护（`Host`/`Origin` 校验）、可选服务端访问令牌、支持脱敏的控制台日志（`stderr`，支持 `text`/`json` 格式）与 `/health` 健康检查端点。
 - **零第三方 HTTP 依赖**：直接使用 Node.js 22+ 内置的 `fetch`、`node:http`、`FormData`、`Blob` 与 `AbortSignal.timeout`。
 
 ## 环境要求
@@ -191,6 +191,12 @@ DEEPSEEK_API_KEY = "your-deepseek-api-key"
 
 ```bash
 npx -y @tianeo/deepseek-tools-mcp --transport http --host 127.0.0.1 --port 3000 --path /mcp
+```
+
+HTTP 模式默认将控制台日志输出至 `stderr`（`--log-level info --log-format text`，内置 `request_id` 关联与密钥脱敏）。可通过 `--log-format json` 切换为结构化 NDJSON 日志，通过 `--log-level debug` 输出 `/health` 探测与上游 DeepSeek API 成功调用日志，或通过 `--log-level silent` 关闭控制台日志：
+
+```bash
+npx -y @tianeo/deepseek-tools-mcp --transport http --log-level info --log-format json
 ```
 
 HTTP 模式下服务端不使用任何预置 `DEEPSEEK_API_KEY`，由客户端按请求传入自己的官方 DeepSeek API Key（支持 `Authorization: Bearer <DEEPSEEK_API_KEY>` 或 `X-DeepSeek-API-Key`）：
@@ -454,6 +460,8 @@ HTTP 模式下服务端不使用任何预置 `DEEPSEEK_API_KEY`，由客户端�
 | `MCP_HTTP_ALLOWED_ORIGINS` | 否 | 回环地址默认允许 localhost | 逗号分隔的允许 `Origin` 请求头主机名列表，用于防止 DNS 重绑定攻击。 |
 | `MCP_HTTP_AUTH_TOKEN` | 否 | — | 可选的静态 Bearer Token，用于保护 HTTP 端点访问；配置后客户端须通过 `X-DeepSeek-API-Key` 传入 DeepSeek API Key（该网关令牌绝不会转发给 DeepSeek）。 |
 | `MCP_HTTP_MAX_BODY_BYTES` | 否 | `4194304`（4 MiB） | Streamable HTTP 接口允许的最大 POST 请求体字节数（上传大体积 Base64 时可调大）。 |
+| `MCP_HTTP_LOG_LEVEL` | 否 | `info` | HTTP 模式控制台日志级别（`debug`、`info`、`warn`、`error` 或 `silent`），可被 `--log-level` 覆盖。 |
+| `MCP_HTTP_LOG_FORMAT` | 否 | `text` | HTTP 模式控制台日志格式（`text` 或 `json` NDJSON，输出至 `stderr`），可被 `--log-format` 覆盖。 |
 
 在 `mcpServers` 中覆盖可选默认值示例：
 

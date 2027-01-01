@@ -5,6 +5,8 @@ import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { DeepSeekClient } from './client.js';
 import {
   DEFAULT_HTTP_HOST,
+  DEFAULT_HTTP_LOG_FORMAT,
+  DEFAULT_HTTP_LOG_LEVEL,
   DEFAULT_HTTP_MAX_BODY_BYTES,
   DEFAULT_HTTP_PATH,
   DEFAULT_HTTP_PORT,
@@ -15,6 +17,7 @@ import {
   parseCliArgs,
 } from './config.js';
 import { startHttpServer } from './http.js';
+import { createConsoleLogger, redactSecrets } from './logger.js';
 import { createServer } from './server.js';
 
 function printUsage(): void {
@@ -27,6 +30,8 @@ Options:
   --host <host>             HTTP bind host (default: ${DEFAULT_HTTP_HOST}, env: MCP_HTTP_HOST)
   --port <port>             HTTP bind port (default: ${DEFAULT_HTTP_PORT}, env: MCP_HTTP_PORT)
   --path <path>             HTTP MCP endpoint path (default: ${DEFAULT_HTTP_PATH}, env: MCP_HTTP_PATH)
+  --log-level <level>       HTTP console log level (debug|info|warn|error|silent; default: ${DEFAULT_HTTP_LOG_LEVEL}, env: MCP_HTTP_LOG_LEVEL)
+  --log-format <format>     HTTP console log format (text|json; default: ${DEFAULT_HTTP_LOG_FORMAT}, env: MCP_HTTP_LOG_FORMAT)
   -h, --help                Show this help message
 
 HTTP environment variables:
@@ -38,22 +43,14 @@ HTTP environment variables:
   MCP_HTTP_ALLOWED_ORIGINS  Comma-separated allowed Origin header hostnames
   MCP_HTTP_AUTH_TOKEN       Optional static Bearer token for MCP endpoint access
   MCP_HTTP_MAX_BODY_BYTES   Max POST body size in bytes (default: ${DEFAULT_HTTP_MAX_BODY_BYTES})
+  MCP_HTTP_LOG_LEVEL        Console log level (debug|info|warn|error|silent; default: ${DEFAULT_HTTP_LOG_LEVEL})
+  MCP_HTTP_LOG_FORMAT       Console log format (text|json; default: ${DEFAULT_HTTP_LOG_FORMAT})
 
 Note: In Streamable HTTP mode, DEEPSEEK_API_KEY is never used as a preset key.
 Clients must supply their DeepSeek API key per request via "Authorization: Bearer <key>"
 or "X-DeepSeek-API-Key" ("X-DeepSeek-API-Key" is required when MCP_HTTP_AUTH_TOKEN is set).
 `;
   process.stdout.write(usage);
-}
-
-function redactSecrets(message: string, secrets: Array<string | undefined>): string {
-  let result = message;
-  for (const secret of secrets) {
-    if (secret && secret.length > 0) {
-      result = result.replaceAll(secret, '[REDACTED]');
-    }
-  }
-  return result;
 }
 
 async function main(): Promise<void> {
@@ -75,18 +72,35 @@ async function main(): Promise<void> {
 
   const httpConfig = loadHttpConfig(process.env, cli);
   const secrets = [config.apiKey, httpConfig.authToken];
+  const logger = createConsoleLogger({
+    level: httpConfig.logLevel,
+    format: httpConfig.logFormat,
+    secrets,
+  });
   const running = await startHttpServer({
     config,
     httpConfig,
-    onerror: (error) => {
-      console.error(`HTTP MCP error: ${redactSecrets(error.message, secrets)}`);
-    },
+    logger,
   });
 
-  console.error(`deepseek-tools-mcp server listening on ${running.url} (streamable-http)`);
+  logger.info(
+    'server.start',
+    {
+      url: running.url,
+      host: running.host,
+      port: running.port,
+      path: running.path,
+      transport: 'streamable-http',
+      log_level: httpConfig.logLevel,
+      log_format: httpConfig.logFormat,
+    },
+    `deepseek-tools-mcp server listening on ${running.url} (streamable-http)`,
+  );
   if (config.apiKey) {
-    console.error(
-      'Note: DEEPSEEK_API_KEY is ignored in Streamable HTTP mode; clients must provide their own DeepSeek API key per request.',
+    logger.warn(
+      'server.config.warning',
+      { reason: 'preset_api_key_ignored' },
+      'DEEPSEEK_API_KEY is ignored in Streamable HTTP mode; clients must provide their own DeepSeek API key per request.',
     );
   }
   if (!isLoopbackHost(httpConfig.host)) {
@@ -98,8 +112,14 @@ async function main(): Promise<void> {
       missingGuards.push('MCP_HTTP_AUTH_TOKEN');
     }
     if (missingGuards.length > 0) {
-      console.error(
-        `Warning: listening on non-loopback host "${httpConfig.host}" without ${missingGuards.join(' or ')}. ` +
+      logger.warn(
+        'server.config.warning',
+        {
+          reason: 'non_loopback_without_guards',
+          host: httpConfig.host,
+          missing_guards: missingGuards.join(','),
+        },
+        `Listening on non-loopback host "${httpConfig.host}" without ${missingGuards.join(' or ')}. ` +
           'Configure allowlists/authentication or place the server behind a trusted reverse proxy.',
       );
     }
@@ -111,7 +131,7 @@ async function main(): Promise<void> {
       return;
     }
     shuttingDown = true;
-    console.error(`Received ${signal}, shutting down HTTP server...`);
+    logger.info('server.shutdown', { signal }, `Received ${signal}, shutting down HTTP server...`);
     void running
       .close()
       .then(() => {
@@ -119,7 +139,7 @@ async function main(): Promise<void> {
       })
       .catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
-        console.error(`Error during shutdown: ${redactSecrets(message, secrets)}`);
+        logger.error('server.shutdown.error', { signal, error: message }, 'Error during HTTP server shutdown');
         process.exit(1);
       });
   };
@@ -129,7 +149,8 @@ async function main(): Promise<void> {
 }
 
 void main().catch((error: unknown) => {
-  const message = error instanceof Error ? error.message : String(error);
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  const message = redactSecrets(rawMessage, [process.env.DEEPSEEK_API_KEY, process.env.MCP_HTTP_AUTH_TOKEN]);
   console.error(`Failed to start deepseek-tools-mcp: ${message}`);
   process.exit(1);
 });

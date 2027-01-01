@@ -3,6 +3,7 @@
 
 import os from 'node:os';
 import path from 'node:path';
+import type { LogFormat, LogLevel } from './logger.js';
 
 export const DEFAULT_BASE_URL = 'https://api.deepseek.com';
 export const DEFAULT_TIMEOUT_MS = 60_000;
@@ -18,6 +19,8 @@ export const DEFAULT_HTTP_HOST = '127.0.0.1';
 export const DEFAULT_HTTP_PORT = 3000;
 export const DEFAULT_HTTP_PATH = '/mcp';
 export const DEFAULT_HTTP_MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB
+export const DEFAULT_HTTP_LOG_LEVEL: LogLevel = 'info';
+export const DEFAULT_HTTP_LOG_FORMAT: LogFormat = 'text';
 
 export const MAX_URL_LENGTH = 8_192;
 export const MAX_SEARCH_IMAGE_BYTES = 32 * 1024 * 1024; // 32 MiB
@@ -135,6 +138,8 @@ export interface HttpServerConfig {
   allowedOrigins?: string[];
   authToken?: string;
   maxBodyBytes: number;
+  logLevel: LogLevel;
+  logFormat: LogFormat;
 }
 
 export interface CliOptions {
@@ -142,7 +147,30 @@ export interface CliOptions {
   host?: string;
   port?: number;
   path?: string;
+  logLevel?: LogLevel;
+  logFormat?: LogFormat;
   help: boolean;
+}
+
+const VALID_LOG_LEVELS = new Set<LogLevel>(['debug', 'info', 'warn', 'error', 'silent']);
+const VALID_LOG_FORMATS = new Set<LogFormat>(['text', 'json']);
+
+function parseLogLevelValue(raw: string, source: string): LogLevel {
+  const normalized = raw.trim().toLowerCase() as LogLevel;
+  if (VALID_LOG_LEVELS.has(normalized)) {
+    return normalized;
+  }
+  throw new Error(
+    `Invalid ${source}: expected one of "debug", "info", "warn", "error", or "silent", received "${raw}".`,
+  );
+}
+
+function parseLogFormatValue(raw: string, source: string): LogFormat {
+  const normalized = raw.trim().toLowerCase() as LogFormat;
+  if (VALID_LOG_FORMATS.has(normalized)) {
+    return normalized;
+  }
+  throw new Error(`Invalid ${source}: expected "text" or "json", received "${raw}".`);
 }
 
 function parseTransportValue(raw: string, source: string): TransportMode {
@@ -266,6 +294,18 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
         i = nextIndex;
         break;
       }
+      case '--log-level': {
+        const [value, nextIndex] = readFlagValue(i, '--log-level', inlineValue);
+        options.logLevel = parseLogLevelValue(value, '--log-level');
+        i = nextIndex;
+        break;
+      }
+      case '--log-format': {
+        const [value, nextIndex] = readFlagValue(i, '--log-format', inlineValue);
+        options.logFormat = parseLogFormatValue(value, '--log-format');
+        i = nextIndex;
+        break;
+      }
       default:
         throw new Error(`Unknown CLI option "${arg}". Run with --help for usage.`);
     }
@@ -304,6 +344,16 @@ export function loadHttpConfig(
       ? normalizeHttpPathValue(env.MCP_HTTP_PATH, 'environment variable MCP_HTTP_PATH')
       : DEFAULT_HTTP_PATH);
   const authToken = env.MCP_HTTP_AUTH_TOKEN?.trim();
+  const logLevel =
+    cli.logLevel ??
+    (env.MCP_HTTP_LOG_LEVEL !== undefined && env.MCP_HTTP_LOG_LEVEL.trim() !== ''
+      ? parseLogLevelValue(env.MCP_HTTP_LOG_LEVEL, 'environment variable MCP_HTTP_LOG_LEVEL')
+      : DEFAULT_HTTP_LOG_LEVEL);
+  const logFormat =
+    cli.logFormat ??
+    (env.MCP_HTTP_LOG_FORMAT !== undefined && env.MCP_HTTP_LOG_FORMAT.trim() !== ''
+      ? parseLogFormatValue(env.MCP_HTTP_LOG_FORMAT, 'environment variable MCP_HTTP_LOG_FORMAT')
+      : DEFAULT_HTTP_LOG_FORMAT);
 
   return {
     host,
@@ -318,5 +368,7 @@ export function loadHttpConfig(
       DEFAULT_HTTP_MAX_BODY_BYTES,
       1,
     ),
+    logLevel,
+    logFormat,
   };
 }

@@ -52,7 +52,7 @@ flowchart LR
 - **Protocol-aware uploads and OCR**: Sends `purpose` before `file` for Files API document parsing, sends only `purpose` and `file` for OCR, strips leading keep-alive newlines transparently, and detects embedded HTTP 200 `{ "error": ... }` failures.
 - **Strict pre-flight validation**: Rejects unsafe URLs, path separators in upload `filename` and `file_id`, `data:` URI prefixes on Base64 inputs, oversized files, and TTS billed-character overflows before making network calls.
 - **Lazy API key handling and secret redaction**: Starts and responds to `tools/list` without `DEEPSEEK_API_KEY`, returns actionable `isError` hints when unset, and redacts echoed keys from error messages.
-- **Dual MCP transports**: Runs over `stdio` by default or as a stateless **Streamable HTTP** server (`--transport http` / `MCP_TRANSPORT=http`) with per-request client DeepSeek API key forwarding (no preset server key), built-in localhost DNS rebinding protection (`Host`/`Origin` validation), optional gateway Bearer token auth, and a `/health` probe endpoint.
+- **Dual MCP transports**: Runs over `stdio` by default or as a stateless **Streamable HTTP** server (`--transport http` / `MCP_TRANSPORT=http`) with per-request client DeepSeek API key forwarding (no preset server key), built-in localhost DNS rebinding protection (`Host`/`Origin` validation), optional gateway Bearer token auth, structured console logging (`text` or `json` on `stderr` with secret redaction), and a `/health` probe endpoint.
 - **Zero-dependency HTTP layer**: Uses Node.js 22+ built-in `fetch`, `node:http`, `FormData`, `Blob`, and `AbortSignal.timeout`.
 
 ## Prerequisites
@@ -191,6 +191,12 @@ To run a standalone stateless **Streamable HTTP** MCP server instance (default e
 
 ```bash
 npx -y @tianeo/deepseek-tools-mcp --transport http --host 127.0.0.1 --port 3000 --path /mcp
+```
+
+Console logs are written to `stderr` by default (`--log-level info --log-format text`, with `request_id` correlation and secret redaction). Pass `--log-format json` for structured NDJSON logs, `--log-level debug` to include `/health` probes and successful upstream DeepSeek API calls, or `--log-level silent` to disable HTTP console logs:
+
+```bash
+npx -y @tianeo/deepseek-tools-mcp --transport http --log-level info --log-format json
 ```
 
 In HTTP mode, the server never uses any preset `DEEPSEEK_API_KEY`. Each client supplies its own official DeepSeek API key via `Authorization: Bearer <DEEPSEEK_API_KEY>` (or `X-DeepSeek-API-Key`):
@@ -454,6 +460,8 @@ All runtime settings are configured through environment variables.
 | `MCP_HTTP_ALLOWED_ORIGINS` | No | localhost allowlist on loopback | Comma-separated allowed `Origin` header hostnames for DNS rebinding protection. |
 | `MCP_HTTP_AUTH_TOKEN` | No | — | Optional static Bearer token for protecting the HTTP endpoint. When set, clients must supply their DeepSeek API key via `X-DeepSeek-API-Key` (the gateway token is never forwarded to DeepSeek). |
 | `MCP_HTTP_MAX_BODY_BYTES` | No | `4194304` (4 MiB) | Maximum POST body size in bytes accepted by the Streamable HTTP endpoint (raise if sending large Base64 payloads). |
+| `MCP_HTTP_LOG_LEVEL` | No | `info` | HTTP mode console log level (`debug`, `info`, `warn`, `error`, or `silent`). Overridden by `--log-level`. |
+| `MCP_HTTP_LOG_FORMAT` | No | `text` | HTTP mode console log format (`text` or `json` NDJSON on `stderr`). Overridden by `--log-format`. |
 
 Example overriding optional defaults in `mcpServers`:
 
