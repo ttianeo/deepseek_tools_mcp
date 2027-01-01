@@ -1,4 +1,5 @@
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import net from 'node:net';
@@ -22,6 +23,7 @@ import {
 import { extractClientApiKey, startHttpServer } from '../src/http.js';
 import { createConsoleLogger } from '../src/logger.js';
 import { PROMETHEUS_CONTENT_TYPE } from '../src/metrics.js';
+import { EXPECTED_BUILTIN_SKILL_NAMES } from '../src/skills.js';
 
 const DIST_ENTRY = path.resolve(import.meta.dirname, '..', 'dist', 'index.js');
 
@@ -673,6 +675,12 @@ describe('Streamable HTTP server integration', () => {
         await client.connect(transport);
         const { tools } = await client.listTools();
         expect(tools.map((t) => t.name).sort()).toEqual(EXPECTED_TOOL_NAMES);
+
+        const skillsClient = new SkillsClient(client);
+        expect(skillsClient.supported).toBe(true);
+        const { skills, invalid } = await skillsClient.list();
+        expect(invalid).toEqual([]);
+        expect(skills.map((s) => s.frontmatter.name)).toEqual([...EXPECTED_BUILTIN_SKILL_NAMES]);
       } finally {
         await client.close();
       }
@@ -1007,6 +1015,7 @@ describe('Streamable HTTP server integration', () => {
       expect(startRecord.event).toBe('server.start');
       expect(String(startRecord.message)).toContain(`listening on ${listeningUrl}`);
       expect(startRecord.log_format).toBe('json');
+      expect(startRecord.skills_count).toBe(EXPECTED_BUILTIN_SKILL_NAMES.length);
 
       const notFoundRes = await fetch(new URL('/missing', listeningUrl));
       expect(notFoundRes.status).toBe(404);

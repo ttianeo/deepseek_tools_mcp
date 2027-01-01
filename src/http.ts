@@ -9,6 +9,7 @@ import {
   originValidationResponse,
   type McpHttpHandler,
 } from '@modelcontextprotocol/server';
+import type { SkillsExtension } from '@modelcontextprotocol/server/ext/skills';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
@@ -35,6 +36,7 @@ import {
   type MetricsRegistry,
 } from './metrics.js';
 import { createServer, SERVER_NAME, SERVER_VERSION } from './server.js';
+import { loadBuiltinSkills } from './skills.js';
 
 type NodeRequestInit = RequestInit & { duplex?: 'half' };
 
@@ -49,6 +51,7 @@ export interface CreateHttpFetchHandlerOptions {
   httpConfig?: HttpServerConfig;
   logger?: ConsoleLogger;
   metrics?: MetricsRegistry;
+  skills?: SkillsExtension | null;
   onerror?: (error: Error) => void;
 }
 
@@ -71,6 +74,7 @@ export interface RunningHttpServer {
   port: number;
   path: string;
   metrics?: MetricsRegistry;
+  skills?: SkillsExtension;
   effectiveAllowedHosts?: string[];
   effectiveAllowedOrigins?: string[];
   close: () => Promise<void>;
@@ -192,6 +196,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
   const ownsMetrics = options.metrics === undefined && httpConfig.metricsEnabled;
   const metrics =
     options.metrics ?? (httpConfig.metricsEnabled ? createMetricsRegistry() : undefined);
+  const skills = options.skills ?? undefined;
 
   const requestContexts = new WeakMap<Request, RequestContext>();
   const requestContextStorage = new AsyncLocalStorage<RequestContext>();
@@ -252,6 +257,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
       return createServer({
         config: requestConfig,
         client: requestClient,
+        skills,
         onToolCallStart: (toolName) => {
           metrics?.incToolInFlight(toolName);
         },
@@ -657,7 +663,8 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
       secrets: configuredSecrets,
     })
   ).withExtraSecrets(configuredSecrets);
-  const handler = createHttpFetchHandler({ ...options, httpConfig, logger });
+  const skills = options.skills === null ? undefined : (options.skills ?? (await loadBuiltinSkills()));
+  const handler = createHttpFetchHandler({ ...options, httpConfig, logger, skills });
 
   let fallbackAuthority = `${formatHostForAuthority(httpConfig.host)}:${httpConfig.port}`;
 
@@ -766,6 +773,7 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
     port: boundPort,
     path: httpConfig.path,
     metrics: handler.metrics,
+    skills,
     effectiveAllowedHosts: handler.effectiveAllowedHosts,
     effectiveAllowedOrigins: handler.effectiveAllowedOrigins,
     close,

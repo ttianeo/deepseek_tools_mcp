@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+import { SkillCatalog } from '@modelcontextprotocol/server/ext/skills';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { DeepSeekClient } from './client.js';
 import {
@@ -21,6 +22,7 @@ import {
 import { startHttpServer } from './http.js';
 import { createConsoleLogger, redactSecrets } from './logger.js';
 import { createServer } from './server.js';
+import { loadBuiltinSkills } from './skills.js';
 
 function printUsage(): void {
   const usage = `Usage: deepseek-tools-mcp [options]
@@ -73,7 +75,8 @@ async function main(): Promise<void> {
 
   if (transport === 'stdio') {
     const client = new DeepSeekClient(config);
-    void serveStdio(() => createServer({ config, client }));
+    const skills = await loadBuiltinSkills();
+    void serveStdio(() => createServer({ config, client, skills }));
     console.error('deepseek-tools-mcp server running on stdio');
     return;
   }
@@ -96,6 +99,9 @@ async function main(): Promise<void> {
     {
       url: running.url,
       ...(running.metricsUrl ? { metrics_url: running.metricsUrl } : {}),
+      ...(running.skills instanceof SkillCatalog
+        ? { skills_count: running.skills.entries.length }
+        : {}),
       host: running.host,
       port: running.port,
       path: running.path,

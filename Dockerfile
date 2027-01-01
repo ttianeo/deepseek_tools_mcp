@@ -30,6 +30,7 @@ ENV NODE_ENV=production \
 
 COPY --from=builder --chown=node:node /app/package.json ./
 COPY --chown=node:node LICENSE ./
+COPY --chown=node:node skills ./skills
 COPY --from=builder --chown=node:node /app/dist ./dist
 COPY --from=builder --chown=node:node /app/node_modules ./node_modules
 

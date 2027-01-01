@@ -23,6 +23,7 @@
   <a href="#以服务模式运行">服务模式</a> ·
   <a href="#使用示例">使用示例</a> ·
   <a href="#mcp-接口参考">工具列表</a> ·
+  <a href="#内置技能">内置技能</a> ·
   <a href="#配置项">配置项</a> ·
   <a href="#常见问题">常见问题</a> ·
   <a href="#安全">安全</a>
@@ -46,6 +47,7 @@ flowchart LR
 ## 主要特性
 
 - **完整覆盖 15 个 DeepSeek API**：Chat Completions、Responses、Messages、FIM 补全（Beta）、模型列表、账户余额、Files API（上传/列出/查询/删除）、网页与图片搜索、网页抓取、OCR、TTS 与 ASR。
+- **内置 MCP Skills（SEP-2640）**：内置 4 份精选 DeepSeek 工具使用技能，通过官方 `io.modelcontextprotocol/skills` 扩展（`skills/list`、`skills/get`、`resources/directory/read`）及标准 MCP Resources（`skill://<name>/SKILL.md`）在 `stdio` 与 Streamable HTTP 模式下统一暴露。
 - **感知协议差异的推理路由**：Chat Completions 设置 `prefix: true` 时自动路由到 `/beta/chat/completions`；Messages API 引用 `file` 来源时自动附加 Files API Beta 请求头；FIM 补全调用 `/beta/completions`。
 - **灵活的二进制输入**：文件上传、OCR、ASR 与以图搜图均支持本地文件路径或纯标准 Base64 输入（以图搜图额外支持 HTTP/HTTPS URL）。
 - **安全的流式 TTS**：音频流先写入同级临时文件，完成后再原子重命名，避免产生截断文件；并支持按需附带内联 Base64 MCP `audio` 内容块。
@@ -449,6 +451,17 @@ HTTP 模式下服务端不使用任何预置 `DEEPSEEK_API_KEY`，由客户端�
 语种自动检测；双声道音频仅识别左声道。返回 `{ request_id, text, duration_ms }`。
 
 </details>
+
+### 内置技能
+
+`deepseek-tools-mcp` 内置了 4 份面向 AI 客户端的 DeepSeek 工具使用技能，在 `stdio` 与 Streamable HTTP 模式下均通过官方 MCP Skills 扩展（SEP-2640，`io.modelcontextprotocol/skills`）及标准 MCP Resources（`resources/list` / `resources/read`）暴露：
+
+| 技能名称 | 资源 URI | 涵盖工具与实践要点 |
+|----------|----------|--------------------|
+| `deepseek-web-research` | `skill://deepseek-web-research/SKILL.md` | `deepseek_search`、`deepseek_fetch` —— 搜索模式、查询运算符、`ori_question`、`need_content` 与“先搜后抓”策略、`image_region`、图片链接 7 天有效期及 URL/QPS 限制 |
+| `deepseek-document-ocr` | `skill://deepseek-document-ocr/SKILL.md` | `deepseek_ocr`、`deepseek_create_file`、`deepseek_list_files`、`deepseek_retrieve_file`、`deepseek_delete_file` —— OCR 与 Files API 选型矩阵、`purpose` 与体积限制、`<｜ref｜>`/`<｜box｜>` 坐标标签、过期与清理规范以及服务端解析不可取消注意事项 |
+| `deepseek-audio-workflow` | `skill://deepseek-audio-workflow/SKILL.md` | `deepseek_tts`、`deepseek_asr` —— TTS 计费字符预算（汉字=2，其他=1）与分段策略、音色/格式/内联音频配置，以及 ASR 音频格式、时长与双声道仅识别左声道限制 |
+| `deepseek-inference-routing` | `skill://deepseek-inference-routing/SKILL.md` | `deepseek_list_models`、`deepseek_get_user_balance`、`deepseek_create_chat_completion`、`deepseek_create_response`、`deepseek_create_message`、`deepseek_create_completion` —— 推理接口选型、Beta 路由与请求头自动附加、思考模式 `tool_choice` 与消息顺序约束、FIM 互斥规则及 HTTP 错误重试规范 |
 
 ## 配置项
 

@@ -23,6 +23,7 @@
   <a href="#running-as-a-service">Service Mode</a> ·
   <a href="#usage">Usage</a> ·
   <a href="#mcp-reference">Tools</a> ·
+  <a href="#built-in-skills">Skills</a> ·
   <a href="#configuration">Configuration</a> ·
   <a href="#troubleshooting">Troubleshooting</a> ·
   <a href="#security">Security</a>
@@ -46,6 +47,7 @@ flowchart LR
 ## Features
 
 - **Coverage of 15 DeepSeek APIs**: Chat Completions, Responses, Messages, FIM Completions (Beta), model discovery, account balance, Files API (`create`, `list`, `retrieve`, `delete`), web and image search, page fetch, OCR, TTS, and ASR.
+- **Bundled MCP Skills (SEP-2640)**: Ships 4 curated DeepSeek tool skills exposed via the official `io.modelcontextprotocol/skills` extension (`skills/list`, `skills/get`, `resources/directory/read`) and standard MCP Resources (`skill://<name>/SKILL.md`) over both `stdio` and Streamable HTTP.
 - **Protocol-aware inference routing**: Routes Chat Completions prefix continuation (`prefix: true`) to `/beta/chat/completions`, attaches the required Files API beta header when Messages API references `file` sources, and sends FIM requests to `/beta/completions`.
 - **Flexible binary inputs**: Files upload, OCR, ASR, and image-to-image search accept either local file paths or pure standard Base64 (plus HTTP/HTTPS URLs for image search).
 - **Safe streaming TTS**: Streams synthesized audio to a temporary sibling file and atomically renames it into place to avoid truncated files; optionally attaches inline Base64 MCP `audio` blocks.
@@ -449,6 +451,17 @@ Synthesized audio is streamed to a temporary sibling file and atomically renamed
 Language is detected automatically. For stereo audio, only the left channel is recognized. Returns `{ request_id, text, duration_ms }`.
 
 </details>
+
+### Built-in Skills
+
+`deepseek-tools-mcp` bundles 4 curated agent skills exposed via the official MCP Skills extension (SEP-2640, `io.modelcontextprotocol/skills`) and standard MCP Resources (`resources/list` / `resources/read`) in both `stdio` and Streamable HTTP modes:
+
+| Skill | Resource URI | Covered Tools & Guidance |
+|-------|--------------|--------------------------|
+| `deepseek-web-research` | `skill://deepseek-web-research/SKILL.md` | `deepseek_search`, `deepseek_fetch` — search modes, query operators, `ori_question`, `need_content` vs. search-then-fetch, `image_region`, 7-day image link expiry, and QPS/URL rules |
+| `deepseek-document-ocr` | `skill://deepseek-document-ocr/SKILL.md` | `deepseek_ocr`, `deepseek_create_file`, `deepseek_list_files`, `deepseek_retrieve_file`, `deepseek_delete_file` — OCR vs. Files API decision matrix, `purpose` & size limits, `<｜ref｜>`/`<｜box｜>` tokens, expiry, cleanup, and non-cancellable parsing caveats |
+| `deepseek-audio-workflow` | `skill://deepseek-audio-workflow/SKILL.md` | `deepseek_tts`, `deepseek_asr` — billed-character budgeting (Han = 2, others = 1) & chunking, voice/format/inline-audio options, and ASR format/duration/left-channel stereo limits |
+| `deepseek-inference-routing` | `skill://deepseek-inference-routing/SKILL.md` | `deepseek_list_models`, `deepseek_get_user_balance`, `deepseek_create_chat_completion`, `deepseek_create_response`, `deepseek_create_message`, `deepseek_create_completion` — API selection, beta/header routing, thinking-mode `tool_choice` & message ordering rules, FIM exclusions, and HTTP retry discipline |
 
 ## Configuration
 

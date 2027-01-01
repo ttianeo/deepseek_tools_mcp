@@ -1,7 +1,9 @@
 import { Client } from '@modelcontextprotocol/client';
+import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { EXPECTED_BUILTIN_SKILL_NAMES } from '../src/skills.js';
 
 const DIST_ENTRY = path.resolve(import.meta.dirname, '..', 'dist', 'index.js');
 
@@ -47,6 +49,13 @@ describe('stdio server integration', () => {
       const chatTool = tools.find((t) => t.name === 'deepseek_create_chat_completion');
       const modelProp = (chatTool?.inputSchema.properties as Record<string, { description?: string }> | undefined)?.model;
       expect(modelProp?.description).toContain('deepseek-flash');
+
+      // Confirm built-in SEP-2640 skills extension is advertised and readable.
+      const skillsClient = new SkillsClient(client);
+      expect(skillsClient.supported).toBe(true);
+      const { skills, invalid } = await skillsClient.list();
+      expect(invalid).toEqual([]);
+      expect(skills.map((s) => s.frontmatter.name)).toEqual([...EXPECTED_BUILTIN_SKILL_NAMES]);
 
       // Missing DEEPSEEK_API_KEY returns actionable isError without crashing server.
       const missingKeyRes = await client.callTool({ name: 'deepseek_list_models', arguments: {} });
