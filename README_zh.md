@@ -52,7 +52,7 @@ flowchart LR
 - **适配上传与 OCR 协议细节**：Files API 文档解析严格将 `purpose` 置于 `file` 字段之前；OCR 仅发送 `purpose` 和 `file` 表单字段，透明解析响应开头的保活换行符，并识别 HTTP 200 响应体中嵌入的 `{ "error": ... }` 错误。
 - **严格的前置校验**：发起网络请求前即校验 URL 安全性、纯文件名与 `file_id`、Base64 `data:` 前缀、文件大小上限及 TTS 计费字符上限。
 - **延迟校验 API Key 与密钥脱敏**：未配置 `DEEPSEEK_API_KEY` 时仍可启动并响应 `tools/list`，调用时返回可操作的 `isError` 提示，并将上游错误信息中回显的密钥替换为 `[REDACTED]`。
-- **双传输协议支持**：默认使用 `stdio`，并支持以无状态 **Streamable HTTP** 模式运行（`--transport http` / `MCP_TRANSPORT=http`）；HTTP 模式不使用服务端预置密钥，仅按请求转发客户端提供的 DeepSeek API Key，并内置回环地址 DNS 重绑定防护（`Host`/`Origin` 校验）、可选服务端访问令牌、支持脱敏的控制台日志（`stderr`，支持 `text`/`json` 格式）与 `/health` 健康检查端点。
+- **双传输协议支持**：默认使用 `stdio`，并支持以无状态 **Streamable HTTP** 模式运行（`--transport http` / `MCP_TRANSPORT=http`）；HTTP 模式不使用服务端预置密钥，仅按请求转发客户端提供的 DeepSeek API Key，并内置回环地址 DNS 重绑定防护（`Host`/`Origin` 校验）、可选服务端访问令牌、支持脱敏的控制台日志（`stderr`，支持 `text`/`json` 格式）、Prometheus 指标端点（`GET /metrics`）与 `/health` 健康检查端点。
 - **零第三方 HTTP 依赖**：直接使用 Node.js 22+ 内置的 `fetch`、`node:http`、`FormData`、`Blob` 与 `AbortSignal.timeout`。
 
 ## 环境要求
@@ -187,17 +187,25 @@ DEEPSEEK_API_KEY = "your-deepseek-api-key"
 
 ## 以服务模式运行
 
-如需独立部署一个无状态的 **Streamable HTTP** MCP 服务实例（默认端点 `http://127.0.0.1:3000/mcp`，健康检查 `GET /health`）：
+如需独立部署一个无状态的 **Streamable HTTP** MCP 服务实例（默认端点 `http://127.0.0.1:3000/mcp`，健康检查 `GET /health`，Prometheus 指标 `GET /metrics`）：
 
 ```bash
 npx -y @tianeo/deepseek-tools-mcp --transport http --host 127.0.0.1 --port 3000 --path /mcp
 ```
 
-HTTP 模式默认将控制台日志输出至 `stderr`（`--log-level info --log-format text`，内置 `request_id` 关联与密钥脱敏）。可通过 `--log-format json` 切换为结构化 NDJSON 日志，通过 `--log-level debug` 输出 `/health` 探测与上游 DeepSeek API 成功调用日志，或通过 `--log-level silent` 关闭控制台日志：
+HTTP 模式默认将控制台日志输出至 `stderr`（`--log-level info --log-format text`，内置 `request_id` 关联与密钥脱敏）。可通过 `--log-format json` 切换为结构化 NDJSON 日志，通过 `--log-level debug` 输出 `/health` 探测、`/metrics` 抓取与上游 DeepSeek API 成功调用日志，或通过 `--log-level silent` 关闭控制台日志：
 
 ```bash
 npx -y @tianeo/deepseek-tools-mcp --transport http --log-level info --log-format json
 ```
+
+HTTP 模式默认在 `GET /metrics` 暴露 Prometheus 指标（`text/plain; version=0.0.4; charset=utf-8`；可通过 `--metrics-path <path>` 自定义路径，或通过 `--no-metrics` / `MCP_HTTP_METRICS_ENABLED=false` 关闭），涵盖以下指标组：
+- **HTTP 请求**：`deepseek_mcp_http_requests_total`、`deepseek_mcp_http_request_duration_seconds`、`deepseek_mcp_http_requests_in_flight` 与 `deepseek_mcp_http_rejections_total`（路由标签固定归一化为 `mcp`、`health`、`metrics`、`unmatched`）。
+- **MCP 工具调用**：`deepseek_mcp_tool_calls_total`、`deepseek_mcp_tool_call_duration_seconds` 与 `deepseek_mcp_tool_calls_in_flight`。
+- **上游 DeepSeek API**：`deepseek_mcp_upstream_requests_total` 与 `deepseek_mcp_upstream_request_duration_seconds`（动态路径归一化，例如 `/files/:file_id`）。
+- **构建与 Node.js 运行时**：`deepseek_mcp_build_info`、`deepseek_mcp_process_uptime_seconds`、`deepseek_mcp_process_resident_memory_bytes`、`deepseek_mcp_process_heap_used_bytes`、`deepseek_mcp_process_heap_total_bytes`、`deepseek_mcp_process_cpu_user_seconds_total`、`deepseek_mcp_process_cpu_system_seconds_total` 与 `deepseek_mcp_nodejs_eventloop_lag_seconds`。
+
+> 配置 `MCP_HTTP_AUTH_TOKEN` 仅保护 MCP 端点；除非另行配置 `MCP_HTTP_METRICS_AUTH_TOKEN`（为指标端点单独启用恒定时间 `Authorization: Bearer <token>` 鉴权），否则 `/metrics` 可直接被监控系统抓取。
 
 HTTP 模式下服务端不使用任何预置 `DEEPSEEK_API_KEY`，由客户端按请求传入自己的官方 DeepSeek API Key（支持 `Authorization: Bearer <DEEPSEEK_API_KEY>` 或 `X-DeepSeek-API-Key`）：
 
@@ -462,6 +470,9 @@ HTTP 模式下服务端不使用任何预置 `DEEPSEEK_API_KEY`，由客户端�
 | `MCP_HTTP_MAX_BODY_BYTES` | 否 | `4194304`（4 MiB） | Streamable HTTP 接口允许的最大 POST 请求体字节数（上传大体积 Base64 时可调大）。 |
 | `MCP_HTTP_LOG_LEVEL` | 否 | `info` | HTTP 模式控制台日志级别（`debug`、`info`、`warn`、`error` 或 `silent`），可被 `--log-level` 覆盖。 |
 | `MCP_HTTP_LOG_FORMAT` | 否 | `text` | HTTP 模式控制台日志格式（`text` 或 `json` NDJSON，输出至 `stderr`），可被 `--log-format` 覆盖。 |
+| `MCP_HTTP_METRICS_ENABLED` | 否 | `true` | 是否启用 Prometheus 指标端点（`true`/`false`/`1`/`0`），可被 `--metrics` 或 `--no-metrics` 覆盖。 |
+| `MCP_HTTP_METRICS_PATH` | 否 | `/metrics` | Prometheus 指标端点路径（不可与 `MCP_HTTP_PATH` 或 `/health` 冲突），可被 `--metrics-path` 覆盖。 |
+| `MCP_HTTP_METRICS_AUTH_TOKEN` | 否 | — | 可选的静态 Bearer Token，专门用于保护 Prometheus 指标端点访问。 |
 
 在 `mcpServers` 中覆盖可选默认值示例：
 
@@ -521,7 +532,7 @@ MCP 工具调用属于单次请求/响应模式，因此推理类工具固定使
 ## 安全
 
 - **可操作的错误信息且不盲目重试**：解析 OpenAI 兼容的 `{ error: { message, type, code } }` 错误体，将 HTTP `408`、`429`、`500`、`503` 与 `504`（及瞬态 OCR 错误）标记为可重试，并对 `400`（`Content Exists Risk`）、`401`、`402`、`403`、`404`、`413` 给出明确处理建议，不自动重试以避免重复计费或占满并发槽位。
-- **密钥脱敏**：`DEEPSEEK_API_KEY`、客户端透传的 API Key 与 `MCP_HTTP_AUTH_TOKEN` 永不打印至 `stdout` 或 `stderr`，若上游错误响应意外回显密钥也会被替换为 `[REDACTED]`。
+- **密钥脱敏**：`DEEPSEEK_API_KEY`、客户端透传的 API Key、`MCP_HTTP_AUTH_TOKEN` 与 `MCP_HTTP_METRICS_AUTH_TOKEN` 永不打印至 `stdout` 或 `stderr`，若上游错误响应意外回显密钥也会被替换为 `[REDACTED]`。
 - **Streamable HTTP 安全加固**：绝不使用服务端预置的 `DEEPSEEK_API_KEY`（仅转发客户端单次请求提供的 DeepSeek API Key），默认仅绑定 `127.0.0.1`，在回环地址上自动启用 `Host` 与 `Origin` DNS 重绑定校验，支持通过 `MCP_HTTP_AUTH_TOKEN` 进行恒定时间端点鉴权，并强制限制 POST 请求体大小（超限返回 `413`）。
 - **纯净 `stdio` 通道**：诊断日志仅输出至 `stderr`，`stdout` 严格保留给 MCP 协议帧。
 - **输入校验**：在读入内存或发起请求前拒绝带 `data:` 前缀的 Base64、包含凭据的 URL、含路径分隔符的上传 `filename` / `file_id` 以及超限文件。

@@ -27,6 +27,13 @@ import {
   type ConsoleLogger,
   type LogFields,
 } from './logger.js';
+import {
+  createMetricsRegistry,
+  normalizeHttpRoute,
+  PROMETHEUS_CONTENT_TYPE,
+  type HttpRejectionReason,
+  type MetricsRegistry,
+} from './metrics.js';
 import { createServer, SERVER_NAME, SERVER_VERSION } from './server.js';
 
 type NodeRequestInit = RequestInit & { duplex?: 'half' };
@@ -41,6 +48,7 @@ export interface CreateHttpFetchHandlerOptions {
   fetchImpl?: FetchLike;
   httpConfig?: HttpServerConfig;
   logger?: ConsoleLogger;
+  metrics?: MetricsRegistry;
   onerror?: (error: Error) => void;
 }
 
@@ -48,6 +56,7 @@ export interface HttpFetchHandler {
   fetch: (request: Request) => Promise<Response>;
   close: () => Promise<void>;
   mcpHandler: McpHttpHandler;
+  metrics?: MetricsRegistry;
   effectiveAllowedHosts?: string[];
   effectiveAllowedOrigins?: string[];
 }
@@ -57,9 +66,11 @@ export interface StartHttpServerOptions extends CreateHttpFetchHandlerOptions {}
 export interface RunningHttpServer {
   server: http.Server;
   url: string;
+  metricsUrl?: string;
   host: string;
   port: number;
   path: string;
+  metrics?: MetricsRegistry;
   effectiveAllowedHosts?: string[];
   effectiveAllowedOrigins?: string[];
   close: () => Promise<void>;
@@ -159,7 +170,7 @@ function roundDurationMs(durationMs: number): number {
  * Create a Web-Standard fetch handler wrapping the MCP Streamable HTTP handler
  * with Host/Origin DNS rebinding validation, optional Bearer token auth,
  * per-request client DeepSeek API key forwarding (never using preset keys),
- * structured console logging, and a lightweight `/health` endpoint.
+ * structured console logging, Prometheus metrics, and a lightweight `/health` endpoint.
  */
 export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = {}): HttpFetchHandler {
   const baseConfig: DeepSeekConfig = {
@@ -169,14 +180,18 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const httpConfig = options.httpConfig ?? loadHttpConfig();
   const hasStaticAuthToken = httpConfig.authToken !== undefined;
+  const configuredSecrets = [httpConfig.authToken, httpConfig.metricsAuthToken];
   const logger = (
     options.logger ??
     createConsoleLogger({
       level: httpConfig.logLevel,
       format: httpConfig.logFormat,
-      secrets: [httpConfig.authToken],
+      secrets: configuredSecrets,
     })
-  ).withExtraSecrets([httpConfig.authToken]);
+  ).withExtraSecrets(configuredSecrets);
+  const ownsMetrics = options.metrics === undefined && httpConfig.metricsEnabled;
+  const metrics =
+    options.metrics ?? (httpConfig.metricsEnabled ? createMetricsRegistry() : undefined);
 
   const requestContexts = new WeakMap<Request, RequestContext>();
   const requestContextStorage = new AsyncLocalStorage<RequestContext>();
@@ -211,6 +226,13 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
       const requestClient = new DeepSeekClient(requestConfig, fetchImpl, {
         ...clientOptions,
         onApiCall: (event) => {
+          metrics?.observeUpstreamRequest({
+            method: event.method,
+            endpoint: event.normalizedPath,
+            status: event.status,
+            outcome: event.outcome,
+            durationSeconds: event.durationMs / 1000,
+          });
           const fields: LogFields = {
             method: event.method,
             path: event.normalizedPath,
@@ -230,7 +252,16 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
       return createServer({
         config: requestConfig,
         client: requestClient,
+        onToolCallStart: (toolName) => {
+          metrics?.incToolInFlight(toolName);
+        },
         onToolCall: (event) => {
+          metrics?.decToolInFlight(event.toolName);
+          metrics?.observeToolCall({
+            tool: event.toolName,
+            outcome: event.outcome,
+            durationSeconds: event.durationMs / 1000,
+          });
           const fields: LogFields = {
             tool: event.toolName,
             outcome: event.outcome,
@@ -253,7 +284,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
       onerror: (error) => {
         const reqCtx = requestContextStorage.getStore();
         const activeLogger = reqCtx?.logger ?? logger;
-        const sanitizedMessage = redactSecrets(error.message, [httpConfig.authToken]);
+        const sanitizedMessage = redactSecrets(error.message, configuredSecrets);
         const sanitizedError =
           sanitizedMessage !== error.message ? new Error(sanitizedMessage) : error;
         activeLogger.error('http.error', { error: sanitizedError.message });
@@ -274,11 +305,24 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
 
     const pathname = parseRequestPathname(request.url);
     const method = request.method.toUpperCase();
+    const route = normalizeHttpRoute(pathname, {
+      mcpPath: httpConfig.path,
+      metricsEnabled: httpConfig.metricsEnabled,
+      metricsPath: httpConfig.metricsPath,
+    });
 
-    const logRejection = (
-      reason: 'host' | 'origin' | 'auth' | 'not_found' | 'method_not_allowed',
-      status: number,
-    ): void => {
+    const observeHttp = (status: number): void => {
+      metrics?.observeHttpRequest({
+        method,
+        route,
+        status,
+        durationSeconds: (performance.now() - startedAt) / 1000,
+      });
+    };
+
+    const logRejection = (reason: HttpRejectionReason, status: number): void => {
+      metrics?.incHttpRejection(reason);
+      observeHttp(status);
       const fields: LogFields = {
         reason,
         method,
@@ -293,7 +337,8 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
       }
     };
 
-    const logCompletion = (status: number, isHealthRoute: boolean): void => {
+    const logCompletion = (status: number, isQuietRoute: boolean): void => {
+      observeHttp(status);
       const fields: LogFields = {
         method,
         path: pathname,
@@ -302,91 +347,166 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
       };
       if (status >= 500) {
         reqLogger.error('http.request', fields);
-      } else if (isHealthRoute) {
+      } else if (isQuietRoute) {
         reqLogger.debug('http.request', fields);
       } else {
         reqLogger.info('http.request', fields);
       }
     };
 
-    if (effectiveAllowedHosts) {
-      const hostRejection = hostHeaderValidationResponse(request, effectiveAllowedHosts);
-      if (hostRejection) {
-        logRejection('host', hostRejection.status);
-        return hostRejection;
+    metrics?.incHttpInFlight(route);
+    let outcomeRecorded = false;
+    try {
+      if (effectiveAllowedHosts) {
+        const hostRejection = hostHeaderValidationResponse(request, effectiveAllowedHosts);
+        if (hostRejection) {
+          outcomeRecorded = true;
+          logRejection('host', hostRejection.status);
+          return hostRejection;
+        }
       }
-    }
 
-    if (effectiveAllowedOrigins) {
-      const originRejection = originValidationResponse(request, effectiveAllowedOrigins);
-      if (originRejection) {
-        logRejection('origin', originRejection.status);
-        return originRejection;
+      if (effectiveAllowedOrigins) {
+        const originRejection = originValidationResponse(request, effectiveAllowedOrigins);
+        if (originRejection) {
+          outcomeRecorded = true;
+          logRejection('origin', originRejection.status);
+          return originRejection;
+        }
       }
-    }
 
-    if (httpConfig.path !== '/health' && pathname === '/health') {
-      if (method === 'GET') {
-        const response = jsonResponse(
-          {
-            status: 'ok',
-            name: SERVER_NAME,
-            version: SERVER_VERSION,
-            transport: 'streamable-http',
-          },
-          200,
-        );
-        logCompletion(response.status, true);
-        return response;
-      }
-      if (method === 'HEAD') {
-        const response = new Response(null, {
-          status: 200,
-          headers: { 'content-type': 'application/json; charset=utf-8' },
-        });
-        logCompletion(response.status, true);
-        return response;
-      }
-      const response = jsonResponse({ error: 'Method Not Allowed' }, 405, { Allow: 'GET, HEAD' });
-      logRejection('method_not_allowed', response.status);
-      return response;
-    }
-
-    if (pathname !== httpConfig.path) {
-      const response = jsonResponse({ error: 'Not Found' }, 404);
-      logRejection('not_found', response.status);
-      return response;
-    }
-
-    if (httpConfig.authToken !== undefined) {
-      const authorized = verifyStaticBearerToken(request.headers.get('authorization'), httpConfig.authToken);
-      if (!authorized) {
-        const response = jsonResponse(
-          {
-            jsonrpc: '2.0',
-            error: {
-              code: -32001,
-              message: 'Unauthorized',
+      if (httpConfig.path !== '/health' && pathname === '/health') {
+        if (method === 'GET') {
+          const response = jsonResponse(
+            {
+              status: 'ok',
+              name: SERVER_NAME,
+              version: SERVER_VERSION,
+              transport: 'streamable-http',
             },
-            id: null,
-          },
-          401,
-          { 'WWW-Authenticate': 'Bearer' },
-        );
-        logRejection('auth', response.status);
+            200,
+          );
+          outcomeRecorded = true;
+          logCompletion(response.status, true);
+          return response;
+        }
+        if (method === 'HEAD') {
+          const response = new Response(null, {
+            status: 200,
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+          });
+          outcomeRecorded = true;
+          logCompletion(response.status, true);
+          return response;
+        }
+        const response = jsonResponse({ error: 'Method Not Allowed' }, 405, { Allow: 'GET, HEAD' });
+        outcomeRecorded = true;
+        logRejection('method_not_allowed', response.status);
         return response;
       }
-    }
 
-    const response = await requestContextStorage.run(reqCtx, () => mcpHandler.fetch(request));
-    logCompletion(response.status, false);
-    return response;
+      if (httpConfig.metricsEnabled && pathname === httpConfig.metricsPath) {
+        if (httpConfig.metricsAuthToken !== undefined) {
+          const authorized = verifyStaticBearerToken(
+            request.headers.get('authorization'),
+            httpConfig.metricsAuthToken,
+          );
+          if (!authorized) {
+            const response = jsonResponse({ error: 'Unauthorized' }, 401, {
+              'WWW-Authenticate': 'Bearer',
+            });
+            outcomeRecorded = true;
+            logRejection('metrics_auth', response.status);
+            return response;
+          }
+        }
+
+        if (method === 'GET') {
+          const body = metrics ? metrics.render() : '';
+          const response = new Response(body, {
+            status: 200,
+            headers: {
+              'content-type': PROMETHEUS_CONTENT_TYPE,
+              'cache-control': 'no-store',
+            },
+          });
+          outcomeRecorded = true;
+          logCompletion(response.status, true);
+          return response;
+        }
+        if (method === 'HEAD') {
+          const response = new Response(null, {
+            status: 200,
+            headers: {
+              'content-type': PROMETHEUS_CONTENT_TYPE,
+              'cache-control': 'no-store',
+            },
+          });
+          outcomeRecorded = true;
+          logCompletion(response.status, true);
+          return response;
+        }
+        const response = jsonResponse({ error: 'Method Not Allowed' }, 405, { Allow: 'GET, HEAD' });
+        outcomeRecorded = true;
+        logRejection('method_not_allowed', response.status);
+        return response;
+      }
+
+      if (pathname !== httpConfig.path) {
+        const response = jsonResponse({ error: 'Not Found' }, 404);
+        outcomeRecorded = true;
+        logRejection('not_found', response.status);
+        return response;
+      }
+
+      if (httpConfig.authToken !== undefined) {
+        const authorized = verifyStaticBearerToken(request.headers.get('authorization'), httpConfig.authToken);
+        if (!authorized) {
+          const response = jsonResponse(
+            {
+              jsonrpc: '2.0',
+              error: {
+                code: -32001,
+                message: 'Unauthorized',
+              },
+              id: null,
+            },
+            401,
+            { 'WWW-Authenticate': 'Bearer' },
+          );
+          outcomeRecorded = true;
+          logRejection('auth', response.status);
+          return response;
+        }
+      }
+
+      const response = await requestContextStorage.run(reqCtx, () => mcpHandler.fetch(request));
+      outcomeRecorded = true;
+      logCompletion(response.status, false);
+      return response;
+    } catch (error) {
+      if (!outcomeRecorded) {
+        observeHttp(500);
+      }
+      throw error;
+    } finally {
+      metrics?.decHttpInFlight(route);
+    }
   };
 
   return {
     fetch,
-    close: () => mcpHandler.close(),
+    close: async () => {
+      try {
+        await mcpHandler.close();
+      } finally {
+        if (ownsMetrics) {
+          metrics?.close();
+        }
+      }
+    },
     mcpHandler,
+    metrics,
     effectiveAllowedHosts,
     effectiveAllowedOrigins,
   };
@@ -528,14 +648,15 @@ async function writeWebResponse(req: IncomingMessage, res: ServerResponse, respo
  */
 export async function startHttpServer(options: StartHttpServerOptions = {}): Promise<RunningHttpServer> {
   const httpConfig = options.httpConfig ?? loadHttpConfig();
+  const configuredSecrets = [httpConfig.authToken, httpConfig.metricsAuthToken];
   const logger = (
     options.logger ??
     createConsoleLogger({
       level: httpConfig.logLevel,
       format: httpConfig.logFormat,
-      secrets: [httpConfig.authToken],
+      secrets: configuredSecrets,
     })
-  ).withExtraSecrets([httpConfig.authToken]);
+  ).withExtraSecrets(configuredSecrets);
   const handler = createHttpFetchHandler({ ...options, httpConfig, logger });
 
   let fallbackAuthority = `${formatHostForAuthority(httpConfig.host)}:${httpConfig.port}`;
@@ -562,11 +683,15 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
               allowAuthorizationBearer: httpConfig.authToken === undefined,
             })
           : undefined;
-        const sanitizedMessage = redactSecrets(rawErr.message, [httpConfig.authToken, clientKey]);
+        const sanitizedMessage = redactSecrets(rawErr.message, [
+          httpConfig.authToken,
+          httpConfig.metricsAuthToken,
+          clientKey,
+        ]);
         const sanitizedErr =
           sanitizedMessage !== rawErr.message ? new Error(sanitizedMessage) : rawErr;
         logger
-          .withExtraSecrets([httpConfig.authToken, clientKey])
+          .withExtraSecrets([httpConfig.authToken, httpConfig.metricsAuthToken, clientKey])
           .error('http.error', {
             method: (req.method ?? 'GET').toUpperCase(),
             path: parseRequestPathname(webRequest?.url ?? req.url ?? '/'),
@@ -610,6 +735,9 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
   const boundPort = typeof address === 'object' && address !== null ? address.port : httpConfig.port;
   fallbackAuthority = `${formatHostForAuthority(httpConfig.host)}:${boundPort}`;
   const url = formatHttpUrl(httpConfig.host, boundPort, httpConfig.path);
+  const metricsUrl = httpConfig.metricsEnabled
+    ? formatHttpUrl(httpConfig.host, boundPort, httpConfig.metricsPath)
+    : undefined;
 
   let closed = false;
   const close = async (): Promise<void> => {
@@ -633,9 +761,11 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
   return {
     server,
     url,
+    metricsUrl,
     host: httpConfig.host,
     port: boundPort,
     path: httpConfig.path,
+    metrics: handler.metrics,
     effectiveAllowedHosts: handler.effectiveAllowedHosts,
     effectiveAllowedOrigins: handler.effectiveAllowedOrigins,
     close,

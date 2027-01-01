@@ -52,7 +52,7 @@ flowchart LR
 - **Protocol-aware uploads and OCR**: Sends `purpose` before `file` for Files API document parsing, sends only `purpose` and `file` for OCR, strips leading keep-alive newlines transparently, and detects embedded HTTP 200 `{ "error": ... }` failures.
 - **Strict pre-flight validation**: Rejects unsafe URLs, path separators in upload `filename` and `file_id`, `data:` URI prefixes on Base64 inputs, oversized files, and TTS billed-character overflows before making network calls.
 - **Lazy API key handling and secret redaction**: Starts and responds to `tools/list` without `DEEPSEEK_API_KEY`, returns actionable `isError` hints when unset, and redacts echoed keys from error messages.
-- **Dual MCP transports**: Runs over `stdio` by default or as a stateless **Streamable HTTP** server (`--transport http` / `MCP_TRANSPORT=http`) with per-request client DeepSeek API key forwarding (no preset server key), built-in localhost DNS rebinding protection (`Host`/`Origin` validation), optional gateway Bearer token auth, structured console logging (`text` or `json` on `stderr` with secret redaction), and a `/health` probe endpoint.
+- **Dual MCP transports**: Runs over `stdio` by default or as a stateless **Streamable HTTP** server (`--transport http` / `MCP_TRANSPORT=http`) with per-request client DeepSeek API key forwarding (no preset server key), built-in localhost DNS rebinding protection (`Host`/`Origin` validation), optional gateway Bearer token auth, structured console logging (`text` or `json` on `stderr` with secret redaction), Prometheus metrics (`GET /metrics`), and a `/health` probe endpoint.
 - **Zero-dependency HTTP layer**: Uses Node.js 22+ built-in `fetch`, `node:http`, `FormData`, `Blob`, and `AbortSignal.timeout`.
 
 ## Prerequisites
@@ -187,17 +187,25 @@ Add to `opencode.json`:
 
 ## Running as a Service
 
-To run a standalone stateless **Streamable HTTP** MCP server instance (default endpoint `http://127.0.0.1:3000/mcp`, health check at `GET /health`):
+To run a standalone stateless **Streamable HTTP** MCP server instance (default endpoint `http://127.0.0.1:3000/mcp`, health check at `GET /health`, Prometheus metrics at `GET /metrics`):
 
 ```bash
 npx -y @tianeo/deepseek-tools-mcp --transport http --host 127.0.0.1 --port 3000 --path /mcp
 ```
 
-Console logs are written to `stderr` by default (`--log-level info --log-format text`, with `request_id` correlation and secret redaction). Pass `--log-format json` for structured NDJSON logs, `--log-level debug` to include `/health` probes and successful upstream DeepSeek API calls, or `--log-level silent` to disable HTTP console logs:
+Console logs are written to `stderr` by default (`--log-level info --log-format text`, with `request_id` correlation and secret redaction). Pass `--log-format json` for structured NDJSON logs, `--log-level debug` to include `/health` probes, `/metrics` scrapes, and successful upstream DeepSeek API calls, or `--log-level silent` to disable HTTP console logs:
 
 ```bash
 npx -y @tianeo/deepseek-tools-mcp --transport http --log-level info --log-format json
 ```
+
+Prometheus metrics (`text/plain; version=0.0.4; charset=utf-8`) are enabled by default on `GET /metrics` (customize with `--metrics-path <path>` or disable with `--no-metrics` / `MCP_HTTP_METRICS_ENABLED=false`). Exposed metrics cover:
+- **HTTP**: `deepseek_mcp_http_requests_total`, `deepseek_mcp_http_request_duration_seconds`, `deepseek_mcp_http_requests_in_flight`, and `deepseek_mcp_http_rejections_total` (with bounded route labels `mcp`, `health`, `metrics`, `unmatched`).
+- **MCP tools**: `deepseek_mcp_tool_calls_total`, `deepseek_mcp_tool_call_duration_seconds`, and `deepseek_mcp_tool_calls_in_flight`.
+- **DeepSeek upstream API**: `deepseek_mcp_upstream_requests_total` and `deepseek_mcp_upstream_request_duration_seconds` (normalized paths such as `/files/:file_id`).
+- **Build & Node.js runtime**: `deepseek_mcp_build_info`, `deepseek_mcp_process_uptime_seconds`, `deepseek_mcp_process_resident_memory_bytes`, `deepseek_mcp_process_heap_used_bytes`, `deepseek_mcp_process_heap_total_bytes`, `deepseek_mcp_process_cpu_user_seconds_total`, `deepseek_mcp_process_cpu_system_seconds_total`, and `deepseek_mcp_nodejs_eventloop_lag_seconds`.
+
+> Setting `MCP_HTTP_AUTH_TOKEN` protects only the MCP endpoint; `/metrics` remains directly scrapable unless `MCP_HTTP_METRICS_AUTH_TOKEN` is also configured (which enforces constant-time `Authorization: Bearer <token>` auth exclusively on the metrics endpoint).
 
 In HTTP mode, the server never uses any preset `DEEPSEEK_API_KEY`. Each client supplies its own official DeepSeek API key via `Authorization: Bearer <DEEPSEEK_API_KEY>` (or `X-DeepSeek-API-Key`):
 
@@ -462,6 +470,9 @@ All runtime settings are configured through environment variables.
 | `MCP_HTTP_MAX_BODY_BYTES` | No | `4194304` (4 MiB) | Maximum POST body size in bytes accepted by the Streamable HTTP endpoint (raise if sending large Base64 payloads). |
 | `MCP_HTTP_LOG_LEVEL` | No | `info` | HTTP mode console log level (`debug`, `info`, `warn`, `error`, or `silent`). Overridden by `--log-level`. |
 | `MCP_HTTP_LOG_FORMAT` | No | `text` | HTTP mode console log format (`text` or `json` NDJSON on `stderr`). Overridden by `--log-format`. |
+| `MCP_HTTP_METRICS_ENABLED` | No | `true` | Enable the Prometheus metrics endpoint (`true`/`false`/`1`/`0`). Overridden by `--metrics` or `--no-metrics`. |
+| `MCP_HTTP_METRICS_PATH` | No | `/metrics` | Pathname for the Prometheus metrics endpoint (must not collide with `MCP_HTTP_PATH` or `/health`). Overridden by `--metrics-path`. |
+| `MCP_HTTP_METRICS_AUTH_TOKEN` | No | — | Optional static Bearer token dedicated to protecting the Prometheus metrics endpoint. |
 
 Example overriding optional defaults in `mcpServers`:
 
@@ -521,7 +532,7 @@ MCP tool calls are single request/response invocations, so inference tools alway
 ## Security
 
 - **Actionable errors without blind retries**: Parses OpenAI-compatible `{ error: { message, type, code } }` responses, flags HTTP `408`, `429`, `500`, `503`, and `504` (plus transient OCR errors) as retryable, and gives clear hints for `400` (`Content Exists Risk`), `401`, `402`, `403`, `404`, and `413` without auto-retrying (avoiding duplicate billing or extra concurrency usage).
-- **Secret redaction**: `DEEPSEEK_API_KEY`, client-forwarded API keys, and `MCP_HTTP_AUTH_TOKEN` are never logged to `stdout` or `stderr`, and any echoed key inside upstream error messages is replaced with `[REDACTED]`.
+- **Secret redaction**: `DEEPSEEK_API_KEY`, client-forwarded API keys, `MCP_HTTP_AUTH_TOKEN`, and `MCP_HTTP_METRICS_AUTH_TOKEN` are never logged to `stdout` or `stderr`, and any echoed key inside upstream error messages is replaced with `[REDACTED]`.
 - **Streamable HTTP hardening**: Never uses preset server-side `DEEPSEEK_API_KEY` (forwards only the per-request client DeepSeek API key), binds to `127.0.0.1` by default, automatically enforces `Host` and `Origin` DNS rebinding checks on loopback interfaces, supports constant-time endpoint auth via `MCP_HTTP_AUTH_TOKEN`, and enforces request body size limits (`413`).
 - **Clean `stdio` transport**: Diagnostics are written exclusively to `stderr`; `stdout` is reserved strictly for MCP protocol frames.
 - **Input hygiene**: Rejects `data:` URI prefixes on Base64 inputs, URLs with embedded credentials, path separators in upload `filename` and `file_id` values, and oversized files before reading them into memory.

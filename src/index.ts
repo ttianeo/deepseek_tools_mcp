@@ -8,6 +8,8 @@ import {
   DEFAULT_HTTP_LOG_FORMAT,
   DEFAULT_HTTP_LOG_LEVEL,
   DEFAULT_HTTP_MAX_BODY_BYTES,
+  DEFAULT_HTTP_METRICS_ENABLED,
+  DEFAULT_HTTP_METRICS_PATH,
   DEFAULT_HTTP_PATH,
   DEFAULT_HTTP_PORT,
   isLoopbackHost,
@@ -32,19 +34,25 @@ Options:
   --path <path>             HTTP MCP endpoint path (default: ${DEFAULT_HTTP_PATH}, env: MCP_HTTP_PATH)
   --log-level <level>       HTTP console log level (debug|info|warn|error|silent; default: ${DEFAULT_HTTP_LOG_LEVEL}, env: MCP_HTTP_LOG_LEVEL)
   --log-format <format>     HTTP console log format (text|json; default: ${DEFAULT_HTTP_LOG_FORMAT}, env: MCP_HTTP_LOG_FORMAT)
+  --metrics                 Enable Prometheus metrics endpoint in HTTP mode (default: ${DEFAULT_HTTP_METRICS_ENABLED}, env: MCP_HTTP_METRICS_ENABLED)
+  --no-metrics              Disable Prometheus metrics endpoint in HTTP mode
+  --metrics-path <path>     HTTP Prometheus metrics path (default: ${DEFAULT_HTTP_METRICS_PATH}, env: MCP_HTTP_METRICS_PATH)
   -h, --help                Show this help message
 
 HTTP environment variables:
-  MCP_TRANSPORT             Transport mode ("stdio" or "http" / "streamable-http")
-  MCP_HTTP_HOST             Bind host (default: ${DEFAULT_HTTP_HOST})
-  MCP_HTTP_PORT             Bind port (default: ${DEFAULT_HTTP_PORT})
-  MCP_HTTP_PATH             Endpoint path (default: ${DEFAULT_HTTP_PATH})
-  MCP_HTTP_ALLOWED_HOSTS    Comma-separated allowed Host header hostnames
-  MCP_HTTP_ALLOWED_ORIGINS  Comma-separated allowed Origin header hostnames
-  MCP_HTTP_AUTH_TOKEN       Optional static Bearer token for MCP endpoint access
-  MCP_HTTP_MAX_BODY_BYTES   Max POST body size in bytes (default: ${DEFAULT_HTTP_MAX_BODY_BYTES})
-  MCP_HTTP_LOG_LEVEL        Console log level (debug|info|warn|error|silent; default: ${DEFAULT_HTTP_LOG_LEVEL})
-  MCP_HTTP_LOG_FORMAT       Console log format (text|json; default: ${DEFAULT_HTTP_LOG_FORMAT})
+  MCP_TRANSPORT                  Transport mode ("stdio" or "http" / "streamable-http")
+  MCP_HTTP_HOST                  Bind host (default: ${DEFAULT_HTTP_HOST})
+  MCP_HTTP_PORT                  Bind port (default: ${DEFAULT_HTTP_PORT})
+  MCP_HTTP_PATH                  Endpoint path (default: ${DEFAULT_HTTP_PATH})
+  MCP_HTTP_ALLOWED_HOSTS         Comma-separated allowed Host header hostnames
+  MCP_HTTP_ALLOWED_ORIGINS       Comma-separated allowed Origin header hostnames
+  MCP_HTTP_AUTH_TOKEN            Optional static Bearer token for MCP endpoint access
+  MCP_HTTP_MAX_BODY_BYTES        Max POST body size in bytes (default: ${DEFAULT_HTTP_MAX_BODY_BYTES})
+  MCP_HTTP_LOG_LEVEL             Console log level (debug|info|warn|error|silent; default: ${DEFAULT_HTTP_LOG_LEVEL})
+  MCP_HTTP_LOG_FORMAT            Console log format (text|json; default: ${DEFAULT_HTTP_LOG_FORMAT})
+  MCP_HTTP_METRICS_ENABLED       Enable Prometheus metrics endpoint ("true"|"false"|"1"|"0"; default: ${DEFAULT_HTTP_METRICS_ENABLED})
+  MCP_HTTP_METRICS_PATH          Prometheus metrics endpoint path (default: ${DEFAULT_HTTP_METRICS_PATH})
+  MCP_HTTP_METRICS_AUTH_TOKEN    Optional static Bearer token dedicated to the Prometheus metrics endpoint
 
 Note: In Streamable HTTP mode, DEEPSEEK_API_KEY is never used as a preset key.
 Clients must supply their DeepSeek API key per request via "Authorization: Bearer <key>"
@@ -71,7 +79,7 @@ async function main(): Promise<void> {
   }
 
   const httpConfig = loadHttpConfig(process.env, cli);
-  const secrets = [config.apiKey, httpConfig.authToken];
+  const secrets = [config.apiKey, httpConfig.authToken, httpConfig.metricsAuthToken];
   const logger = createConsoleLogger({
     level: httpConfig.logLevel,
     format: httpConfig.logFormat,
@@ -87,6 +95,7 @@ async function main(): Promise<void> {
     'server.start',
     {
       url: running.url,
+      ...(running.metricsUrl ? { metrics_url: running.metricsUrl } : {}),
       host: running.host,
       port: running.port,
       path: running.path,
@@ -150,7 +159,11 @@ async function main(): Promise<void> {
 
 void main().catch((error: unknown) => {
   const rawMessage = error instanceof Error ? error.message : String(error);
-  const message = redactSecrets(rawMessage, [process.env.DEEPSEEK_API_KEY, process.env.MCP_HTTP_AUTH_TOKEN]);
+  const message = redactSecrets(rawMessage, [
+    process.env.DEEPSEEK_API_KEY,
+    process.env.MCP_HTTP_AUTH_TOKEN,
+    process.env.MCP_HTTP_METRICS_AUTH_TOKEN,
+  ]);
   console.error(`Failed to start deepseek-tools-mcp: ${message}`);
   process.exit(1);
 });

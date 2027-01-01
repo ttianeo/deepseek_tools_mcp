@@ -21,6 +21,8 @@ export const DEFAULT_HTTP_PATH = '/mcp';
 export const DEFAULT_HTTP_MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB
 export const DEFAULT_HTTP_LOG_LEVEL: LogLevel = 'info';
 export const DEFAULT_HTTP_LOG_FORMAT: LogFormat = 'text';
+export const DEFAULT_HTTP_METRICS_ENABLED = true;
+export const DEFAULT_HTTP_METRICS_PATH = '/metrics';
 
 export const MAX_URL_LENGTH = 8_192;
 export const MAX_SEARCH_IMAGE_BYTES = 32 * 1024 * 1024; // 32 MiB
@@ -140,6 +142,9 @@ export interface HttpServerConfig {
   maxBodyBytes: number;
   logLevel: LogLevel;
   logFormat: LogFormat;
+  metricsEnabled: boolean;
+  metricsPath: string;
+  metricsAuthToken?: string;
 }
 
 export interface CliOptions {
@@ -149,6 +154,8 @@ export interface CliOptions {
   path?: string;
   logLevel?: LogLevel;
   logFormat?: LogFormat;
+  metricsEnabled?: boolean;
+  metricsPath?: string;
   help: boolean;
 }
 
@@ -171,6 +178,26 @@ function parseLogFormatValue(raw: string, source: string): LogFormat {
     return normalized;
   }
   throw new Error(`Invalid ${source}: expected "text" or "json", received "${raw}".`);
+}
+
+function parseBooleanEnv(
+  raw: string | undefined,
+  name: string,
+  fallback: boolean,
+): boolean {
+  if (raw === undefined || raw.trim() === '') {
+    return fallback;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === '0') {
+    return false;
+  }
+  throw new Error(
+    `Invalid environment variable ${name}: expected "true", "false", "1", or "0", received "${raw}".`,
+  );
 }
 
 function parseTransportValue(raw: string, source: string): TransportMode {
@@ -260,6 +287,14 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       options.transport = 'stdio';
       continue;
     }
+    if (arg === '--metrics') {
+      options.metricsEnabled = true;
+      continue;
+    }
+    if (arg === '--no-metrics') {
+      options.metricsEnabled = false;
+      continue;
+    }
 
     const eqIndex = arg.indexOf('=');
     const flag = eqIndex >= 0 ? arg.slice(0, eqIndex) : arg;
@@ -303,6 +338,12 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       case '--log-format': {
         const [value, nextIndex] = readFlagValue(i, '--log-format', inlineValue);
         options.logFormat = parseLogFormatValue(value, '--log-format');
+        i = nextIndex;
+        break;
+      }
+      case '--metrics-path': {
+        const [value, nextIndex] = readFlagValue(i, '--metrics-path', inlineValue);
+        options.metricsPath = normalizeHttpPathValue(value, '--metrics-path');
         i = nextIndex;
         break;
       }
@@ -354,6 +395,32 @@ export function loadHttpConfig(
     (env.MCP_HTTP_LOG_FORMAT !== undefined && env.MCP_HTTP_LOG_FORMAT.trim() !== ''
       ? parseLogFormatValue(env.MCP_HTTP_LOG_FORMAT, 'environment variable MCP_HTTP_LOG_FORMAT')
       : DEFAULT_HTTP_LOG_FORMAT);
+  const metricsEnabled =
+    cli.metricsEnabled ??
+    parseBooleanEnv(
+      env.MCP_HTTP_METRICS_ENABLED,
+      'MCP_HTTP_METRICS_ENABLED',
+      DEFAULT_HTTP_METRICS_ENABLED,
+    );
+  const metricsPath =
+    cli.metricsPath ??
+    (env.MCP_HTTP_METRICS_PATH !== undefined && env.MCP_HTTP_METRICS_PATH.trim() !== ''
+      ? normalizeHttpPathValue(env.MCP_HTTP_METRICS_PATH, 'environment variable MCP_HTTP_METRICS_PATH')
+      : DEFAULT_HTTP_METRICS_PATH);
+  const metricsAuthToken = env.MCP_HTTP_METRICS_AUTH_TOKEN?.trim();
+
+  if (metricsEnabled) {
+    if (metricsPath === pathValue) {
+      throw new Error(
+        `Invalid HTTP metrics configuration: metrics path "${metricsPath}" must not collide with MCP path "${pathValue}".`,
+      );
+    }
+    if (metricsPath === '/health') {
+      throw new Error(
+        `Invalid HTTP metrics configuration: metrics path "${metricsPath}" must not collide with health endpoint "/health".`,
+      );
+    }
+  }
 
   return {
     host,
@@ -370,5 +437,8 @@ export function loadHttpConfig(
     ),
     logLevel,
     logFormat,
+    metricsEnabled,
+    metricsPath,
+    metricsAuthToken: metricsAuthToken && metricsAuthToken.length > 0 ? metricsAuthToken : undefined,
   };
 }

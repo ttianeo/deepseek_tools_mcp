@@ -33,6 +33,7 @@ export interface ToolCallEvent {
 export interface CreateServerOptions {
   config?: DeepSeekConfig;
   client?: DeepSeekClient;
+  onToolCallStart?: (toolName: string) => void;
   onToolCall?: (event: ToolCallEvent) => void;
 }
 
@@ -70,6 +71,17 @@ function extractToolErrorMessage(result: unknown): string | undefined {
   return undefined;
 }
 
+function emitToolCallStartSafely(
+  onToolCallStart: (toolName: string) => void,
+  toolName: string,
+): void {
+  try {
+    onToolCallStart(toolName);
+  } catch {
+    // Never allow observability observers to break tool execution.
+  }
+}
+
 function emitToolCallSafely(
   onToolCall: (event: ToolCallEvent) => void,
   event: ToolCallEvent,
@@ -90,40 +102,49 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     version: SERVER_VERSION,
   });
 
+  const onToolCallStart = options.onToolCallStart;
   const onToolCall = options.onToolCall;
+  const shouldWrapTools = onToolCallStart !== undefined || onToolCall !== undefined;
   const originalRegisterTool = server.registerTool.bind(server);
 
-  if (onToolCall) {
+  if (shouldWrapTools) {
     const wrappedRegisterTool = (name: string, toolConfig: unknown, cb: unknown): unknown => {
       if (typeof cb !== 'function') {
         return (originalRegisterTool as (...args: unknown[]) => unknown)(name, toolConfig, cb);
       }
       const wrappedCb = async (...cbArgs: unknown[]): Promise<unknown> => {
+        if (onToolCallStart) {
+          emitToolCallStartSafely(onToolCallStart, name);
+        }
         const startedAt = performance.now();
+        let outcome: 'ok' | 'error' = 'ok';
+        let errorMessage: string | undefined;
         try {
           const result = await (cb as (...args: unknown[]) => unknown)(...cbArgs);
-          const durationMs = performance.now() - startedAt;
           const isError =
             typeof result === 'object' &&
             result !== null &&
             (result as { isError?: unknown }).isError === true;
-          emitToolCallSafely(onToolCall, {
-            toolName: name,
-            durationMs,
-            outcome: isError ? 'error' : 'ok',
-            ...(isError ? { errorMessage: extractToolErrorMessage(result) } : {}),
-          });
+          if (isError) {
+            outcome = 'error';
+            errorMessage = extractToolErrorMessage(result);
+          }
           return result;
         } catch (error) {
-          const durationMs = performance.now() - startedAt;
+          outcome = 'error';
           const rawMessage = error instanceof Error ? error.message : String(error);
-          emitToolCallSafely(onToolCall, {
-            toolName: name,
-            durationMs,
-            outcome: 'error',
-            errorMessage: truncateErrorSummary(rawMessage),
-          });
+          errorMessage = truncateErrorSummary(rawMessage);
           throw error;
+        } finally {
+          if (onToolCall) {
+            const durationMs = performance.now() - startedAt;
+            emitToolCallSafely(onToolCall, {
+              toolName: name,
+              durationMs,
+              outcome,
+              ...(errorMessage !== undefined ? { errorMessage } : {}),
+            });
+          }
         }
       };
       return (originalRegisterTool as (...args: unknown[]) => unknown)(name, toolConfig, wrappedCb);
@@ -149,7 +170,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     registerTtsTool(server, client);
     registerAsrTool(server, client);
   } finally {
-    if (onToolCall) {
+    if (shouldWrapTools) {
       server.registerTool = originalRegisterTool;
     }
   }

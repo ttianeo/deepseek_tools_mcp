@@ -9,6 +9,8 @@ import {
   DEFAULT_HTTP_LOG_FORMAT,
   DEFAULT_HTTP_LOG_LEVEL,
   DEFAULT_HTTP_MAX_BODY_BYTES,
+  DEFAULT_HTTP_METRICS_ENABLED,
+  DEFAULT_HTTP_METRICS_PATH,
   DEFAULT_HTTP_PATH,
   DEFAULT_HTTP_PORT,
   isLoopbackHost,
@@ -19,6 +21,7 @@ import {
 } from '../src/config.js';
 import { extractClientApiKey, startHttpServer } from '../src/http.js';
 import { createConsoleLogger } from '../src/logger.js';
+import { PROMETHEUS_CONTENT_TYPE } from '../src/metrics.js';
 
 const DIST_ENTRY = path.resolve(import.meta.dirname, '..', 'dist', 'index.js');
 
@@ -94,6 +97,9 @@ describe('transport and HTTP config parsing', () => {
         '--log-level',
         'DEBUG',
         '--log-format=json',
+        '--no-metrics',
+        '--metrics-path',
+        'prom/metrics/',
       ]),
     ).toEqual({
       help: false,
@@ -103,11 +109,17 @@ describe('transport and HTTP config parsing', () => {
       path: '/api/mcp',
       logLevel: 'debug',
       logFormat: 'json',
+      metricsEnabled: false,
+      metricsPath: '/prom/metrics',
     });
-    expect(parseCliArgs(['--log-level=silent', '--log-format', 'text'])).toEqual({
+    expect(
+      parseCliArgs(['--log-level=silent', '--log-format', 'text', '--metrics', '--metrics-path=/telemetry']),
+    ).toEqual({
       help: false,
       logLevel: 'silent',
       logFormat: 'text',
+      metricsEnabled: true,
+      metricsPath: '/telemetry',
     });
   });
 
@@ -122,6 +134,8 @@ describe('transport and HTTP config parsing', () => {
     expect(() => parseCliArgs(['--log-level', 'verbose'])).toThrow(/Invalid --log-level/);
     expect(() => parseCliArgs(['--log-format'])).toThrow(/Missing value for --log-format/);
     expect(() => parseCliArgs(['--log-format', 'yaml'])).toThrow(/Invalid --log-format/);
+    expect(() => parseCliArgs(['--metrics-path'])).toThrow(/Missing value for --metrics-path/);
+    expect(() => parseCliArgs(['--metrics-path', '/metrics?a=1'])).toThrow(/Invalid --metrics-path/);
   });
 
   it('loads transport and HTTP defaults from env with CLI overrides', () => {
@@ -140,6 +154,9 @@ describe('transport and HTTP config parsing', () => {
       maxBodyBytes: DEFAULT_HTTP_MAX_BODY_BYTES,
       logLevel: DEFAULT_HTTP_LOG_LEVEL,
       logFormat: DEFAULT_HTTP_LOG_FORMAT,
+      metricsEnabled: DEFAULT_HTTP_METRICS_ENABLED,
+      metricsPath: DEFAULT_HTTP_METRICS_PATH,
+      metricsAuthToken: undefined,
     });
 
     const configured = loadHttpConfig(
@@ -153,8 +170,11 @@ describe('transport and HTTP config parsing', () => {
         MCP_HTTP_MAX_BODY_BYTES: '16777216',
         MCP_HTTP_LOG_LEVEL: 'warn',
         MCP_HTTP_LOG_FORMAT: 'json',
+        MCP_HTTP_METRICS_ENABLED: '0',
+        MCP_HTTP_METRICS_PATH: '/internal/metrics/',
+        MCP_HTTP_METRICS_AUTH_TOKEN: '  scrape-secret  ',
       },
-      { port: 9001, logLevel: 'debug' },
+      { port: 9001, logLevel: 'debug', metricsEnabled: true },
     );
 
     expect(configured).toEqual({
@@ -167,10 +187,39 @@ describe('transport and HTTP config parsing', () => {
       maxBodyBytes: 16_777_216,
       logLevel: 'debug',
       logFormat: 'json',
+      metricsEnabled: true,
+      metricsPath: '/internal/metrics',
+      metricsAuthToken: 'scrape-secret',
     });
 
+    expect(loadHttpConfig({ MCP_HTTP_METRICS_ENABLED: 'false' }).metricsEnabled).toBe(false);
+    expect(loadHttpConfig({ MCP_HTTP_METRICS_ENABLED: '1' }).metricsEnabled).toBe(true);
     expect(() => loadHttpConfig({ MCP_HTTP_LOG_LEVEL: 'trace' })).toThrow(/MCP_HTTP_LOG_LEVEL/);
     expect(() => loadHttpConfig({ MCP_HTTP_LOG_FORMAT: 'xml' })).toThrow(/MCP_HTTP_LOG_FORMAT/);
+    expect(() => loadHttpConfig({ MCP_HTTP_METRICS_ENABLED: 'yes' })).toThrow(/MCP_HTTP_METRICS_ENABLED/);
+
+    // Route collision validation when metrics are enabled
+    expect(() =>
+      loadHttpConfig({ MCP_HTTP_PATH: '/mcp', MCP_HTTP_METRICS_PATH: '/mcp' }),
+    ).toThrow(/must not collide with MCP path/);
+    expect(() =>
+      loadHttpConfig({ MCP_HTTP_METRICS_PATH: '/health' }),
+    ).toThrow(/must not collide with health endpoint/);
+
+    // Collisions are ignored when metrics are disabled
+    expect(
+      loadHttpConfig({
+        MCP_HTTP_METRICS_ENABLED: 'false',
+        MCP_HTTP_PATH: '/mcp',
+        MCP_HTTP_METRICS_PATH: '/mcp',
+      }).metricsEnabled,
+    ).toBe(false);
+    expect(
+      loadHttpConfig({
+        MCP_HTTP_METRICS_ENABLED: 'false',
+        MCP_HTTP_METRICS_PATH: '/health',
+      }).metricsEnabled,
+    ).toBe(false);
   });
 
   it('detects loopback hosts accurately', () => {
@@ -579,6 +628,12 @@ describe('Streamable HTTP server integration', () => {
     expect(helpOutput.stdout).toContain('--log-format');
     expect(helpOutput.stdout).toContain('MCP_HTTP_LOG_LEVEL');
     expect(helpOutput.stdout).toContain('MCP_HTTP_LOG_FORMAT');
+    expect(helpOutput.stdout).toContain('--metrics');
+    expect(helpOutput.stdout).toContain('--no-metrics');
+    expect(helpOutput.stdout).toContain('--metrics-path');
+    expect(helpOutput.stdout).toContain('MCP_HTTP_METRICS_ENABLED');
+    expect(helpOutput.stdout).toContain('MCP_HTTP_METRICS_PATH');
+    expect(helpOutput.stdout).toContain('MCP_HTTP_METRICS_AUTH_TOKEN');
     expect(helpOutput.stdout).toContain('X-DeepSeek-API-Key');
 
     // Start real CLI process in HTTP mode on ephemeral port
@@ -1018,6 +1073,460 @@ describe('Streamable HTTP server integration', () => {
       silentChild.kill();
       await new Promise<void>((resolve) => {
         silentChild.once('exit', () => resolve());
+        setTimeout(resolve, 1_000);
+      });
+    }
+  });
+
+  it('exposes Prometheus /metrics, tracks HTTP/tool/upstream/rejection metrics, and enforces auth & disable options', async () => {
+    let releaseSlowTool: (() => void) | undefined;
+    let slowToolStartedResolve: (() => void) | undefined;
+    const slowToolStarted = new Promise<void>((resolve) => {
+      slowToolStartedResolve = resolve;
+    });
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+      const urlStr = typeof input === 'string' ? input : input.toString();
+
+      if (auth === 'Bearer sk-timeout-key') {
+        const err = new Error('The operation timed out');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      if (auth === 'Bearer sk-bad-key') {
+        return new Response(
+          JSON.stringify({ error: { message: 'Authentication failed', code: 'invalid_api_key' } }),
+          { status: 401, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (urlStr.includes('/files/file-api-42')) {
+        return new Response(
+          JSON.stringify({
+            id: 'file-api-42',
+            object: 'file',
+            bytes: 64,
+            created_at: 1_700_000_000,
+            filename: 'notes.txt',
+            purpose: 'user_data',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (urlStr.includes('/user/balance')) {
+        slowToolStartedResolve?.();
+        await new Promise<void>((resolve) => {
+          releaseSlowTool = resolve;
+        });
+        return new Response(
+          JSON.stringify({
+            is_available: true,
+            balance_infos: [
+              { currency: 'USD', total_balance: '10.00', granted_balance: '0.00', topped_up_balance: '10.00' },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ object: 'list', data: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    // 1. MCP_HTTP_AUTH_TOKEN set, MCP_HTTP_METRICS_AUTH_TOKEN unset -> /metrics stays unauthenticated
+    const gatewayToken = 'gw-mcp-only-token';
+    const infoLogs: string[] = [];
+    const infoLogger = createConsoleLogger({
+      level: 'info',
+      format: 'json',
+      stream: {
+        write(chunk: string) {
+          infoLogs.push(chunk);
+          return true;
+        },
+      },
+      secrets: [gatewayToken],
+    });
+
+    const running = await startHttpServer({
+      config: loadConfig({}),
+      fetchImpl: fetchMock,
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_PORT: '0',
+        MCP_HTTP_AUTH_TOKEN: gatewayToken,
+        MCP_HTTP_LOG_LEVEL: 'info',
+        MCP_HTTP_LOG_FORMAT: 'json',
+      }),
+      logger: infoLogger,
+    });
+
+    try {
+      expect(running.metrics).toBeDefined();
+      expect(running.metricsUrl).toBe(`http://127.0.0.1:${running.port}/metrics`);
+
+      // GET /health, HEAD /health, POST /health (405)
+      expect((await fetch(`http://127.0.0.1:${running.port}/health`)).status).toBe(200);
+      expect((await fetch(`http://127.0.0.1:${running.port}/health`, { method: 'HEAD' })).status).toBe(200);
+      expect((await fetch(`http://127.0.0.1:${running.port}/health`, { method: 'POST' })).status).toBe(405);
+
+      // HEAD /metrics and POST /metrics (405)
+      const headMetrics = await fetch(running.metricsUrl!, { method: 'HEAD' });
+      expect(headMetrics.status).toBe(200);
+      expect(headMetrics.headers.get('content-type')).toBe(PROMETHEUS_CONTENT_TYPE);
+      expect(headMetrics.headers.get('cache-control')).toBe('no-store');
+      expect(await headMetrics.text()).toBe('');
+
+      const postMetrics = await fetch(running.metricsUrl!, { method: 'POST' });
+      expect(postMetrics.status).toBe(405);
+      expect(postMetrics.headers.get('allow')).toBe('GET, HEAD');
+
+      // Unknown path -> 404 (normalized to route="unmatched")
+      expect((await fetch(`http://127.0.0.1:${running.port}/random-card-12345`)).status).toBe(404);
+
+      // Host & Origin rejections on /metrics
+      const badHostMetrics = await rawHttpRequest({
+        port: running.port,
+        method: 'GET',
+        path: '/metrics',
+        headers: { Host: 'evil.example:3000' },
+      });
+      expect(badHostMetrics.status).toBe(403);
+
+      const badOriginMetrics = await rawHttpRequest({
+        port: running.port,
+        method: 'GET',
+        path: '/metrics',
+        headers: { Host: `127.0.0.1:${running.port}`, Origin: 'https://evil.example' },
+      });
+      expect(badOriginMetrics.status).toBe(403);
+
+      // Unauthorized /mcp -> 401
+      const unauthMcp = await fetch(running.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      expect(unauthMcp.status).toBe(401);
+
+      // Valid MCP requests: tools/list, successful retrieve_file (/files/:file_id), 401 error, timeout error
+      const mcpPost = (id: number, method: string, params: Record<string, unknown>, apiKey?: string) =>
+        fetch(running.url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+            'mcp-protocol-version': '2025-06-18',
+            authorization: `Bearer ${gatewayToken}`,
+            ...(apiKey ? { 'x-deepseek-api-key': apiKey } : {}),
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+        });
+
+      const listRes = await mcpPost(1, 'tools/list', {});
+      expect(listRes.status).toBe(200);
+      await listRes.text();
+
+      const okToolRes = await mcpPost(
+        2,
+        'tools/call',
+        { name: 'deepseek_retrieve_file', arguments: { file_id: 'file-api-42' } },
+        'sk-valid-key',
+      );
+      expect(okToolRes.status).toBe(200);
+      await okToolRes.text();
+
+      const errToolRes = await mcpPost(
+        3,
+        'tools/call',
+        { name: 'deepseek_list_models', arguments: {} },
+        'sk-bad-key',
+      );
+      expect(errToolRes.status).toBe(200);
+      await errToolRes.text();
+
+      const timeoutToolRes = await mcpPost(
+        4,
+        'tools/call',
+        { name: 'deepseek_list_models', arguments: {} },
+        'sk-timeout-key',
+      );
+      expect(timeoutToolRes.status).toBe(200);
+      await timeoutToolRes.text();
+
+      // Verify in-flight tool gauge increments during active call and decrements in finally
+      const slowCallPromise = mcpPost(
+        5,
+        'tools/call',
+        { name: 'deepseek_get_user_balance', arguments: {} },
+        'sk-valid-key',
+      );
+      await slowToolStarted;
+      const inFlightScrape = await (await fetch(running.metricsUrl!)).text();
+      expect(inFlightScrape).toContain('deepseek_mcp_tool_calls_in_flight{tool="deepseek_get_user_balance"} 1');
+      releaseSlowTool?.();
+      const slowRes = await slowCallPromise;
+      expect(slowRes.status).toBe(200);
+      await slowRes.text();
+
+      // Scrape GET /metrics without Authorization (must succeed despite MCP_HTTP_AUTH_TOKEN)
+      const metricsRes = await fetch(running.metricsUrl!);
+      expect(metricsRes.status).toBe(200);
+      expect(metricsRes.headers.get('content-type')).toBe(PROMETHEUS_CONTENT_TYPE);
+      expect(metricsRes.headers.get('cache-control')).toBe('no-store');
+      const body = await metricsRes.text();
+
+      // HTTP counters & histograms (no cardinality leak from /random-card-12345)
+      expect(body).not.toContain('random-card-12345');
+      expect(body).toContain('deepseek_mcp_http_requests_total{method="GET",route="health",status="200"} 1');
+      expect(body).toContain('deepseek_mcp_http_requests_total{method="HEAD",route="health",status="200"} 1');
+      expect(body).toContain('deepseek_mcp_http_requests_total{method="GET",route="unmatched",status="404"} 1');
+      expect(body).toContain('deepseek_mcp_http_requests_total{method="POST",route="mcp",status="401"} 1');
+      expect(body).toContain('deepseek_mcp_http_requests_total{method="POST",route="mcp",status="200"} 5');
+      expect(body).toContain('deepseek_mcp_http_request_duration_seconds_count{method="POST",route="mcp"} 6');
+
+      // Rejection counters
+      expect(body).toContain('deepseek_mcp_http_rejections_total{reason="host"} 1');
+      expect(body).toContain('deepseek_mcp_http_rejections_total{reason="origin"} 1');
+      expect(body).toContain('deepseek_mcp_http_rejections_total{reason="auth"} 1');
+      expect(body).toContain('deepseek_mcp_http_rejections_total{reason="not_found"} 1');
+      expect(body).toContain('deepseek_mcp_http_rejections_total{reason="method_not_allowed"} 2');
+
+      // Tool counters, histograms, and in-flight reset
+      expect(body).toContain('deepseek_mcp_tool_calls_total{tool="deepseek_retrieve_file",outcome="ok"} 1');
+      expect(body).toContain('deepseek_mcp_tool_calls_total{tool="deepseek_get_user_balance",outcome="ok"} 1');
+      expect(body).toContain('deepseek_mcp_tool_calls_total{tool="deepseek_list_models",outcome="error"} 2');
+      expect(body).toContain('deepseek_mcp_tool_call_duration_seconds_count{tool="deepseek_list_models"} 2');
+      expect(body).toContain('deepseek_mcp_tool_calls_in_flight{tool="deepseek_get_user_balance"} 0');
+
+      // Upstream DeepSeek counters (normalized /files/:file_id, 401 http_error, and timeout with status="none")
+      expect(body).not.toContain('file-api-42');
+      expect(body).toContain(
+        'deepseek_mcp_upstream_requests_total{method="GET",endpoint="/files/:file_id",status="200",outcome="ok"} 1',
+      );
+      expect(body).toContain(
+        'deepseek_mcp_upstream_requests_total{method="GET",endpoint="/models",status="401",outcome="http_error"} 1',
+      );
+      expect(body).toContain(
+        'deepseek_mcp_upstream_requests_total{method="GET",endpoint="/models",status="none",outcome="timeout"} 1',
+      );
+      expect(body).toContain(
+        'deepseek_mcp_upstream_request_duration_seconds_count{method="GET",endpoint="/models"} 2',
+      );
+
+      // Build info & process metrics
+      expect(body).toContain('deepseek_mcp_build_info{');
+      expect(body).toContain('deepseek_mcp_process_uptime_seconds ');
+      expect(body).toContain('deepseek_mcp_process_resident_memory_bytes ');
+      expect(body).toContain('deepseek_mcp_nodejs_eventloop_lag_seconds ');
+
+      // /metrics 200 scrapes are debug-only and do not appear in info logs
+      const infoRecords = infoLogs.map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(infoRecords.some((r) => r.event === 'http.request' && r.path === '/metrics')).toBe(false);
+    } finally {
+      await running.close();
+    }
+
+    // 2. Dedicated MCP_HTTP_METRICS_AUTH_TOKEN + custom metrics path + log redaction
+    const metricsToken = 'prom-dedicated-scrape-token';
+    const debugLogs: string[] = [];
+    const debugLogger = createConsoleLogger({
+      level: 'debug',
+      format: 'json',
+      stream: {
+        write(chunk: string) {
+          debugLogs.push(chunk);
+          return true;
+        },
+      },
+    });
+
+    const protectedRunning = await startHttpServer({
+      config: loadConfig({}),
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_PORT: '0',
+        MCP_HTTP_AUTH_TOKEN: gatewayToken,
+        MCP_HTTP_METRICS_PATH: '/prom',
+        MCP_HTTP_METRICS_AUTH_TOKEN: metricsToken,
+        MCP_HTTP_LOG_LEVEL: 'debug',
+        MCP_HTTP_LOG_FORMAT: 'json',
+      }),
+      logger: debugLogger,
+    });
+
+    try {
+      expect(protectedRunning.metricsUrl).toBe(`http://127.0.0.1:${protectedRunning.port}/prom`);
+
+      // Default /metrics returns 404 when custom path is configured
+      expect((await fetch(`http://127.0.0.1:${protectedRunning.port}/metrics`)).status).toBe(404);
+
+      // Missing token -> 401 + WWW-Authenticate: Bearer
+      const noToken = await fetch(protectedRunning.metricsUrl!);
+      expect(noToken.status).toBe(401);
+      expect(noToken.headers.get('www-authenticate')).toBe('Bearer');
+
+      // MCP gateway token is rejected for metrics endpoint -> 401
+      const wrongToken = await fetch(protectedRunning.metricsUrl!, {
+        headers: { Authorization: `Bearer ${gatewayToken}` },
+      });
+      expect(wrongToken.status).toBe(401);
+
+      // Valid dedicated metrics token -> 200 with metrics_auth rejection count == 2
+      const okScrape = await fetch(protectedRunning.metricsUrl!, {
+        headers: { Authorization: `Bearer ${metricsToken}` },
+      });
+      expect(okScrape.status).toBe(200);
+      const protectedBody = await okScrape.text();
+      expect(protectedBody).toContain('deepseek_mcp_http_rejections_total{reason="metrics_auth"} 2');
+
+      // Debug logs record /prom scrape and never leak metricsAuthToken or gatewayToken
+      const rawDebugLogs = debugLogs.join('');
+      expect(rawDebugLogs).not.toContain(metricsToken);
+      expect(rawDebugLogs).not.toContain(gatewayToken);
+      const parsedDebug = debugLogs.map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(parsedDebug).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            level: 'warn',
+            event: 'http.request.rejected',
+            reason: 'metrics_auth',
+            status: 401,
+            path: '/prom',
+          }),
+          expect.objectContaining({
+            level: 'debug',
+            event: 'http.request',
+            path: '/prom',
+            status: 200,
+          }),
+        ]),
+      );
+    } finally {
+      await protectedRunning.close();
+    }
+
+    // 3. Disabled metrics (MCP_HTTP_METRICS_ENABLED=false) -> 404 on /metrics
+    const disabledRunning = await startHttpServer({
+      config: loadConfig({}),
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_PORT: '0',
+        MCP_HTTP_METRICS_ENABLED: 'false',
+      }),
+    });
+
+    try {
+      expect(disabledRunning.metrics).toBeUndefined();
+      expect(disabledRunning.metricsUrl).toBeUndefined();
+      const res = await fetch(`http://127.0.0.1:${disabledRunning.port}/metrics`);
+      expect(res.status).toBe(404);
+    } finally {
+      await disabledRunning.close();
+    }
+  });
+
+  it('supports CLI --no-metrics and logs metrics_url when enabled', async () => {
+    // 1. Default enabled via CLI logs metrics_url and serves /metrics
+    const enabledChild = spawn(
+      process.execPath,
+      [DIST_ENTRY, '--http', '--port', '0', '--log-format', 'json'],
+      {
+        env: { PATH: process.env.PATH ?? '' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+
+    try {
+      const startRecord = await new Promise<Record<string, unknown>>((resolve, reject) => {
+        let stderr = '';
+        const timeout = setTimeout(() => {
+          reject(new Error(`Timed out waiting for CLI startup. stderr: ${stderr}`));
+        }, 10_000);
+        enabledChild.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8');
+          for (const line of stderr.split('\n').filter((l) => l.trim().length > 0)) {
+            try {
+              const parsed = JSON.parse(line) as Record<string, unknown>;
+              if (parsed.event === 'server.start') {
+                clearTimeout(timeout);
+                resolve(parsed);
+                return;
+              }
+            } catch {
+              // Wait for full JSON line
+            }
+          }
+        });
+        enabledChild.once('error', (err) => {
+          clearTimeout(timeout);
+          reject(err);
+        });
+        enabledChild.once('exit', (code) => {
+          clearTimeout(timeout);
+          reject(new Error(`CLI exited early with code ${code}. stderr: ${stderr}`));
+        });
+      });
+
+      expect(typeof startRecord.metrics_url).toBe('string');
+      const metricsRes = await fetch(String(startRecord.metrics_url));
+      expect(metricsRes.status).toBe(200);
+      expect(metricsRes.headers.get('content-type')).toBe(PROMETHEUS_CONTENT_TYPE);
+      expect(await metricsRes.text()).toContain('deepseek_mcp_build_info');
+    } finally {
+      enabledChild.kill();
+      await new Promise<void>((resolve) => {
+        enabledChild.once('exit', () => resolve());
+        setTimeout(resolve, 1_000);
+      });
+    }
+
+    // 2. CLI --no-metrics omits metrics_url and returns 404 on /metrics
+    const disabledChild = spawn(
+      process.execPath,
+      [DIST_ENTRY, '--http', '--port', '0', '--no-metrics', '--log-format', 'json'],
+      {
+        env: { PATH: process.env.PATH ?? '' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+
+    try {
+      const startRecord = await new Promise<Record<string, unknown>>((resolve, reject) => {
+        let stderr = '';
+        const timeout = setTimeout(() => {
+          reject(new Error(`Timed out waiting for --no-metrics startup. stderr: ${stderr}`));
+        }, 10_000);
+        disabledChild.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8');
+          for (const line of stderr.split('\n').filter((l) => l.trim().length > 0)) {
+            try {
+              const parsed = JSON.parse(line) as Record<string, unknown>;
+              if (parsed.event === 'server.start') {
+                clearTimeout(timeout);
+                resolve(parsed);
+                return;
+              }
+            } catch {
+              // Wait for full JSON line
+            }
+          }
+        });
+        disabledChild.once('error', (err) => {
+          clearTimeout(timeout);
+          reject(err);
+        });
+        disabledChild.once('exit', (code) => {
+          clearTimeout(timeout);
+          reject(new Error(`--no-metrics CLI exited early with code ${code}. stderr: ${stderr}`));
+        });
+      });
+
+      expect(startRecord.metrics_url).toBeUndefined();
+      const metricsRes = await fetch(new URL('/metrics', String(startRecord.url)));
+      expect(metricsRes.status).toBe(404);
+    } finally {
+      disabledChild.kill();
+      await new Promise<void>((resolve) => {
+        disabledChild.once('exit', () => resolve());
         setTimeout(resolve, 1_000);
       });
     }
