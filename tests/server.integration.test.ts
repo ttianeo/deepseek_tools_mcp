@@ -1,11 +1,17 @@
 import { Client } from '@modelcontextprotocol/client';
 import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { EXPECTED_BUILTIN_SKILL_NAMES } from '../src/skills.js';
 
 const DIST_ENTRY = path.resolve(import.meta.dirname, '..', 'dist', 'index.js');
+const PACKAGE_VERSION = (
+  JSON.parse(readFileSync(path.resolve(import.meta.dirname, '..', 'package.json'), 'utf8')) as {
+    version: string;
+  }
+).version;
 
 describe('stdio server integration', () => {
   it('performs MCP handshake, exposes all 15 tools with schemas, and handles missing API key cleanly', async () => {
@@ -22,6 +28,8 @@ describe('stdio server integration', () => {
     await client.connect(transport);
 
     try {
+      expect(client.getServerVersion()?.version).toBe(PACKAGE_VERSION);
+
       const { tools } = await client.listTools();
       expect(tools.map((t) => t.name).sort()).toEqual([
         'deepseek_asr',

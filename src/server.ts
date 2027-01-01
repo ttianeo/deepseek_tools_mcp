@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/server';
 import type { SkillsExtension } from '@modelcontextprotocol/server/ext/skills';
 import { DeepSeekClient } from './client.js';
@@ -21,8 +24,16 @@ import { registerRetrieveFileTool } from './tools/retrieve-file.js';
 import { registerSearchTool } from './tools/search.js';
 import { registerTtsTool } from './tools/tts.js';
 
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PACKAGE_JSON = JSON.parse(
+  readFileSync(path.resolve(MODULE_DIR, '..', 'package.json'), 'utf8'),
+) as { version?: unknown };
+
 export const SERVER_NAME = 'deepseek-tools-mcp';
-export const SERVER_VERSION = '0.1.0';
+export const SERVER_VERSION =
+  typeof PACKAGE_JSON.version === 'string' && PACKAGE_JSON.version.length > 0
+    ? PACKAGE_JSON.version
+    : '0.0.0';
 
 export interface ToolCallEvent {
   toolName: string;
