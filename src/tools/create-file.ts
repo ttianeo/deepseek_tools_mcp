@@ -76,14 +76,50 @@ export const createFileInputSchema = z
     }
   });
 
-export function registerCreateFileTool(server: McpServer, client: DeepSeekClient): void {
+export const createFileRemoteInputSchema = z.strictObject({
+  purpose: filePurposeSchema.describe(
+    'File purpose: "user_data" (images JPEG/PNG/GIF/WebP up to 64 MiB; plain text, spreadsheets XLSX/XLS, and ebooks EPUB/MOBI up to 32 MiB), "text_recognition" (PDF/Word/PowerPoint/images up to 100 MiB, text-only parsing), or "rich_layout_recognition" (same formats up to 100 MiB, text and figures).',
+  ),
+  file_base64: z
+    .string()
+    .min(1)
+    .describe('Pure standard Base64 file contents without a "data:" prefix. Local file_path is disabled in HTTP mode.'),
+  filename: z
+    .string()
+    .min(1)
+    .describe('Bare filename (no path separators, max 512 UTF-8 bytes).'),
+  expires_after_seconds: z
+    .number()
+    .int()
+    .min(3_600)
+    .max(2_592_000)
+    .optional()
+    .describe(
+      'Optional file lifetime in seconds (3,600 to 2,592,000; 1 hour to 30 days). Automatically sends expires_after[anchor]=created_at. Omit to keep the file permanently.',
+    ),
+});
+
+export interface RegisterCreateFileToolOptions {
+  allowLocalFiles?: boolean;
+}
+
+export function registerCreateFileTool(
+  server: McpServer,
+  client: DeepSeekClient,
+  options: RegisterCreateFileToolOptions = {},
+): void {
+  const allowLocalFiles = options.allowLocalFiles ?? true;
+  const inputSchema = allowLocalFiles ? createFileInputSchema : createFileRemoteInputSchema;
+  const description = allowLocalFiles
+    ? 'Upload an image or document to the DeepSeek Files API (POST /files) and receive a file_id (e.g., file-api-...) for reuse in chat requests. Always sends purpose before file as required for documents. Limits: 64 MiB for images, 100 MiB for PDF/Word/PowerPoint documents, 32 MiB for plain text/spreadsheets/ebooks; filename max 512 bytes; account quotas of 25 GiB and 10,000 files. Note: for document parsing purposes, disconnecting does not cancel server-side parsing and stored files are still billed if parsing completes.'
+    : 'Upload an image or document to the DeepSeek Files API (POST /files) and receive a file_id (e.g., file-api-...) for reuse in chat requests. Accepts pure standard Base64 file_base64 with filename (local file_path is disabled in HTTP mode). Always sends purpose before file as required for documents. Limits: 64 MiB for images, 100 MiB for PDF/Word/PowerPoint documents, 32 MiB for plain text/spreadsheets/ebooks; filename max 512 bytes; account quotas of 25 GiB and 10,000 files. Note: for document parsing purposes, disconnecting does not cancel server-side parsing and stored files are still billed if parsing completes.';
+
   server.registerTool(
     'deepseek_create_file',
     {
       title: 'Upload File to DeepSeek',
-      description:
-        'Upload an image or document to the DeepSeek Files API (POST /files) and receive a file_id (e.g., file-api-...) for reuse in chat requests. Always sends purpose before file as required for documents. Limits: 64 MiB for images, 100 MiB for PDF/Word/PowerPoint documents, 32 MiB for plain text/spreadsheets/ebooks; filename max 512 bytes; account quotas of 25 GiB and 10,000 files. Note: for document parsing purposes, disconnecting does not cancel server-side parsing and stored files are still billed if parsing completes.',
-      inputSchema: createFileInputSchema,
+      description,
+      inputSchema,
       outputSchema: fileObjectSchema,
       annotations: {
         readOnlyHint: false,
@@ -92,13 +128,14 @@ export function registerCreateFileTool(server: McpServer, client: DeepSeekClient
         openWorldHint: true,
       },
     },
-    async (input) => {
+    async (input: z.infer<typeof createFileInputSchema>) => {
       try {
         const isUserData = input.purpose === 'user_data';
         const binary = await resolveBinaryBlobInput({
-          filePath: input.file_path,
+          filePath: allowLocalFiles ? input.file_path : undefined,
           fileBase64: input.file_base64,
           filename: input.filename,
+          allowLocalFiles,
           maxBytes: isUserData ? MAX_FILE_USER_DATA_IMAGE_BYTES : MAX_FILE_DOCUMENT_BYTES,
           validateSize: isUserData
             ? async (byteLength, readHeader) => {

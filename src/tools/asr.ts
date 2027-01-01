@@ -48,14 +48,38 @@ export const asrOutputSchema = z.looseObject({
   duration_ms: z.number(),
 });
 
-export function registerAsrTool(server: McpServer, client: DeepSeekClient): void {
+export const asrRemoteInputSchema = z.strictObject({
+  file_base64: z
+    .string()
+    .min(1)
+    .describe('Standard Base64 audio contents without a "data:" prefix (16-bit PCM WAV or Ogg Opus; max 8 MiB, max 120 seconds). Local file_path is disabled in HTTP mode.'),
+  filename: z
+    .string()
+    .min(1)
+    .describe('Filename sent with the multipart upload (bare filename, no path separators).'),
+});
+
+export interface RegisterAsrToolOptions {
+  allowLocalFiles?: boolean;
+}
+
+export function registerAsrTool(
+  server: McpServer,
+  client: DeepSeekClient,
+  options: RegisterAsrToolOptions = {},
+): void {
+  const allowLocalFiles = options.allowLocalFiles ?? true;
+  const inputSchema = allowLocalFiles ? asrInputSchema : asrRemoteInputSchema;
+  const description = allowLocalFiles
+    ? 'Transcribe an audio file into text using the DeepSeek ASR API. Accepts a local file_path or pure Base64 file_base64 (with filename). Supported formats: 16-bit PCM WAV (8/16/22.05/24/32/44.1/48 kHz) or Ogg Opus, mono or stereo (left channel recognized for stereo). Limits: 8 MiB, 120 seconds, 50 concurrent requests per account. Language is detected automatically.'
+    : 'Transcribe an audio file into text using the DeepSeek ASR API. Accepts pure Base64 file_base64 with filename (local file_path is disabled in HTTP mode). Supported formats: 16-bit PCM WAV (8/16/22.05/24/32/44.1/48 kHz) or Ogg Opus, mono or stereo (left channel recognized for stereo). Limits: 8 MiB, 120 seconds, 50 concurrent requests per account. Language is detected automatically.';
+
   server.registerTool(
     'deepseek_asr',
     {
       title: 'DeepSeek Speech to Text',
-      description:
-        'Transcribe an audio file into text using the DeepSeek ASR API. Accepts a local file_path or pure Base64 file_base64 (with filename). Supported formats: 16-bit PCM WAV (8/16/22.05/24/32/44.1/48 kHz) or Ogg Opus, mono or stereo (left channel recognized for stereo). Limits: 8 MiB, 120 seconds, 50 concurrent requests per account. Language is detected automatically.',
-      inputSchema: asrInputSchema,
+      description,
+      inputSchema,
       outputSchema: asrOutputSchema,
       annotations: {
         readOnlyHint: true,
@@ -63,12 +87,13 @@ export function registerAsrTool(server: McpServer, client: DeepSeekClient): void
         openWorldHint: true,
       },
     },
-    async (input) => {
+    async (input: z.infer<typeof asrInputSchema>) => {
       try {
         const binary = await resolveBinaryInput({
-          filePath: input.file_path,
+          filePath: allowLocalFiles ? input.file_path : undefined,
           fileBase64: input.file_base64,
           filename: input.filename,
+          allowLocalFiles,
           maxBytes: MAX_ASR_FILE_BYTES,
           label: 'ASR',
         });

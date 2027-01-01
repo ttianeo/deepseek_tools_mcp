@@ -478,7 +478,7 @@ All runtime settings are configured through environment variables.
 | `DEEPSEEK_TTS_TIMEOUT_MS` | No | `180000` | Timeout in ms for `tts` HTTP streaming. |
 | `DEEPSEEK_ASR_TIMEOUT_MS` | No | `180000` | Timeout in ms for `asr` upload and recognition. |
 | `DEEPSEEK_TTS_OUTPUT_DIR` | No | `<os.tmpdir()>/deepseek-tools-mcp-tts` | Directory used when `output_path` is omitted in `deepseek_tts`. |
-| `DEEPSEEK_TTS_MAX_INLINE_BYTES` | No | `1048576` (1 MiB) | Max byte threshold for inline Base64 audio when `return_audio` is `"auto"`. |
+| `DEEPSEEK_TTS_MAX_INLINE_BYTES` | No | `1048576` (1 MiB) | Max byte threshold for inline Base64 audio when `return_audio` is `"auto"` in `stdio` mode (HTTP mode uses `MCP_HTTP_MAX_TTS_BYTES`). |
 | `MCP_TRANSPORT` | No | `stdio` | Transport mode: `stdio` or `http` (alias `streamable-http`). Overridden by `--transport`, `--http`, or `--stdio`. |
 | `MCP_HTTP_HOST` | No | `127.0.0.1` | Bind host for Streamable HTTP mode. Overridden by `--host`. |
 | `MCP_HTTP_PORT` | No | `3000` | Bind port for Streamable HTTP mode (`0` for an ephemeral port). Overridden by `--port`. |
@@ -487,6 +487,8 @@ All runtime settings are configured through environment variables.
 | `MCP_HTTP_ALLOWED_ORIGINS` | No | localhost allowlist on loopback | Comma-separated allowed `Origin` header hostnames for DNS rebinding protection. |
 | `MCP_HTTP_AUTH_TOKEN` | No | — | Optional static Bearer token for protecting the HTTP endpoint. When set, clients must supply their DeepSeek API key via `X-DeepSeek-API-Key` (the gateway token is never forwarded to DeepSeek). |
 | `MCP_HTTP_MAX_BODY_BYTES` | No | `4194304` (4 MiB) | Maximum POST body size in bytes accepted by the Streamable HTTP endpoint (raise if sending large Base64 payloads). |
+| `MCP_HTTP_MAX_TTS_BYTES` | No | `16777216` (16 MiB) | Maximum upstream TTS audio bytes buffered in memory and forwarded inline in Streamable HTTP mode (no disk writes). |
+| `MCP_HTTP_MAX_CONCURRENT_REQUESTS` | No | `100` | Maximum concurrent MCP requests allowed in Streamable HTTP mode (`0` to disable; does not affect `/health` or `/metrics`). |
 | `MCP_HTTP_LOG_LEVEL` | No | `info` | HTTP mode console log level (`debug`, `info`, `warn`, `error`, or `silent`). Overridden by `--log-level`. |
 | `MCP_HTTP_LOG_FORMAT` | No | `text` | HTTP mode console log format (`text` or `json` NDJSON on `stderr`). Overridden by `--log-format`. |
 | `MCP_HTTP_METRICS_ENABLED` | No | `true` | Enable the Prometheus metrics endpoint (`true`/`false`/`1`/`0`). Overridden by `--metrics` or `--no-metrics`. |
@@ -552,7 +554,7 @@ MCP tool calls are single request/response invocations, so inference tools alway
 
 - **Actionable errors without blind retries**: Parses OpenAI-compatible `{ error: { message, type, code } }` responses, flags HTTP `408`, `429`, `500`, `503`, and `504` (plus transient OCR errors) as retryable, and gives clear hints for `400` (`Content Exists Risk`), `401`, `402`, `403`, `404`, and `413` without auto-retrying (avoiding duplicate billing or extra concurrency usage).
 - **Secret redaction**: `DEEPSEEK_API_KEY`, client-forwarded API keys, `MCP_HTTP_AUTH_TOKEN`, and `MCP_HTTP_METRICS_AUTH_TOKEN` are never logged to `stdout` or `stderr`, and any echoed key inside upstream error messages is replaced with `[REDACTED]`.
-- **Streamable HTTP hardening**: Never uses preset server-side `DEEPSEEK_API_KEY` (forwards only the per-request client DeepSeek API key), binds to `127.0.0.1` by default, automatically enforces `Host` and `Origin` DNS rebinding checks on loopback interfaces, supports constant-time endpoint auth via `MCP_HTTP_AUTH_TOKEN`, and enforces request body size limits (`413`).
+- **Streamable HTTP hardening**: Never uses preset server-side `DEEPSEEK_API_KEY` (forwards only the per-request client DeepSeek API key), disables all local filesystem path parameters (`file_path`, `image_path`, `output_path`), forwards `deepseek_tts` upstream audio in memory without writing to disk (capped by `MCP_HTTP_MAX_TTS_BYTES`), binds to `127.0.0.1` by default, automatically enforces `Host` and `Origin` DNS rebinding checks on loopback interfaces, supports constant-time endpoint auth via `MCP_HTTP_AUTH_TOKEN`, enforces request body size limits (`413`) and concurrency limits (`503`), configures server timeouts/header limits, and sets `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
 - **Clean `stdio` transport**: Diagnostics are written exclusively to `stderr`; `stdout` is reserved strictly for MCP protocol frames.
 - **Input hygiene**: Rejects `data:` URI prefixes on Base64 inputs, URLs with embedded credentials, path separators in upload `filename` and `file_id` values, and oversized files before reading them into memory.
 

@@ -16,6 +16,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { DeepSeekClient, type DeepSeekClientOptions, type FetchLike } from './client.js';
 import {
+  DEFAULT_HTTP_HEADERS_TIMEOUT_MS,
   isLoopbackHost,
   loadConfig,
   loadHttpConfig,
@@ -43,6 +44,27 @@ type NodeRequestInit = RequestInit & { duplex?: 'half' };
 interface RequestContext {
   requestId: string;
   logger: ConsoleLogger;
+  apiKey?: string;
+}
+
+function withSecurityHeaders(response: Response): Response {
+  const needsNoSniff = !response.headers.has('x-content-type-options');
+  const needsNoStore = !response.headers.has('cache-control');
+  if (!needsNoSniff && !needsNoStore) {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  if (needsNoSniff) {
+    headers.set('x-content-type-options', 'nosniff');
+  }
+  if (needsNoStore) {
+    headers.set('cache-control', 'no-store');
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
 export interface CreateHttpFetchHandlerOptions {
@@ -200,6 +222,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
 
   const requestContexts = new WeakMap<Request, RequestContext>();
   const requestContextStorage = new AsyncLocalStorage<RequestContext>();
+  let activeMcpRequests = 0;
 
   const clientOptions: DeepSeekClientOptions = {
     missingApiKeyMessage: hasStaticAuthToken
@@ -258,6 +281,8 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
         config: requestConfig,
         client: requestClient,
         skills,
+        allowLocalFiles: false,
+        maxTtsBytes: httpConfig.maxTtsBytes,
         onToolCallStart: (toolName) => {
           metrics?.incToolInFlight(toolName);
         },
@@ -290,7 +315,10 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
       onerror: (error) => {
         const reqCtx = requestContextStorage.getStore();
         const activeLogger = reqCtx?.logger ?? logger;
-        const sanitizedMessage = redactSecrets(error.message, configuredSecrets);
+        const sanitizedMessage = redactSecrets(error.message, [
+          ...configuredSecrets,
+          reqCtx?.apiKey,
+        ]);
         const sanitizedError =
           sanitizedMessage !== error.message ? new Error(sanitizedMessage) : error;
         activeLogger.error('http.error', { error: sanitizedError.message });
@@ -299,14 +327,14 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
     },
   );
 
-  const fetch = async (request: Request): Promise<Response> => {
+  const handleFetch = async (request: Request): Promise<Response> => {
     const startedAt = performance.now();
     const requestId = resolveRequestId(request.headers);
     const requestApiKey = extractClientApiKey(request.headers, {
       allowAuthorizationBearer: !hasStaticAuthToken,
     });
     const reqLogger = logger.child({ request_id: requestId }).withExtraSecrets([requestApiKey]);
-    const reqCtx: RequestContext = { requestId, logger: reqLogger };
+    const reqCtx: RequestContext = { requestId, logger: reqLogger, apiKey: requestApiKey };
     requestContexts.set(request, reqCtx);
 
     const pathname = parseRequestPathname(request.url);
@@ -486,10 +514,79 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
         }
       }
 
-      const response = await requestContextStorage.run(reqCtx, () => mcpHandler.fetch(request));
-      outcomeRecorded = true;
-      logCompletion(response.status, false);
-      return response;
+      if (
+        httpConfig.maxConcurrentRequests > 0 &&
+        activeMcpRequests >= httpConfig.maxConcurrentRequests
+      ) {
+        const response = jsonResponse(
+          {
+            jsonrpc: '2.0',
+            error: {
+              code: -32000,
+              message: 'Server busy: too many concurrent requests',
+            },
+            id: null,
+          },
+          503,
+          { 'Retry-After': '1' },
+        );
+        outcomeRecorded = true;
+        logRejection('concurrency', response.status);
+        return response;
+      }
+
+      let slotReleased = false;
+      const releaseSlot = (): void => {
+        if (!slotReleased) {
+          slotReleased = true;
+          activeMcpRequests -= 1;
+        }
+      };
+      activeMcpRequests += 1;
+      try {
+        const rawResponse = await requestContextStorage.run(reqCtx, () => mcpHandler.fetch(request));
+        outcomeRecorded = true;
+        logCompletion(rawResponse.status, false);
+        if (!rawResponse.body) {
+          releaseSlot();
+          return rawResponse;
+        }
+        const reader = rawResponse.body.getReader();
+        const trackedBody = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              const { done, value } = await reader.read();
+              if (done) {
+                releaseSlot();
+                reader.releaseLock();
+                controller.close();
+                return;
+              }
+              controller.enqueue(value);
+            } catch (err) {
+              releaseSlot();
+              reader.releaseLock();
+              controller.error(err);
+            }
+          },
+          async cancel(reason) {
+            releaseSlot();
+            try {
+              await reader.cancel(reason);
+            } finally {
+              reader.releaseLock();
+            }
+          },
+        });
+        return new Response(trackedBody, {
+          status: rawResponse.status,
+          statusText: rawResponse.statusText,
+          headers: rawResponse.headers,
+        });
+      } catch (error) {
+        releaseSlot();
+        throw error;
+      }
     } catch (error) {
       if (!outcomeRecorded) {
         observeHttp(500);
@@ -499,6 +596,9 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
       metrics?.decHttpInFlight(route);
     }
   };
+
+  const fetch = async (request: Request): Promise<Response> =>
+    withSecurityHeaders(await handleFetch(request));
 
   return {
     fetch,
@@ -664,7 +764,16 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
     })
   ).withExtraSecrets(configuredSecrets);
   const skills = options.skills === null ? undefined : (options.skills ?? (await loadBuiltinSkills()));
-  const handler = createHttpFetchHandler({ ...options, httpConfig, logger, skills });
+  const baseConfig = options.config ?? loadConfig();
+  const maxUpstreamTimeoutMs = Math.max(
+    baseConfig.timeoutMs,
+    baseConfig.inferenceTimeoutMs,
+    baseConfig.ocrTimeoutMs,
+    baseConfig.filesTimeoutMs,
+    baseConfig.ttsTimeoutMs,
+    baseConfig.asrTimeoutMs,
+  );
+  const handler = createHttpFetchHandler({ ...options, config: baseConfig, httpConfig, logger, skills });
 
   let fallbackAuthority = `${formatHostForAuthority(httpConfig.host)}:${httpConfig.port}`;
 
@@ -708,6 +817,8 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
         if (!res.headersSent && !res.destroyed) {
           res.statusCode = 500;
           res.setHeader('content-type', 'application/json; charset=utf-8');
+          res.setHeader('x-content-type-options', 'nosniff');
+          res.setHeader('cache-control', 'no-store');
           res.end(
             JSON.stringify({
               jsonrpc: '2.0',
@@ -723,6 +834,10 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
       }
     })();
   });
+
+  server.headersTimeout = DEFAULT_HTTP_HEADERS_TIMEOUT_MS;
+  server.requestTimeout = maxUpstreamTimeoutMs + 30_000;
+  server.maxHeadersCount = 100;
 
   await new Promise<void>((resolve, reject) => {
     const onError = (error: Error): void => {

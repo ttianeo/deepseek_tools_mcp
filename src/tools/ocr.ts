@@ -67,14 +67,43 @@ export const ocrOutputSchema = z.looseObject({
   }),
 });
 
-export function registerOcrTool(server: McpServer, client: DeepSeekClient): void {
+export const ocrRemoteInputSchema = z.strictObject({
+  purpose: z
+    .enum(['text_recognition', 'rich_layout_recognition'])
+    .describe(
+      '"text_recognition" extracts text directly from Word/PPT files without images and runs page-by-page OCR on other files. "rich_layout_recognition" runs page-by-page layout OCR on all files.',
+    ),
+  file_base64: z
+    .string()
+    .min(1)
+    .describe('Standard Base64 file contents without a "data:" prefix (decoded max 100 MiB). Local file_path is disabled in HTTP mode.'),
+  filename: z
+    .string()
+    .min(1)
+    .describe('Filename sent with the multipart upload (bare filename, no path separators).'),
+});
+
+export interface RegisterOcrToolOptions {
+  allowLocalFiles?: boolean;
+}
+
+export function registerOcrTool(
+  server: McpServer,
+  client: DeepSeekClient,
+  options: RegisterOcrToolOptions = {},
+): void {
+  const allowLocalFiles = options.allowLocalFiles ?? true;
+  const inputSchema = allowLocalFiles ? ocrInputSchema : ocrRemoteInputSchema;
+  const description = allowLocalFiles
+    ? 'Recognize text in PDF, Word (DOC/DOCX), PowerPoint (PPT/PPTX), or image files page by page using the DeepSeek OCR API. Accepts a local file_path or pure Base64 file_base64 (with filename). Limits: 100 MiB, 1,000 pages, 180s total recognition window, 15 concurrent recognitions per account. Raw model output (including special layout/box tokens with normalized 0-1000 coordinates) is preserved unmodified. Note: disconnecting does not cancel an in-progress recognition job.'
+    : 'Recognize text in PDF, Word (DOC/DOCX), PowerPoint (PPT/PPTX), or image files page by page using the DeepSeek OCR API. Accepts pure Base64 file_base64 with filename (local file_path is disabled in HTTP mode). Limits: 100 MiB, 1,000 pages, 180s total recognition window, 15 concurrent recognitions per account. Raw model output (including special layout/box tokens with normalized 0-1000 coordinates) is preserved unmodified. Note: disconnecting does not cancel an in-progress recognition job.';
+
   server.registerTool(
     'deepseek_ocr',
     {
       title: 'DeepSeek Document & Image OCR',
-      description:
-        'Recognize text in PDF, Word (DOC/DOCX), PowerPoint (PPT/PPTX), or image files page by page using the DeepSeek OCR API. Accepts a local file_path or pure Base64 file_base64 (with filename). Limits: 100 MiB, 1,000 pages, 180s total recognition window, 15 concurrent recognitions per account. Raw model output (including special layout/box tokens with normalized 0-1000 coordinates) is preserved unmodified. Note: disconnecting does not cancel an in-progress recognition job.',
-      inputSchema: ocrInputSchema,
+      description,
+      inputSchema,
       outputSchema: ocrOutputSchema,
       annotations: {
         readOnlyHint: true,
@@ -82,12 +111,13 @@ export function registerOcrTool(server: McpServer, client: DeepSeekClient): void
         openWorldHint: true,
       },
     },
-    async (input) => {
+    async (input: z.infer<typeof ocrInputSchema>) => {
       try {
         const binary = await resolveBinaryInput({
-          filePath: input.file_path,
+          filePath: allowLocalFiles ? input.file_path : undefined,
           fileBase64: input.file_base64,
           filename: input.filename,
+          allowLocalFiles,
           maxBytes: MAX_OCR_FILE_BYTES,
           label: 'OCR',
         });

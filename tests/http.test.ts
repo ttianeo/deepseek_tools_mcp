@@ -1,15 +1,20 @@
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_HTTP_HEADERS_TIMEOUT_MS,
   DEFAULT_HTTP_HOST,
   DEFAULT_HTTP_LOG_FORMAT,
   DEFAULT_HTTP_LOG_LEVEL,
   DEFAULT_HTTP_MAX_BODY_BYTES,
+  DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS,
+  DEFAULT_HTTP_MAX_TTS_BYTES,
   DEFAULT_HTTP_METRICS_ENABLED,
   DEFAULT_HTTP_METRICS_PATH,
   DEFAULT_HTTP_PATH,
@@ -24,6 +29,7 @@ import { extractClientApiKey, startHttpServer } from '../src/http.js';
 import { createConsoleLogger } from '../src/logger.js';
 import { PROMETHEUS_CONTENT_TYPE } from '../src/metrics.js';
 import { EXPECTED_BUILTIN_SKILL_NAMES } from '../src/skills.js';
+import { resolveBinaryBlobInput, resolveBinaryInput } from '../src/utils/files.js';
 
 const DIST_ENTRY = path.resolve(import.meta.dirname, '..', 'dist', 'index.js');
 
@@ -154,6 +160,8 @@ describe('transport and HTTP config parsing', () => {
       allowedOrigins: undefined,
       authToken: undefined,
       maxBodyBytes: DEFAULT_HTTP_MAX_BODY_BYTES,
+      maxTtsBytes: DEFAULT_HTTP_MAX_TTS_BYTES,
+      maxConcurrentRequests: DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS,
       logLevel: DEFAULT_HTTP_LOG_LEVEL,
       logFormat: DEFAULT_HTTP_LOG_FORMAT,
       metricsEnabled: DEFAULT_HTTP_METRICS_ENABLED,
@@ -170,6 +178,8 @@ describe('transport and HTTP config parsing', () => {
         MCP_HTTP_ALLOWED_ORIGINS: 'app.example.com',
         MCP_HTTP_AUTH_TOKEN: '  secret-token  ',
         MCP_HTTP_MAX_BODY_BYTES: '16777216',
+        MCP_HTTP_MAX_TTS_BYTES: '8388608',
+        MCP_HTTP_MAX_CONCURRENT_REQUESTS: '32',
         MCP_HTTP_LOG_LEVEL: 'warn',
         MCP_HTTP_LOG_FORMAT: 'json',
         MCP_HTTP_METRICS_ENABLED: '0',
@@ -187,12 +197,20 @@ describe('transport and HTTP config parsing', () => {
       allowedOrigins: ['app.example.com'],
       authToken: 'secret-token',
       maxBodyBytes: 16_777_216,
+      maxTtsBytes: 8_388_608,
+      maxConcurrentRequests: 32,
       logLevel: 'debug',
       logFormat: 'json',
       metricsEnabled: true,
       metricsPath: '/internal/metrics',
       metricsAuthToken: 'scrape-secret',
     });
+
+    expect(loadHttpConfig({ MCP_HTTP_MAX_CONCURRENT_REQUESTS: '0' }).maxConcurrentRequests).toBe(0);
+    expect(() => loadHttpConfig({ MCP_HTTP_MAX_TTS_BYTES: '0' })).toThrow(/MCP_HTTP_MAX_TTS_BYTES/);
+    expect(() => loadHttpConfig({ MCP_HTTP_MAX_CONCURRENT_REQUESTS: '-1' })).toThrow(
+      /MCP_HTTP_MAX_CONCURRENT_REQUESTS/,
+    );
 
     expect(loadHttpConfig({ MCP_HTTP_METRICS_ENABLED: 'false' }).metricsEnabled).toBe(false);
     expect(loadHttpConfig({ MCP_HTTP_METRICS_ENABLED: '1' }).metricsEnabled).toBe(true);
@@ -636,6 +654,8 @@ describe('Streamable HTTP server integration', () => {
     expect(helpOutput.stdout).toContain('MCP_HTTP_METRICS_ENABLED');
     expect(helpOutput.stdout).toContain('MCP_HTTP_METRICS_PATH');
     expect(helpOutput.stdout).toContain('MCP_HTTP_METRICS_AUTH_TOKEN');
+    expect(helpOutput.stdout).toContain('MCP_HTTP_MAX_TTS_BYTES');
+    expect(helpOutput.stdout).toContain('MCP_HTTP_MAX_CONCURRENT_REQUESTS');
     expect(helpOutput.stdout).toContain('X-DeepSeek-API-Key');
 
     // Start real CLI process in HTTP mode on ephemeral port
@@ -1538,6 +1558,410 @@ describe('Streamable HTTP server integration', () => {
         disabledChild.once('exit', () => resolve());
         setTimeout(resolve, 1_000);
       });
+    }
+  });
+
+  it('disables local path parameters in HTTP mode and rejects attempts without touching disk or upstream', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ds-http-hardening-'));
+    const secretFile = path.join(tempDir, 'secret.txt');
+    const ttsOutFile = path.join(tempDir, 'should-not-exist.wav');
+    await fs.writeFile(secretFile, 'TOP_SECRET_DATA', 'utf8');
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      if (urlStr.includes('/files')) {
+        return new Response(
+          JSON.stringify({
+            id: 'file-api-http-1',
+            object: 'file',
+            bytes: 5,
+            created_at: 1_700_000_000,
+            filename: 'hello.txt',
+            purpose: 'user_data',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (urlStr.includes('/v1/tools/ocr')) {
+        return new Response(
+          JSON.stringify({
+            id: 'ocr-http-1',
+            object: 'ocr.result',
+            created: 1_700_000_000,
+            purpose: 'text_recognition',
+            page_count: 1,
+            pages: [{ index: 0, text: 'hello', finish_reason: 'stop' }],
+            usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (urlStr.includes('/v1/tools/asr')) {
+        return new Response(
+          JSON.stringify({ request_id: 'asr-http-1', text: 'hi', duration_ms: 500 }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ type: 'image_to_image', results: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const running = await startHttpServer({
+      config: loadConfig({ DEEPSEEK_TTS_OUTPUT_DIR: path.join(tempDir, 'tts-dir') }),
+      fetchImpl: fetchMock,
+      httpConfig: loadHttpConfig({ MCP_HTTP_PORT: '0' }),
+    });
+    const client = new Client({ name: 'hardening-client', version: '1.0.0' });
+
+    try {
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(running.url), {
+          requestInit: { headers: { Authorization: 'Bearer sk-http-client' } },
+        }),
+      );
+
+      // 1. Schemas exposed in tools/list must omit local filesystem path fields.
+      const { tools } = await client.listTools();
+      const byName = new Map(tools.map((t) => [t.name, t]));
+      const props = (name: string) =>
+        Object.keys(
+          (byName.get(name)?.inputSchema.properties as Record<string, unknown> | undefined) ?? {},
+        );
+
+      expect(props('deepseek_create_file')).not.toContain('file_path');
+      expect(props('deepseek_ocr')).not.toContain('file_path');
+      expect(props('deepseek_asr')).not.toContain('file_path');
+      expect(props('deepseek_search')).not.toContain('image_path');
+      expect(props('deepseek_tts')).not.toContain('output_path');
+
+      const ttsOutputProps = Object.keys(
+        (byName.get('deepseek_tts')?.outputSchema?.properties as
+          | Record<string, unknown>
+          | undefined) ?? {},
+      );
+      expect(ttsOutputProps).not.toContain('output_path');
+
+      const returnAudioEnum = (
+        byName.get('deepseek_tts')?.inputSchema.properties as
+          | Record<string, { enum?: string[] }>
+          | undefined
+      )?.return_audio?.enum;
+      expect(returnAudioEnum).toEqual(['auto', 'always']);
+
+      // 2. Reject local path arguments across all 5 tools without calling upstream or touching disk.
+      const rejectCases: Array<{ name: string; args: Record<string, unknown> }> = [
+        {
+          name: 'deepseek_create_file',
+          args: {
+            purpose: 'user_data',
+            file_path: secretFile,
+            file_base64: Buffer.from('hello').toString('base64'),
+            filename: 'hello.txt',
+          },
+        },
+        {
+          name: 'deepseek_ocr',
+          args: {
+            purpose: 'text_recognition',
+            file_path: secretFile,
+            file_base64: Buffer.from('hello').toString('base64'),
+            filename: 'doc.pdf',
+          },
+        },
+        {
+          name: 'deepseek_asr',
+          args: {
+            file_path: secretFile,
+            file_base64: Buffer.from('hello').toString('base64'),
+            filename: 'audio.wav',
+          },
+        },
+        {
+          name: 'deepseek_search',
+          args: {
+            type: 'image_to_image',
+            image_path: secretFile,
+          },
+        },
+        {
+          name: 'deepseek_tts',
+          args: {
+            text: 'hello',
+            output_path: ttsOutFile,
+          },
+        },
+        {
+          name: 'deepseek_tts',
+          args: {
+            text: 'hello',
+            return_audio: 'never',
+          },
+        },
+      ];
+
+      for (const tc of rejectCases) {
+        const res = await client.callTool({ name: tc.name, arguments: tc.args });
+        expect(res.isError, `expected ${tc.name} to reject ${JSON.stringify(tc.args)}`).toBe(true);
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+      await expect(fs.access(ttsOutFile)).rejects.toThrow();
+
+      // 3. Base64 and URL alternatives still work in HTTP mode.
+      const createRes = await client.callTool({
+        name: 'deepseek_create_file',
+        arguments: {
+          purpose: 'user_data',
+          file_base64: Buffer.from('hello').toString('base64'),
+          filename: 'hello.txt',
+        },
+      });
+      expect(createRes.isError).toBeUndefined();
+      expect(createRes.structuredContent).toMatchObject({ id: 'file-api-http-1' });
+
+      const ocrRes = await client.callTool({
+        name: 'deepseek_ocr',
+        arguments: {
+          purpose: 'text_recognition',
+          file_base64: Buffer.from('pdf').toString('base64'),
+          filename: 'doc.pdf',
+        },
+      });
+      expect(ocrRes.isError).toBeUndefined();
+
+      const asrRes = await client.callTool({
+        name: 'deepseek_asr',
+        arguments: {
+          file_base64: Buffer.from('wav').toString('base64'),
+          filename: 'audio.wav',
+        },
+      });
+      expect(asrRes.isError).toBeUndefined();
+
+      const searchRes = await client.callTool({
+        name: 'deepseek_search',
+        arguments: {
+          type: 'image_to_image',
+          image_url: 'https://example.com/cat.png',
+        },
+      });
+      expect(searchRes.isError).toBeUndefined();
+
+      // 4. Utility-level defense in depth also refuses filePath when allowLocalFiles is false.
+      await expect(
+        resolveBinaryInput({
+          filePath: secretFile,
+          maxBytes: 1024,
+          label: 'test',
+          allowLocalFiles: false,
+        }),
+      ).rejects.toThrow(/disabled/i);
+      await expect(
+        resolveBinaryBlobInput({
+          filePath: secretFile,
+          maxBytes: 1024,
+          label: 'test',
+          allowLocalFiles: false,
+        }),
+      ).rejects.toThrow(/disabled/i);
+    } finally {
+      await client.close();
+      await running.close();
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('forwards TTS audio in memory without writing to disk and enforces MCP_HTTP_MAX_TTS_BYTES', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ds-http-tts-'));
+    const ttsDir = path.join(tempDir, 'should-not-be-created');
+    const wavBytes = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt mock-audio');
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_input, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { text?: string };
+      if (parsed.text === 'too-big-header') {
+        return new Response(new Uint8Array(64), {
+          status: 200,
+          headers: { 'content-type': 'audio/wav', 'content-length': '9999' },
+        });
+      }
+      if (parsed.text === 'too-big-stream') {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(40));
+            controller.enqueue(new Uint8Array(40));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'audio/wav' },
+        });
+      }
+      return new Response(wavBytes, {
+        status: 200,
+        headers: { 'content-type': 'audio/wav' },
+      });
+    });
+
+    const running = await startHttpServer({
+      config: loadConfig({ DEEPSEEK_TTS_OUTPUT_DIR: ttsDir, DEEPSEEK_TTS_MAX_INLINE_BYTES: '4' }),
+      fetchImpl: fetchMock,
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_PORT: '0',
+        MCP_HTTP_MAX_TTS_BYTES: '64',
+      }),
+    });
+    const client = new Client({ name: 'tts-http-client', version: '1.0.0' });
+
+    try {
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(running.url), {
+          requestInit: { headers: { Authorization: 'Bearer sk-tts-client' } },
+        }),
+      );
+
+      // Even though wavBytes exceeds DEEPSEEK_TTS_MAX_INLINE_BYTES (4), HTTP mode forwards it inline.
+      const okRes = await client.callTool({
+        name: 'deepseek_tts',
+        arguments: { text: 'hello world', voice_id: 'stella', format: 'wav' },
+      });
+      expect(okRes.isError).toBeUndefined();
+      const meta = okRes.structuredContent as Record<string, unknown>;
+      expect(meta).toMatchObject({
+        format: 'wav',
+        mime_type: 'audio/wav',
+        byte_length: wavBytes.byteLength,
+        audio_included: true,
+      });
+      expect(meta.output_path).toBeUndefined();
+      expect(okRes.content).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: 'audio',
+            data: wavBytes.toString('base64'),
+            mimeType: 'audio/wav',
+          }),
+        ]),
+      );
+
+      // Content-Length over MCP_HTTP_MAX_TTS_BYTES is rejected immediately.
+      const bigHeaderRes = await client.callTool({
+        name: 'deepseek_tts',
+        arguments: { text: 'too-big-header' },
+      });
+      expect(bigHeaderRes.isError).toBe(true);
+      expect((bigHeaderRes.content as Array<{ text: string }>)[0]?.text).toContain('exceeds maximum allowed');
+
+      // Chunked stream exceeding MCP_HTTP_MAX_TTS_BYTES is canceled and rejected.
+      const bigStreamRes = await client.callTool({
+        name: 'deepseek_tts',
+        arguments: { text: 'too-big-stream' },
+      });
+      expect(bigStreamRes.isError).toBe(true);
+      expect((bigStreamRes.content as Array<{ text: string }>)[0]?.text).toContain('exceeds maximum allowed');
+
+      // Output directory was never created or written to.
+      await expect(fs.access(ttsDir)).rejects.toThrow();
+    } finally {
+      await client.close();
+      await running.close();
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('sets defensive headers, server timeouts, and enforces MCP_HTTP_MAX_CONCURRENT_REQUESTS', async () => {
+    let releaseSlow: (() => void) | undefined;
+    let slowStartedResolve: (() => void) | undefined;
+    const slowStarted = new Promise<void>((resolve) => {
+      slowStartedResolve = resolve;
+    });
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => {
+      slowStartedResolve?.();
+      await new Promise<void>((resolve) => {
+        releaseSlow = resolve;
+      });
+      return new Response(JSON.stringify({ object: 'list', data: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const running = await startHttpServer({
+      config: loadConfig({}),
+      fetchImpl: fetchMock,
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_PORT: '0',
+        MCP_HTTP_MAX_CONCURRENT_REQUESTS: '1',
+      }),
+    });
+
+    try {
+      // Server timeout hardening
+      expect(running.server.headersTimeout).toBe(DEFAULT_HTTP_HEADERS_TIMEOUT_MS);
+      expect(running.server.requestTimeout).toBeGreaterThanOrEqual(330_000);
+      expect(running.server.maxHeadersCount).toBe(100);
+
+      // Defensive response headers on /health, /metrics, and 404
+      const healthRes = await fetch(`http://127.0.0.1:${running.port}/health`);
+      expect(healthRes.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(healthRes.headers.get('cache-control')).toBe('no-store');
+
+      const notFoundRes = await fetch(`http://127.0.0.1:${running.port}/does-not-exist`);
+      expect(notFoundRes.status).toBe(404);
+      expect(notFoundRes.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(notFoundRes.headers.get('cache-control')).toBe('no-store');
+
+      // Saturate concurrency limit (1)
+      const firstReq = fetch(running.url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          'mcp-protocol-version': '2025-06-18',
+          authorization: 'Bearer sk-conc-1',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'deepseek_list_models', arguments: {} },
+        }),
+      });
+      await slowStarted;
+
+      const secondReq = await fetch(running.url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          'mcp-protocol-version': '2025-06-18',
+          authorization: 'Bearer sk-conc-2',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'deepseek_list_models', arguments: {} },
+        }),
+      });
+      expect(secondReq.status).toBe(503);
+      expect(secondReq.headers.get('retry-after')).toBe('1');
+      expect(secondReq.headers.get('x-content-type-options')).toBe('nosniff');
+
+      // /health and /metrics remain responsive while /mcp is saturated
+      expect((await fetch(`http://127.0.0.1:${running.port}/health`)).status).toBe(200);
+      const metricsText = await (await fetch(running.metricsUrl!)).text();
+      expect(metricsText).toContain('deepseek_mcp_http_rejections_total{reason="concurrency"} 1');
+
+      releaseSlow?.();
+      const firstRes = await firstReq;
+      expect(firstRes.status).toBe(200);
+      await firstRes.text();
+    } finally {
+      releaseSlow?.();
+      await running.close();
     }
   });
 });

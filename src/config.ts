@@ -19,6 +19,9 @@ export const DEFAULT_HTTP_HOST = '127.0.0.1';
 export const DEFAULT_HTTP_PORT = 3000;
 export const DEFAULT_HTTP_PATH = '/mcp';
 export const DEFAULT_HTTP_MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB
+export const DEFAULT_HTTP_MAX_TTS_BYTES = 16 * 1024 * 1024; // 16 MiB
+export const DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS = 100;
+export const DEFAULT_HTTP_HEADERS_TIMEOUT_MS = 15_000;
 export const DEFAULT_HTTP_LOG_LEVEL: LogLevel = 'info';
 export const DEFAULT_HTTP_LOG_FORMAT: LogFormat = 'text';
 export const DEFAULT_HTTP_METRICS_ENABLED = true;
@@ -140,6 +143,8 @@ export interface HttpServerConfig {
   allowedOrigins?: string[];
   authToken?: string;
   maxBodyBytes: number;
+  maxTtsBytes: number;
+  maxConcurrentRequests: number;
   logLevel: LogLevel;
   logFormat: LogFormat;
   metricsEnabled: boolean;
@@ -434,6 +439,18 @@ export function loadHttpConfig(
       'MCP_HTTP_MAX_BODY_BYTES',
       DEFAULT_HTTP_MAX_BODY_BYTES,
       1,
+    ),
+    maxTtsBytes: parseIntegerEnv(
+      env.MCP_HTTP_MAX_TTS_BYTES,
+      'MCP_HTTP_MAX_TTS_BYTES',
+      DEFAULT_HTTP_MAX_TTS_BYTES,
+      1,
+    ),
+    maxConcurrentRequests: parseIntegerEnv(
+      env.MCP_HTTP_MAX_CONCURRENT_REQUESTS,
+      'MCP_HTTP_MAX_CONCURRENT_REQUESTS',
+      DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS,
+      0,
     ),
     logLevel,
     logFormat,

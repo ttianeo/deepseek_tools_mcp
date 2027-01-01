@@ -24,6 +24,7 @@ export type HttpRejectionReason =
   | 'origin'
   | 'auth'
   | 'metrics_auth'
+  | 'concurrency'
   | 'not_found'
   | 'method_not_allowed';
 

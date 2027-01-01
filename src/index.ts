@@ -9,6 +9,8 @@ import {
   DEFAULT_HTTP_LOG_FORMAT,
   DEFAULT_HTTP_LOG_LEVEL,
   DEFAULT_HTTP_MAX_BODY_BYTES,
+  DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS,
+  DEFAULT_HTTP_MAX_TTS_BYTES,
   DEFAULT_HTTP_METRICS_ENABLED,
   DEFAULT_HTTP_METRICS_PATH,
   DEFAULT_HTTP_PATH,
@@ -50,13 +52,17 @@ HTTP environment variables:
   MCP_HTTP_ALLOWED_ORIGINS       Comma-separated allowed Origin header hostnames
   MCP_HTTP_AUTH_TOKEN            Optional static Bearer token for MCP endpoint access
   MCP_HTTP_MAX_BODY_BYTES        Max POST body size in bytes (default: ${DEFAULT_HTTP_MAX_BODY_BYTES})
+  MCP_HTTP_MAX_TTS_BYTES         Max in-memory TTS audio response bytes (default: ${DEFAULT_HTTP_MAX_TTS_BYTES})
+  MCP_HTTP_MAX_CONCURRENT_REQUESTS  Max concurrent MCP requests (0 to disable; default: ${DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS})
   MCP_HTTP_LOG_LEVEL             Console log level (debug|info|warn|error|silent; default: ${DEFAULT_HTTP_LOG_LEVEL})
   MCP_HTTP_LOG_FORMAT            Console log format (text|json; default: ${DEFAULT_HTTP_LOG_FORMAT})
   MCP_HTTP_METRICS_ENABLED       Enable Prometheus metrics endpoint ("true"|"false"|"1"|"0"; default: ${DEFAULT_HTTP_METRICS_ENABLED})
   MCP_HTTP_METRICS_PATH          Prometheus metrics endpoint path (default: ${DEFAULT_HTTP_METRICS_PATH})
   MCP_HTTP_METRICS_AUTH_TOKEN    Optional static Bearer token dedicated to the Prometheus metrics endpoint
 
-Note: In Streamable HTTP mode, DEEPSEEK_API_KEY is never used as a preset key.
+Note: In Streamable HTTP mode, DEEPSEEK_API_KEY is never used as a preset key,
+local file path parameters (file_path, image_path, output_path) are disabled,
+and deepseek_tts forwards audio in memory without writing to disk.
 Clients must supply their DeepSeek API key per request via "Authorization: Bearer <key>"
 or "X-DeepSeek-API-Key" ("X-DeepSeek-API-Key" is required when MCP_HTTP_AUTH_TOKEN is set).
 `;

@@ -46,6 +46,10 @@ export interface CreateServerOptions {
   config?: DeepSeekConfig;
   client?: DeepSeekClient;
   skills?: SkillsExtension;
+  /** Whether tools may read from or write to local filesystem paths (defaults to true; false in HTTP mode). */
+  allowLocalFiles?: boolean;
+  /** Maximum upstream TTS audio bytes buffered in memory when allowLocalFiles is false. */
+  maxTtsBytes?: number;
   onToolCallStart?: (toolName: string) => void;
   onToolCall?: (event: ToolCallEvent) => void;
 }
@@ -169,6 +173,9 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     server.registerTool = wrappedRegisterTool as typeof server.registerTool;
   }
 
+  const allowLocalFiles = options.allowLocalFiles ?? true;
+  const maxTtsBytes = options.maxTtsBytes;
+
   try {
     registerCreateChatCompletionTool(server, client);
     registerCreateResponseTool(server, client);
@@ -176,15 +183,15 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     registerCreateCompletionTool(server, client);
     registerListModelsTool(server, client);
     registerGetBalanceTool(server, client);
-    registerCreateFileTool(server, client);
+    registerCreateFileTool(server, client, { allowLocalFiles });
     registerListFilesTool(server, client);
     registerRetrieveFileTool(server, client);
     registerDeleteFileTool(server, client);
-    registerSearchTool(server, client);
+    registerSearchTool(server, client, { allowLocalFiles });
     registerFetchTool(server, client);
-    registerOcrTool(server, client);
-    registerTtsTool(server, client);
-    registerAsrTool(server, client);
+    registerOcrTool(server, client, { allowLocalFiles });
+    registerTtsTool(server, client, { allowLocalFiles, maxTtsBytes });
+    registerAsrTool(server, client, { allowLocalFiles });
   } finally {
     if (shouldWrapTools) {
       server.registerTool = originalRegisterTool;

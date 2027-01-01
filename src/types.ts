@@ -166,7 +166,7 @@ export type TtsFormat = 'wav' | 'pcm';
 export type TtsReturnAudioMode = 'auto' | 'always' | 'never';
 
 export interface TtsResultMetadata {
-  output_path: string;
+  output_path?: string;
   format: TtsFormat;
   mime_type: 'audio/wav' | 'audio/pcm';
   voice_id: TtsVoiceId;

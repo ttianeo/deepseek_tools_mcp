@@ -180,6 +180,7 @@ export interface BinaryInputOptions {
   filename?: string;
   maxBytes: number;
   label: string;
+  allowLocalFiles?: boolean;
 }
 
 export interface BinaryBlobInputOptions extends BinaryInputOptions {
@@ -196,10 +197,20 @@ export interface BinaryBlobInputOptions extends BinaryInputOptions {
 export async function resolveBinaryInput(
   options: BinaryInputOptions,
 ): Promise<{ data: Buffer; filename: string }> {
+  const allowLocalFiles = options.allowLocalFiles ?? true;
   const hasPath = options.filePath !== undefined;
   const hasBase64 = options.fileBase64 !== undefined;
 
-  if (hasPath === hasBase64) {
+  if (!allowLocalFiles) {
+    if (hasPath) {
+      throw new ValidationError(
+        `file_path is disabled in remote HTTP mode for ${options.label}; provide file_base64 and filename instead.`,
+      );
+    }
+    if (!hasBase64) {
+      throw new ValidationError(`file_base64 is required for ${options.label}.`);
+    }
+  } else if (hasPath === hasBase64) {
     throw new ValidationError(`Provide exactly one of file_path or file_base64 for ${options.label}.`);
   }
 
@@ -225,10 +236,20 @@ export async function resolveBinaryInput(
 export async function resolveBinaryBlobInput(
   options: BinaryBlobInputOptions,
 ): Promise<{ blob: Blob; filename: string }> {
+  const allowLocalFiles = options.allowLocalFiles ?? true;
   const hasPath = options.filePath !== undefined;
   const hasBase64 = options.fileBase64 !== undefined;
 
-  if (hasPath === hasBase64) {
+  if (!allowLocalFiles) {
+    if (hasPath) {
+      throw new ValidationError(
+        `file_path is disabled in remote HTTP mode for ${options.label}; provide file_base64 and filename instead.`,
+      );
+    }
+    if (!hasBase64) {
+      throw new ValidationError(`file_base64 is required for ${options.label}.`);
+    }
+  } else if (hasPath === hasBase64) {
     throw new ValidationError(`Provide exactly one of file_path or file_base64 for ${options.label}.`);
   }
 
@@ -279,6 +300,73 @@ export function resolveTtsOutputPath(
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
   const fileName = `tts-${timestamp}-${randomUUID().slice(0, 8)}.${format}`;
   return path.resolve(outputDir, fileName);
+}
+
+/**
+ * Reject an HTTP response early if its Content-Length header exceeds maxBytes.
+ */
+export async function assertContentLengthWithinLimit(
+  response: Response,
+  maxBytes: number,
+  label: string,
+): Promise<void> {
+  const raw = response.headers.get('content-length')?.trim();
+  if (!raw || !/^\d+$/.test(raw)) {
+    return;
+  }
+  const declaredBytes = Number.parseInt(raw, 10);
+  if (Number.isSafeInteger(declaredBytes) && declaredBytes > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new ValidationError(
+      `${label} declared size (${declaredBytes} bytes) exceeds maximum allowed (${maxBytes} bytes).`,
+    );
+  }
+}
+
+/**
+ * Read an HTTP response body stream into memory without exceeding maxBytes.
+ * Cancels the stream immediately if the limit is exceeded or throws if empty.
+ */
+export async function readStreamToBufferWithLimit(
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+  label: string,
+): Promise<Buffer> {
+  if (!body) {
+    throw new Error(`${label} returned an empty response body.`);
+  }
+
+  const reader = body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new ValidationError(
+          `${label} size exceeds maximum allowed (${maxBytes} bytes).`,
+        );
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (totalBytes === 0) {
+    throw new Error(`${label} stream ended with 0 bytes.`);
+  }
+
+  return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes);
 }
 
 /**

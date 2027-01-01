@@ -478,7 +478,7 @@ HTTP 模式下服务端不使用任何预置 `DEEPSEEK_API_KEY`，由客户端�
 | `DEEPSEEK_TTS_TIMEOUT_MS` | 否 | `180000` | `tts` HTTP 流式请求超时时间（毫秒）。 |
 | `DEEPSEEK_ASR_TIMEOUT_MS` | 否 | `180000` | `asr` 上传与识别超时时间（毫秒）。 |
 | `DEEPSEEK_TTS_OUTPUT_DIR` | 否 | `<os.tmpdir()>/deepseek-tools-mcp-tts` | `deepseek_tts` 未传 `output_path` 时的默认输出目录。 |
-| `DEEPSEEK_TTS_MAX_INLINE_BYTES` | 否 | `1048576`（1 MiB） | `return_audio` 为 `"auto"` 时附带内联 Base64 音频的最大字节数。 |
+| `DEEPSEEK_TTS_MAX_INLINE_BYTES` | 否 | `1048576`（1 MiB） | `stdio` 模式下 `return_audio` 为 `"auto"` 时附带内联 Base64 音频的最大字节数（HTTP 模式改用 `MCP_HTTP_MAX_TTS_BYTES`）。 |
 | `MCP_TRANSPORT` | 否 | `stdio` | 传输模式：`stdio` 或 `http`（别名 `streamable-http`），可被 `--transport` / `--http` / `--stdio` 覆盖。 |
 | `MCP_HTTP_HOST` | 否 | `127.0.0.1` | Streamable HTTP 监听主机，可被 `--host` 覆盖。 |
 | `MCP_HTTP_PORT` | 否 | `3000` | Streamable HTTP 监听端口（传 `0` 自动分配随机端口），可被 `--port` 覆盖。 |
@@ -487,6 +487,8 @@ HTTP 模式下服务端不使用任何预置 `DEEPSEEK_API_KEY`，由客户端�
 | `MCP_HTTP_ALLOWED_ORIGINS` | 否 | 回环地址默认允许 localhost | 逗号分隔的允许 `Origin` 请求头主机名列表，用于防止 DNS 重绑定攻击。 |
 | `MCP_HTTP_AUTH_TOKEN` | 否 | — | 可选的静态 Bearer Token，用于保护 HTTP 端点访问；配置后客户端须通过 `X-DeepSeek-API-Key` 传入 DeepSeek API Key（该网关令牌绝不会转发给 DeepSeek）。 |
 | `MCP_HTTP_MAX_BODY_BYTES` | 否 | `4194304`（4 MiB） | Streamable HTTP 接口允许的最大 POST 请求体字节数（上传大体积 Base64 时可调大）。 |
+| `MCP_HTTP_MAX_TTS_BYTES` | 否 | `16777216`（16 MiB） | Streamable HTTP 模式下 `deepseek_tts` 在内存中转发上游音频的最大字节数（不落盘）。 |
+| `MCP_HTTP_MAX_CONCURRENT_REQUESTS` | 否 | `100` | Streamable HTTP 模式下 MCP 端点允许的最大并发请求数（设为 `0` 可关闭；不影响 `/health` 和 `/metrics`）。 |
 | `MCP_HTTP_LOG_LEVEL` | 否 | `info` | HTTP 模式控制台日志级别（`debug`、`info`、`warn`、`error` 或 `silent`），可被 `--log-level` 覆盖。 |
 | `MCP_HTTP_LOG_FORMAT` | 否 | `text` | HTTP 模式控制台日志格式（`text` 或 `json` NDJSON，输出至 `stderr`），可被 `--log-format` 覆盖。 |
 | `MCP_HTTP_METRICS_ENABLED` | 否 | `true` | 是否启用 Prometheus 指标端点（`true`/`false`/`1`/`0`），可被 `--metrics` 或 `--no-metrics` 覆盖。 |
@@ -552,7 +554,7 @@ MCP 工具调用属于单次请求/响应模式，因此推理类工具固定使
 
 - **可操作的错误信息且不盲目重试**：解析 OpenAI 兼容的 `{ error: { message, type, code } }` 错误体，将 HTTP `408`、`429`、`500`、`503` 与 `504`（及瞬态 OCR 错误）标记为可重试，并对 `400`（`Content Exists Risk`）、`401`、`402`、`403`、`404`、`413` 给出明确处理建议，不自动重试以避免重复计费或占满并发槽位。
 - **密钥脱敏**：`DEEPSEEK_API_KEY`、客户端透传的 API Key、`MCP_HTTP_AUTH_TOKEN` 与 `MCP_HTTP_METRICS_AUTH_TOKEN` 永不打印至 `stdout` 或 `stderr`，若上游错误响应意外回显密钥也会被替换为 `[REDACTED]`。
-- **Streamable HTTP 安全加固**：绝不使用服务端预置的 `DEEPSEEK_API_KEY`（仅转发客户端单次请求提供的 DeepSeek API Key），默认仅绑定 `127.0.0.1`，在回环地址上自动启用 `Host` 与 `Origin` DNS 重绑定校验，支持通过 `MCP_HTTP_AUTH_TOKEN` 进行恒定时间端点鉴权，并强制限制 POST 请求体大小（超限返回 `413`）。
+- **Streamable HTTP 安全加固**：绝不使用服务端预置的 `DEEPSEEK_API_KEY`（仅转发客户端单次请求提供的 DeepSeek API Key），禁用所有本地文件系统路径参数（`file_path`、`image_path`、`output_path`），`deepseek_tts` 不落盘并受 `MCP_HTTP_MAX_TTS_BYTES` 限制直接内存转发上游音频，默认仅绑定 `127.0.0.1`，在回环地址上自动启用 `Host` 与 `Origin` DNS 重绑定校验，支持通过 `MCP_HTTP_AUTH_TOKEN` 进行恒定时间端点鉴权，强制限制 POST 请求体大小（超限返回 `413`）与并发请求数（超限返回 `503`），配置 HTTP 超时/请求头上限，并为响应附带 `X-Content-Type-Options: nosniff` 与 `Cache-Control: no-store`。
 - **纯净 `stdio` 通道**：诊断日志仅输出至 `stderr`，`stdout` 严格保留给 MCP 协议帧。
 - **输入校验**：在读入内存或发起请求前拒绝带 `data:` 前缀的 Base64、包含凭据的 URL、含路径分隔符的上传 `filename` / `file_id` 以及超限文件。
 
