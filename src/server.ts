@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/server';
 import type { SkillsExtension } from '@modelcontextprotocol/server/ext/skills';
-import type { ArtifactStore } from './artifacts.js';
+import type { ArtifactBackend } from './artifacts.js';
 import { DeepSeekClient } from './client.js';
 import { loadConfig, type DeepSeekConfig } from './config.js';
 import type { RemoteFileFetcher } from './utils/remote-fetch.js';
@@ -58,10 +58,12 @@ export interface CreateServerOptions {
   maxBodyBytes?: number;
   /** Maximum upstream TTS audio bytes buffered in memory when allowLocalFiles is false. */
   maxTtsBytes?: number;
-  /** Optional in-memory ephemeral artifact store (HTTP mode). */
-  artifactStore?: ArtifactStore;
-  /** SHA-256 hash of the calling client's API key for per-caller artifact isolation. */
+  /** Optional ephemeral artifact store backend (HTTP mode: memory, redis, postgres, or hybrid). */
+  artifactStore?: ArtifactBackend;
+  /** Keyed HMAC-SHA256 hash of the calling client's API key for per-caller artifact isolation. */
   artifactOwnerKeyHash?: string;
+  /** Candidate HMAC hashes (e.g. primary + previous secret during key rotation). */
+  artifactOwnerKeyHashes?: readonly string[];
   /** Relative pathname prefix for HTTP artifact downloads (e.g. "/mcp/artifacts"). */
   artifactBasePath?: string;
   /** Optional public base URL for artifact downloads (e.g. "https://mcp.example.com/deepseek-tools/artifacts"). */
@@ -228,6 +230,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
   const maxTtsBytes = options.maxTtsBytes;
   const artifactStore = options.artifactStore;
   const artifactOwnerKeyHash = options.artifactOwnerKeyHash;
+  const artifactOwnerKeyHashes = options.artifactOwnerKeyHashes;
   const artifactBasePath = options.artifactBasePath;
   const artifactPublicBaseUrl = options.artifactPublicBaseUrl;
 
@@ -245,6 +248,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
       maxBodyBytes,
       artifactStore,
       artifactOwnerKeyHash,
+      artifactOwnerKeyHashes,
       artifactBasePath,
     });
     registerListFilesTool(server, client);
@@ -255,6 +259,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
       maxBodyBytes,
       artifactStore,
       artifactOwnerKeyHash,
+      artifactOwnerKeyHashes,
       artifactBasePath,
     });
     registerFetchTool(server, client);
@@ -265,6 +270,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
       maxBodyBytes,
       artifactStore,
       artifactOwnerKeyHash,
+      artifactOwnerKeyHashes,
       artifactBasePath,
     });
     registerTtsTool(server, client, {
@@ -282,6 +288,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
       maxBodyBytes,
       artifactStore,
       artifactOwnerKeyHash,
+      artifactOwnerKeyHashes,
       artifactBasePath,
     });
   } finally {

@@ -27,7 +27,7 @@ import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
-import type { ArtifactStore } from '../artifacts.js';
+import type { ArtifactBackend } from '../artifacts.js';
 import type { TtsFormat } from '../types.js';
 import { fetchRemoteFile, type RemoteFileFetcher } from './remote-fetch.js';
 import { ValidationError, sanitizeFilename } from './validation.js';
@@ -637,8 +637,9 @@ export interface BinaryInputOptions {
   signal?: AbortSignal;
   remoteFileFetcher?: RemoteFileFetcher;
   remoteFetchTimeoutMs?: number;
-  artifactStore?: ArtifactStore;
+  artifactStore?: ArtifactBackend;
   ownerKeyHash?: string;
+  ownerKeyHashes?: readonly string[];
 }
 
 export interface BinaryBlobInputOptions extends BinaryInputOptions {
@@ -657,20 +658,26 @@ export interface ResolveTtsOutputPathOptions {
   signal?: AbortSignal;
 }
 
-function resolveArtifactBuffer(
+async function resolveArtifactBuffer(
   options: BinaryInputOptions,
-): { data: Buffer; filename: string } {
+): Promise<{ data: Buffer; filename: string }> {
   if (!options.artifactStore) {
     throw new ValidationError(
       `artifact_id is not available for ${options.label} because HTTP artifact storage is disabled.`,
     );
   }
-  if (!options.ownerKeyHash) {
+  const ownerHashes =
+    options.ownerKeyHashes && options.ownerKeyHashes.length > 0
+      ? options.ownerKeyHashes
+      : options.ownerKeyHash
+        ? [options.ownerKeyHash]
+        : [];
+  if (ownerHashes.length === 0) {
     throw new ValidationError(
       `artifact_id requires client API key authentication for ${options.label}.`,
     );
   }
-  const entry = options.artifactStore.get(options.artifactId!, options.ownerKeyHash);
+  const entry = await options.artifactStore.get(options.artifactId!, ownerHashes);
   if (!entry) {
     throw new ValidationError(
       `Invalid artifact_id for ${options.label}: artifact not found, expired, or not owned by this API key.`,
@@ -767,7 +774,7 @@ export async function resolveBinaryInput(
   }
 
   if (source === 'artifact') {
-    return resolveArtifactBuffer(options);
+    return await resolveArtifactBuffer(options);
   }
 
   if (options.filename === undefined) {
@@ -846,7 +853,7 @@ export async function resolveBinaryBlobInput(
   }
 
   if (source === 'artifact') {
-    const entry = resolveArtifactBuffer(options);
+    const entry = await resolveArtifactBuffer(options);
     if (options.validateSize) {
       await options.validateSize(entry.data.byteLength, async () =>
         new Uint8Array(

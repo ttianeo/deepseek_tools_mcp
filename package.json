@@ -57,7 +57,12 @@
   "devDependencies": {
     "@modelcontextprotocol/client": "^2.6.0",
     "@types/node": "^22.0.0",
+    "@types/pg": "^8.23.1",
     "typescript": "^5.9.0",
     "vitest": "^5.1.2"
+  },
+  "optionalDependencies": {
+    "ioredis": "^6.2.0",
+    "pg": "^8.23.1"
   }
 }

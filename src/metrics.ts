@@ -17,7 +17,7 @@ export type MetricType = 'counter' | 'gauge' | 'histogram';
 
 export type LabelValues<L extends string = string> = Record<L, string>;
 
-export type HttpRouteLabel = 'mcp' | 'artifacts' | 'health' | 'metrics' | 'unmatched';
+export type HttpRouteLabel = 'mcp' | 'artifacts' | 'health' | 'ready' | 'metrics' | 'unmatched';
 
 export type HttpRejectionReason =
   | 'host'
@@ -31,6 +31,15 @@ export type HttpRejectionReason =
   | 'method_not_allowed';
 
 export type ToolCallOutcome = 'ok' | 'error';
+
+export type ArtifactOpOutcome = 'ok' | 'miss' | 'error';
+
+export interface ObserveArtifactOpInput {
+  backend: string;
+  op: 'put' | 'get' | 'delete' | 'ping';
+  outcome: ArtifactOpOutcome;
+  durationSeconds: number;
+}
 
 export interface NormalizeHttpRouteOptions {
   mcpPath: string;
@@ -116,6 +125,9 @@ export function normalizeHttpRoute(
   const healthPath = options.healthPath ?? '/health';
   if (options.mcpPath !== healthPath && pathname === healthPath) {
     return 'health';
+  }
+  if (options.mcpPath !== '/ready' && pathname === '/ready') {
+    return 'ready';
   }
   if (options.metricsEnabled && options.metricsPath && pathname === options.metricsPath) {
     return 'metrics';
@@ -602,6 +614,10 @@ export class MetricsRegistry {
   readonly upstreamRequestsTotal: Counter<'method' | 'endpoint' | 'status' | 'outcome'>;
   readonly upstreamRequestDurationSeconds: Histogram<'method' | 'endpoint'>;
 
+  // Artifact backend metrics
+  readonly artifactOpsTotal: Counter<'backend' | 'op' | 'outcome'>;
+  readonly artifactOpDurationSeconds: Histogram<'backend' | 'op'>;
+
   // Build info & process metrics
   readonly buildInfo: Gauge<'name' | 'version' | 'node_version'>;
   readonly processUptimeSeconds?: Gauge;
@@ -684,6 +700,22 @@ export class MetricsRegistry {
         name: 'deepseek_mcp_upstream_request_duration_seconds',
         help: 'Upstream DeepSeek API request duration in seconds.',
         labelNames: ['method', 'endpoint'] as const,
+      }),
+    );
+
+    // Artifact backend metrics
+    this.artifactOpsTotal = this.register(
+      new Counter({
+        name: 'deepseek_mcp_artifact_ops_total',
+        help: 'Total number of artifact store operations.',
+        labelNames: ['backend', 'op', 'outcome'] as const,
+      }),
+    );
+    this.artifactOpDurationSeconds = this.register(
+      new Histogram({
+        name: 'deepseek_mcp_artifact_op_duration_seconds',
+        help: 'Artifact store operation duration in seconds.',
+        labelNames: ['backend', 'op'] as const,
       }),
     );
 
@@ -826,6 +858,19 @@ export class MetricsRegistry {
     if (Number.isFinite(input.durationSeconds)) {
       this.upstreamRequestDurationSeconds.observe(
         { method, endpoint: input.endpoint },
+        Math.max(0, input.durationSeconds),
+      );
+    }
+  }
+
+  observeArtifactOp(input: ObserveArtifactOpInput): void {
+    this.artifactOpsTotal.inc(
+      { backend: input.backend, op: input.op, outcome: input.outcome },
+      1,
+    );
+    if (Number.isFinite(input.durationSeconds)) {
+      this.artifactOpDurationSeconds.observe(
+        { backend: input.backend, op: input.op },
         Math.max(0, input.durationSeconds),
       );
     }

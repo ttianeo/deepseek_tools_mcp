@@ -3,7 +3,7 @@
 
 import type { McpServer, ServerContext } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
-import type { ArtifactStore } from '../artifacts.js';
+import type { ArtifactBackend } from '../artifacts.js';
 import type { DeepSeekClient } from '../client.js';
 import {
   DEFAULT_HTTP_MAX_BODY_BYTES,
@@ -239,8 +239,9 @@ export interface RegisterCreateFileToolOptions {
   allowRemoteFileUrls?: boolean;
   remoteFileFetcher?: RemoteFileFetcher;
   maxBodyBytes?: number;
-  artifactStore?: ArtifactStore;
+  artifactStore?: ArtifactBackend;
   artifactOwnerKeyHash?: string;
+  artifactOwnerKeyHashes?: readonly string[];
   artifactBasePath?: string;
 }
 
@@ -327,6 +328,7 @@ export function registerCreateFileTool(
           remoteFetchTimeoutMs: config.timeoutMs,
           artifactStore: options.artifactStore,
           ownerKeyHash: options.artifactOwnerKeyHash,
+          ownerKeyHashes: options.artifactOwnerKeyHashes,
           maxBytes: isUserData ? MAX_FILE_USER_DATA_IMAGE_BYTES : MAX_FILE_DOCUMENT_BYTES,
           validateSize: isUserData
             ? async (byteLength, readHeader) => {

@@ -38,6 +38,17 @@ export const DEFAULT_HTTP_ARTIFACTS_ENABLED = true;
 export const DEFAULT_HTTP_ARTIFACT_TTL_SECONDS = 600; // 10 minutes
 export const DEFAULT_HTTP_ARTIFACT_MAX_TOTAL_BYTES = 128 * 1024 * 1024; // 128 MiB
 export const DEFAULT_HTTP_ARTIFACT_MAX_ITEM_BYTES = 100 * 1024 * 1024; // 100 MiB
+export const DEFAULT_HTTP_ARTIFACT_STORE: ArtifactStoreMode = 'memory';
+export const DEFAULT_HTTP_ARTIFACT_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB
+export const DEFAULT_HTTP_ARTIFACT_CACHE_MAX_ITEM_BYTES = 4 * 1024 * 1024; // 4 MiB
+export const DEFAULT_HTTP_ARTIFACT_SWEEP_INTERVAL_MS = 30_000;
+export const DEFAULT_HTTP_REDIS_KEY_PREFIX = 'deepseek-mcp:art:';
+export const DEFAULT_HTTP_PG_SCHEMA = 'public';
+export const DEFAULT_HTTP_PG_TABLE_PREFIX = 'deepseek_mcp_';
+export const DEFAULT_HTTP_PG_UNLOGGED = true;
+export const DEFAULT_HTTP_PG_AUTO_MIGRATE = true;
+export const DEFAULT_HTTP_PG_POOL_MAX = 10;
+export const MIN_ARTIFACT_HMAC_SECRET_BYTES = 32;
 export const DEFAULT_HTTP_ALLOW_REMOTE_FILE_URLS = true;
 
 export const MAX_URL_LENGTH = 8_192;
@@ -214,6 +225,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): DeepSeekConfig
 
 export type TransportMode = 'stdio' | 'http';
 
+export type ArtifactStoreMode = 'memory' | 'redis' | 'postgres' | 'hybrid';
+
 export interface HttpServerConfig {
   host: string;
   port: number;
@@ -229,10 +242,24 @@ export interface HttpServerConfig {
   maxTtsBytes: number;
   maxConcurrentRequests: number;
   artifactsEnabled: boolean;
+  artifactStore: ArtifactStoreMode;
+  artifactHmacSecret?: string;
+  artifactHmacSecretPrevious?: string;
   artifactTtlSeconds: number;
   artifactMaxTotalBytes: number;
   artifactMaxOwnerBytes?: number;
   artifactMaxItemBytes: number;
+  artifactChunkBytes: number;
+  artifactCacheMaxItemBytes: number;
+  artifactSweepIntervalMs: number;
+  redisUrl?: string;
+  redisKeyPrefix: string;
+  pgUrl?: string;
+  pgSchema: string;
+  pgTablePrefix: string;
+  pgUnlogged: boolean;
+  pgAutoMigrate: boolean;
+  pgPoolMax: number;
   allowRemoteFileUrls: boolean;
   logLevel: LogLevel;
   logFormat: LogFormat;
@@ -259,6 +286,71 @@ export interface CliOptions {
 
 const VALID_LOG_LEVELS = new Set<LogLevel>(['debug', 'info', 'warn', 'error', 'silent']);
 const VALID_LOG_FORMATS = new Set<LogFormat>(['text', 'json']);
+const VALID_ARTIFACT_STORES = new Set<ArtifactStoreMode>(['memory', 'redis', 'postgres', 'hybrid']);
+const SQL_IDENTIFIER_PATTERN = /^[a-z_][a-z0-9_]*$/;
+const SQL_PREFIX_PATTERN = /^[a-z_][a-z0-9_]*$/i;
+
+function parseArtifactStoreValue(raw: string | undefined): ArtifactStoreMode {
+  if (raw === undefined || raw.trim() === '') {
+    return DEFAULT_HTTP_ARTIFACT_STORE;
+  }
+  const normalized = raw.trim().toLowerCase() as ArtifactStoreMode;
+  if (VALID_ARTIFACT_STORES.has(normalized)) {
+    return normalized;
+  }
+  throw new Error(
+    `Invalid environment variable MCP_HTTP_ARTIFACT_STORE: expected one of "memory", "redis", "postgres", or "hybrid", received "${raw}".`,
+  );
+}
+
+function validateConnectionUrl(
+  raw: string | undefined,
+  envName: string,
+  allowedProtocols: readonly string[],
+): string | undefined {
+  if (raw === undefined || raw.trim() === '') {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid environment variable ${envName}: not a valid URL.`);
+  }
+  if (!allowedProtocols.includes(parsed.protocol)) {
+    throw new Error(
+      `Invalid environment variable ${envName}: protocol must be one of ${allowedProtocols.join(', ')}.`,
+    );
+  }
+  return trimmed;
+}
+
+function validateSqlIdentifier(raw: string | undefined, envName: string, fallback: string): string {
+  if (raw === undefined || raw.trim() === '') {
+    return fallback;
+  }
+  const trimmed = raw.trim();
+  if (!SQL_IDENTIFIER_PATTERN.test(trimmed) || trimmed.length > 63) {
+    throw new Error(
+      `Invalid environment variable ${envName}: must match /^[a-z_][a-z0-9_]*$/ (max 63 chars), received "${raw}".`,
+    );
+  }
+  return trimmed;
+}
+
+function validateSqlPrefix(raw: string | undefined, envName: string, fallback: string): string {
+  if (raw === undefined || raw.trim() === '') {
+    return fallback;
+  }
+  const trimmed = raw.trim();
+  if (!SQL_PREFIX_PATTERN.test(trimmed) || trimmed.length > 32) {
+    throw new Error(
+      `Invalid environment variable ${envName}: must match /^[a-z_][a-z0-9_]*$/i (max 32 chars), received "${raw}".`,
+    );
+  }
+  return trimmed.toLowerCase();
+}
 
 function parseLogLevelValue(raw: string, source: string): LogLevel {
   const normalized = raw.trim().toLowerCase() as LogLevel;
@@ -582,6 +674,11 @@ export function loadHttpConfig(
         `Invalid HTTP metrics configuration: metrics path "${metricsPath}" must not collide with health endpoint "/health".`,
       );
     }
+    if (metricsPath === '/ready') {
+      throw new Error(
+        `Invalid HTTP metrics configuration: metrics path "${metricsPath}" must not collide with readiness endpoint "/ready".`,
+      );
+    }
     if (artifactsEnabled) {
       const artifactsBase = pathValue === '/' ? '/artifacts' : `${pathValue}/artifacts`;
       if (metricsPath === artifactsBase || metricsPath.startsWith(`${artifactsBase}/`)) {
@@ -597,6 +694,89 @@ export function loadHttpConfig(
     'MCP_HTTP_ALLOW_INSECURE_NON_LOOPBACK',
     DEFAULT_HTTP_ALLOW_INSECURE_NON_LOOPBACK,
   );
+
+  const artifactStore = parseArtifactStoreValue(env.MCP_HTTP_ARTIFACT_STORE);
+  const rawHmacSecret = env.MCP_HTTP_ARTIFACT_HMAC_SECRET?.trim();
+  const artifactHmacSecret = rawHmacSecret && rawHmacSecret.length > 0 ? rawHmacSecret : undefined;
+  const rawHmacSecretPrev = env.MCP_HTTP_ARTIFACT_HMAC_SECRET_PREVIOUS?.trim();
+  const artifactHmacSecretPrevious =
+    rawHmacSecretPrev && rawHmacSecretPrev.length > 0 ? rawHmacSecretPrev : undefined;
+  const redisUrl = validateConnectionUrl(env.MCP_HTTP_REDIS_URL, 'MCP_HTTP_REDIS_URL', [
+    'redis:',
+    'rediss:',
+  ]);
+  const redisKeyPrefix =
+    env.MCP_HTTP_REDIS_KEY_PREFIX !== undefined && env.MCP_HTTP_REDIS_KEY_PREFIX.trim() !== ''
+      ? env.MCP_HTTP_REDIS_KEY_PREFIX.trim()
+      : DEFAULT_HTTP_REDIS_KEY_PREFIX;
+  const pgUrl = validateConnectionUrl(env.MCP_HTTP_PG_URL, 'MCP_HTTP_PG_URL', [
+    'postgres:',
+    'postgresql:',
+  ]);
+  const pgSchema = validateSqlIdentifier(
+    env.MCP_HTTP_PG_SCHEMA,
+    'MCP_HTTP_PG_SCHEMA',
+    DEFAULT_HTTP_PG_SCHEMA,
+  );
+  const pgTablePrefix = validateSqlPrefix(
+    env.MCP_HTTP_PG_TABLE_PREFIX,
+    'MCP_HTTP_PG_TABLE_PREFIX',
+    DEFAULT_HTTP_PG_TABLE_PREFIX,
+  );
+  const pgUnlogged = parseBooleanEnv(
+    env.MCP_HTTP_PG_UNLOGGED,
+    'MCP_HTTP_PG_UNLOGGED',
+    DEFAULT_HTTP_PG_UNLOGGED,
+  );
+  const pgAutoMigrate = parseBooleanEnv(
+    env.MCP_HTTP_PG_AUTO_MIGRATE,
+    'MCP_HTTP_PG_AUTO_MIGRATE',
+    DEFAULT_HTTP_PG_AUTO_MIGRATE,
+  );
+  const pgPoolMax = parseIntegerEnv(
+    env.MCP_HTTP_PG_POOL_MAX,
+    'MCP_HTTP_PG_POOL_MAX',
+    DEFAULT_HTTP_PG_POOL_MAX,
+    1,
+    200,
+  );
+
+  if (artifactsEnabled && artifactStore !== 'memory') {
+    if (
+      !artifactHmacSecret ||
+      Buffer.byteLength(artifactHmacSecret, 'utf8') < MIN_ARTIFACT_HMAC_SECRET_BYTES
+    ) {
+      throw new Error(
+        `Invalid artifact store configuration: MCP_HTTP_ARTIFACT_HMAC_SECRET (at least ${MIN_ARTIFACT_HMAC_SECRET_BYTES} bytes) is required when MCP_HTTP_ARTIFACT_STORE="${artifactStore}".`,
+      );
+    }
+    if ((artifactStore === 'redis' || artifactStore === 'hybrid') && !redisUrl) {
+      throw new Error(
+        `Invalid artifact store configuration: MCP_HTTP_REDIS_URL is required when MCP_HTTP_ARTIFACT_STORE="${artifactStore}".`,
+      );
+    }
+    if ((artifactStore === 'postgres' || artifactStore === 'hybrid') && !pgUrl) {
+      throw new Error(
+        `Invalid artifact store configuration: MCP_HTTP_PG_URL is required when MCP_HTTP_ARTIFACT_STORE="${artifactStore}".`,
+      );
+    }
+  }
+  if (
+    artifactHmacSecret &&
+    Buffer.byteLength(artifactHmacSecret, 'utf8') < MIN_ARTIFACT_HMAC_SECRET_BYTES
+  ) {
+    throw new Error(
+      `Invalid environment variable MCP_HTTP_ARTIFACT_HMAC_SECRET: must be at least ${MIN_ARTIFACT_HMAC_SECRET_BYTES} bytes.`,
+    );
+  }
+  if (
+    artifactHmacSecretPrevious &&
+    Buffer.byteLength(artifactHmacSecretPrevious, 'utf8') < MIN_ARTIFACT_HMAC_SECRET_BYTES
+  ) {
+    throw new Error(
+      `Invalid environment variable MCP_HTTP_ARTIFACT_HMAC_SECRET_PREVIOUS: must be at least ${MIN_ARTIFACT_HMAC_SECRET_BYTES} bytes.`,
+    );
+  }
 
   return {
     host,
@@ -640,6 +820,9 @@ export function loadHttpConfig(
       0,
     ),
     artifactsEnabled,
+    artifactStore,
+    artifactHmacSecret,
+    artifactHmacSecretPrevious,
     artifactTtlSeconds: parseIntegerEnv(
       env.MCP_HTTP_ARTIFACT_TTL_SECONDS,
       'MCP_HTTP_ARTIFACT_TTL_SECONDS',
@@ -664,6 +847,34 @@ export function loadHttpConfig(
       DEFAULT_HTTP_ARTIFACT_MAX_ITEM_BYTES,
       1,
     ),
+    artifactChunkBytes: parseIntegerEnv(
+      env.MCP_HTTP_ARTIFACT_CHUNK_BYTES,
+      'MCP_HTTP_ARTIFACT_CHUNK_BYTES',
+      DEFAULT_HTTP_ARTIFACT_CHUNK_BYTES,
+      1024,
+      64 * 1024 * 1024,
+    ),
+    artifactCacheMaxItemBytes: parseIntegerEnv(
+      env.MCP_HTTP_ARTIFACT_CACHE_MAX_ITEM_BYTES,
+      'MCP_HTTP_ARTIFACT_CACHE_MAX_ITEM_BYTES',
+      DEFAULT_HTTP_ARTIFACT_CACHE_MAX_ITEM_BYTES,
+      0,
+    ),
+    artifactSweepIntervalMs: parseIntegerEnv(
+      env.MCP_HTTP_ARTIFACT_SWEEP_INTERVAL_MS,
+      'MCP_HTTP_ARTIFACT_SWEEP_INTERVAL_MS',
+      DEFAULT_HTTP_ARTIFACT_SWEEP_INTERVAL_MS,
+      0,
+      MAX_TIMEOUT_MS,
+    ),
+    redisUrl,
+    redisKeyPrefix,
+    pgUrl,
+    pgSchema,
+    pgTablePrefix,
+    pgUnlogged,
+    pgAutoMigrate,
+    pgPoolMax,
     allowRemoteFileUrls,
     logLevel,
     logFormat,

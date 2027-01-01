@@ -3,7 +3,7 @@
 
 import type { McpServer, ServerContext } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
-import type { ArtifactStore } from '../artifacts.js';
+import type { ArtifactBackend } from '../artifacts.js';
 import type { DeepSeekClient } from '../client.js';
 import {
   DEFAULT_HTTP_MAX_BODY_BYTES,
@@ -334,8 +334,9 @@ interface BuildSearchPayloadContext {
   allowLocalFiles: boolean;
   allowedLocalDirs?: readonly string[];
   signal?: AbortSignal;
-  artifactStore?: ArtifactStore;
+  artifactStore?: ArtifactBackend;
   artifactOwnerKeyHash?: string;
+  artifactOwnerKeyHashes?: readonly string[];
 }
 
 async function buildSearchPayloadRawBody(
@@ -381,10 +382,16 @@ async function buildSearchPayloadRawBody(
           'artifact_id is not available because HTTP artifact storage is disabled.',
         );
       }
-      if (!ctx.artifactOwnerKeyHash) {
+      const ownerHashes =
+        ctx.artifactOwnerKeyHashes && ctx.artifactOwnerKeyHashes.length > 0
+          ? ctx.artifactOwnerKeyHashes
+          : ctx.artifactOwnerKeyHash
+            ? [ctx.artifactOwnerKeyHash]
+            : [];
+      if (ownerHashes.length === 0) {
         throw new ValidationError('artifact_id requires client API key authentication.');
       }
-      const entry = ctx.artifactStore.get(input.artifact_id, ctx.artifactOwnerKeyHash);
+      const entry = await ctx.artifactStore.get(input.artifact_id, ownerHashes);
       if (!entry) {
         throw new ValidationError(
           'Invalid artifact_id for image search: artifact not found, expired, or not owned by this API key.',
@@ -463,8 +470,9 @@ function applyMaxSummaryChars(result: SearchResponse, maxSummaryChars: number): 
 export interface RegisterSearchToolOptions {
   allowLocalFiles?: boolean;
   maxBodyBytes?: number;
-  artifactStore?: ArtifactStore;
+  artifactStore?: ArtifactBackend;
   artifactOwnerKeyHash?: string;
+  artifactOwnerKeyHashes?: readonly string[];
   artifactBasePath?: string;
 }
 
@@ -516,6 +524,7 @@ export function registerSearchTool(
           signal,
           artifactStore: options.artifactStore,
           artifactOwnerKeyHash: options.artifactOwnerKeyHash,
+          artifactOwnerKeyHashes: options.artifactOwnerKeyHashes,
         });
         const rawResult = await client.requestJson<SearchResponse>('/v1/tools/search', {
           method: 'POST',

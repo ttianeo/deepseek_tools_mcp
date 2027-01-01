@@ -9,8 +9,12 @@ import {
   DEFAULT_FILES_TIMEOUT_MS,
   DEFAULT_HTTP_ALLOW_INSECURE_NON_LOOPBACK,
   DEFAULT_HTTP_ALLOW_REMOTE_FILE_URLS,
+  DEFAULT_HTTP_ARTIFACT_CACHE_MAX_ITEM_BYTES,
+  DEFAULT_HTTP_ARTIFACT_CHUNK_BYTES,
   DEFAULT_HTTP_ARTIFACT_MAX_ITEM_BYTES,
   DEFAULT_HTTP_ARTIFACT_MAX_TOTAL_BYTES,
+  DEFAULT_HTTP_ARTIFACT_STORE,
+  DEFAULT_HTTP_ARTIFACT_SWEEP_INTERVAL_MS,
   DEFAULT_HTTP_ARTIFACT_TTL_SECONDS,
   DEFAULT_HTTP_ARTIFACTS_ENABLED,
   DEFAULT_HTTP_BODY_TIMEOUT_MS,
@@ -24,7 +28,13 @@ import {
   DEFAULT_HTTP_METRICS_ENABLED,
   DEFAULT_HTTP_METRICS_PATH,
   DEFAULT_HTTP_PATH,
+  DEFAULT_HTTP_PG_AUTO_MIGRATE,
+  DEFAULT_HTTP_PG_POOL_MAX,
+  DEFAULT_HTTP_PG_SCHEMA,
+  DEFAULT_HTTP_PG_TABLE_PREFIX,
+  DEFAULT_HTTP_PG_UNLOGGED,
   DEFAULT_HTTP_PORT,
+  DEFAULT_HTTP_REDIS_KEY_PREFIX,
   DEFAULT_INFERENCE_TIMEOUT_MS,
   DEFAULT_OCR_TIMEOUT_MS,
   DEFAULT_TIMEOUT_MS,
@@ -78,10 +88,24 @@ HTTP environment variables:
   MCP_HTTP_MAX_TTS_BYTES         Max in-memory TTS audio response bytes (default: ${DEFAULT_HTTP_MAX_TTS_BYTES})
   MCP_HTTP_MAX_CONCURRENT_REQUESTS  Max concurrent MCP requests (0 to disable; default: ${DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS})
   MCP_HTTP_ARTIFACTS_ENABLED     Enable in-memory artifact upload/download routes ("true"|"false"|"1"|"0"; default: ${DEFAULT_HTTP_ARTIFACTS_ENABLED})
-  MCP_HTTP_ARTIFACT_TTL_SECONDS  In-memory artifact lifetime in seconds (default: ${DEFAULT_HTTP_ARTIFACT_TTL_SECONDS})
-  MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES  Max total RAM across all in-memory artifacts (default: ${DEFAULT_HTTP_ARTIFACT_MAX_TOTAL_BYTES})
-  MCP_HTTP_ARTIFACT_MAX_OWNER_BYTES  Optional per-owner RAM quota in bytes (default: min(maxTotalBytes, max(maxItemBytes, floor(maxTotalBytes / 2))))
+  MCP_HTTP_ARTIFACT_STORE        Artifact backend: "memory", "redis", "postgres", or "hybrid" (default: ${DEFAULT_HTTP_ARTIFACT_STORE})
+  MCP_HTTP_ARTIFACT_HMAC_SECRET  Shared HMAC secret (>=32 bytes) required for non-memory artifact stores
+  MCP_HTTP_ARTIFACT_HMAC_SECRET_PREVIOUS  Optional previous HMAC secret for zero-downtime key rotation
+  MCP_HTTP_ARTIFACT_TTL_SECONDS  Artifact lifetime in seconds (default: ${DEFAULT_HTTP_ARTIFACT_TTL_SECONDS})
+  MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES  Max total bytes across all artifacts (default: ${DEFAULT_HTTP_ARTIFACT_MAX_TOTAL_BYTES})
+  MCP_HTTP_ARTIFACT_MAX_OWNER_BYTES  Optional per-owner byte quota (default: min(maxTotalBytes, max(maxItemBytes, floor(maxTotalBytes / 2))))
   MCP_HTTP_ARTIFACT_MAX_ITEM_BYTES   Max single artifact size in bytes (default: ${DEFAULT_HTTP_ARTIFACT_MAX_ITEM_BYTES})
+  MCP_HTTP_ARTIFACT_CHUNK_BYTES  Binary chunk size for redis/postgres backends (default: ${DEFAULT_HTTP_ARTIFACT_CHUNK_BYTES})
+  MCP_HTTP_ARTIFACT_CACHE_MAX_ITEM_BYTES  Max artifact size cached in Redis under hybrid mode (default: ${DEFAULT_HTTP_ARTIFACT_CACHE_MAX_ITEM_BYTES})
+  MCP_HTTP_ARTIFACT_SWEEP_INTERVAL_MS  Background expired artifact sweep interval in ms (default: ${DEFAULT_HTTP_ARTIFACT_SWEEP_INTERVAL_MS})
+  MCP_HTTP_REDIS_URL             Redis URL (redis:// or rediss://) for "redis" or "hybrid" store
+  MCP_HTTP_REDIS_KEY_PREFIX      Redis key prefix (default: ${DEFAULT_HTTP_REDIS_KEY_PREFIX})
+  MCP_HTTP_PG_URL                PostgreSQL URL (postgres:// or postgresql://) for "postgres" or "hybrid" store
+  MCP_HTTP_PG_SCHEMA             PostgreSQL schema name (default: ${DEFAULT_HTTP_PG_SCHEMA})
+  MCP_HTTP_PG_TABLE_PREFIX       PostgreSQL table prefix (default: ${DEFAULT_HTTP_PG_TABLE_PREFIX})
+  MCP_HTTP_PG_UNLOGGED           Use UNLOGGED tables for PostgreSQL artifacts ("true"|"false"; default: ${DEFAULT_HTTP_PG_UNLOGGED})
+  MCP_HTTP_PG_AUTO_MIGRATE       Auto-run idempotent DDL on startup ("true"|"false"; default: ${DEFAULT_HTTP_PG_AUTO_MIGRATE})
+  MCP_HTTP_PG_POOL_MAX           PostgreSQL pool max connections (default: ${DEFAULT_HTTP_PG_POOL_MAX})
   MCP_HTTP_ALLOW_REMOTE_FILE_URLS    Allow SSRF-protected file_url downloads in HTTP mode ("true"|"false"|"1"|"0"; default: ${DEFAULT_HTTP_ALLOW_REMOTE_FILE_URLS})
   MCP_HTTP_LOG_LEVEL             Console log level (debug|info|warn|error|silent; default: ${DEFAULT_HTTP_LOG_LEVEL})
   MCP_HTTP_LOG_FORMAT            Console log format (text|json; default: ${DEFAULT_HTTP_LOG_FORMAT})
@@ -171,7 +195,15 @@ async function main(): Promise<void> {
   }
 
   const httpConfig = loadHttpConfig(process.env, cli);
-  const secrets = [config.apiKey, httpConfig.authToken, httpConfig.metricsAuthToken];
+  const secrets = [
+    config.apiKey,
+    httpConfig.authToken,
+    httpConfig.metricsAuthToken,
+    httpConfig.artifactHmacSecret,
+    httpConfig.artifactHmacSecretPrevious,
+    httpConfig.redisUrl,
+    httpConfig.pgUrl,
+  ];
   const logger = createConsoleLogger({
     level: httpConfig.logLevel,
     format: httpConfig.logFormat,
@@ -189,6 +221,7 @@ async function main(): Promise<void> {
       url: running.url,
       ...(running.artifactsUrl ? { artifacts_url: running.artifactsUrl } : {}),
       ...(running.metricsUrl ? { metrics_url: running.metricsUrl } : {}),
+      artifact_store: httpConfig.artifactStore,
       ...(running.skills instanceof SkillCatalog
         ? { skills_count: running.skills.entries.length }
         : {}),
@@ -216,6 +249,13 @@ async function main(): Promise<void> {
     );
   }
   if (!isLoopbackHost(httpConfig.host)) {
+    if (httpConfig.artifactsEnabled && httpConfig.artifactStore === 'memory') {
+      logger.warn(
+        'server.config.warning',
+        { reason: 'memory_artifact_store_non_loopback', artifact_store: 'memory' },
+        'Using in-memory artifact store on a non-loopback host. For multi-replica horizontal scaling, configure MCP_HTTP_ARTIFACT_STORE="redis", "postgres", or "hybrid" with a shared MCP_HTTP_ARTIFACT_HMAC_SECRET.',
+      );
+    }
     const missingGuards: string[] = [];
     if (!httpConfig.allowedHosts) {
       missingGuards.push('MCP_HTTP_ALLOWED_HOSTS');
@@ -275,6 +315,10 @@ void main().catch((error: unknown) => {
     process.env.DEEPSEEK_API_KEY,
     process.env.MCP_HTTP_AUTH_TOKEN,
     process.env.MCP_HTTP_METRICS_AUTH_TOKEN,
+    process.env.MCP_HTTP_ARTIFACT_HMAC_SECRET,
+    process.env.MCP_HTTP_ARTIFACT_HMAC_SECRET_PREVIOUS,
+    process.env.MCP_HTTP_REDIS_URL,
+    process.env.MCP_HTTP_PG_URL,
   ]);
   console.error(`Failed to start deepseek-tools-mcp: ${message}`);
   process.exit(1);

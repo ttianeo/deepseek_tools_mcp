@@ -1957,7 +1957,7 @@ describe('DeepSeek MCP tools', () => {
       ttlMs: 60_000,
     });
     cleanups.push(async () => {
-      artifactStore.close();
+      await artifactStore.close();
     });
     const httpFetchMock = vi.fn<FetchLike>().mockResolvedValueOnce(
       new Response(Buffer.alloc(128, 3), {

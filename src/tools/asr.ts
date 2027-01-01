@@ -3,7 +3,7 @@
 
 import type { McpServer, ServerContext } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
-import type { ArtifactStore } from '../artifacts.js';
+import type { ArtifactBackend } from '../artifacts.js';
 import type { DeepSeekClient } from '../client.js';
 import {
   DEFAULT_HTTP_MAX_BODY_BYTES,
@@ -202,8 +202,9 @@ export interface RegisterAsrToolOptions {
   allowRemoteFileUrls?: boolean;
   remoteFileFetcher?: RemoteFileFetcher;
   maxBodyBytes?: number;
-  artifactStore?: ArtifactStore;
+  artifactStore?: ArtifactBackend;
   artifactOwnerKeyHash?: string;
+  artifactOwnerKeyHashes?: readonly string[];
   artifactBasePath?: string;
 }
 
@@ -286,6 +287,7 @@ export function registerAsrTool(
           remoteFetchTimeoutMs: config.timeoutMs,
           artifactStore: options.artifactStore,
           ownerKeyHash: options.artifactOwnerKeyHash,
+          ownerKeyHashes: options.artifactOwnerKeyHashes,
           maxBytes: MAX_ASR_FILE_BYTES,
           label: 'ASR',
         });

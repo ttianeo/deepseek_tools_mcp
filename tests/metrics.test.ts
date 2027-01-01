@@ -70,6 +70,9 @@ describe('Prometheus primitives', () => {
       normalizeHttpRoute('/health', { mcpPath: '/mcp', metricsEnabled: true, metricsPath: '/metrics' }),
     ).toBe('health');
     expect(
+      normalizeHttpRoute('/ready', { mcpPath: '/mcp', metricsEnabled: true, metricsPath: '/metrics' }),
+    ).toBe('ready');
+    expect(
       normalizeHttpRoute('/metrics', { mcpPath: '/mcp', metricsEnabled: true, metricsPath: '/metrics' }),
     ).toBe('metrics');
     expect(

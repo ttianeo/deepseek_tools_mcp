@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { McpServer, ServerContext } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
-import type { ArtifactStore } from '../artifacts.js';
+import { isArtifactBackendError, type ArtifactBackend } from '../artifacts.js';
 import { DeepSeekApiError, type DeepSeekClient } from '../client.js';
 import {
   DEFAULT_HTTP_MAX_TTS_BYTES,
@@ -195,7 +195,7 @@ export const ttsRemoteOutputSchema = z.looseObject({
 export interface RegisterTtsToolOptions {
   allowLocalFiles?: boolean;
   maxTtsBytes?: number;
-  artifactStore?: ArtifactStore;
+  artifactStore?: ArtifactBackend;
   artifactOwnerKeyHash?: string;
   artifactBasePath?: string;
   artifactPublicBaseUrl?: string;
@@ -348,7 +348,7 @@ export function registerTtsTool(
 
               if (options.artifactStore && options.artifactOwnerKeyHash) {
                 try {
-                  const stored = options.artifactStore.put({
+                  const stored = await options.artifactStore.put({
                     data: audioBuffer,
                     filename: buildGeneratedAudioFilename(input.format),
                     mimeType,
@@ -361,7 +361,11 @@ export function registerTtsTool(
                     downloadUrl = `${options.artifactPublicBaseUrl}/${stored.artifact_id}`;
                   }
                 } catch (err) {
-                  artifactStoreFailure = err instanceof Error ? err.message : String(err);
+                  artifactStoreFailure = isArtifactBackendError(err)
+                    ? `${err.backend} backend error: ${err.message}`
+                    : err instanceof Error
+                      ? err.message
+                      : String(err);
                 }
               }
 

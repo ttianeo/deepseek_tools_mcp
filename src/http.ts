@@ -15,7 +15,13 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
-import { ArtifactStore, hashOwnerApiKey } from './artifacts.js';
+import {
+  createOwnerHasher,
+  isArtifactBackendError,
+  type ArtifactBackend,
+  type ArtifactOwnerHasher,
+} from './artifacts.js';
+import { createArtifactBackend } from './artifact-backends/index.js';
 import { DeepSeekClient, type DeepSeekClientOptions, type FetchLike } from './client.js';
 import {
   isLoopbackHost,
@@ -146,7 +152,8 @@ export interface CreateHttpFetchHandlerOptions {
   httpConfig?: HttpServerConfig;
   logger?: ConsoleLogger;
   metrics?: MetricsRegistry;
-  artifactStore?: ArtifactStore;
+  artifactStore?: ArtifactBackend;
+  ownerHasher?: ArtifactOwnerHasher;
   skills?: SkillsExtension | null;
   onerror?: (error: Error) => void;
   /** Optional supplier returning the bound authority (e.g. "127.0.0.1:12345") for safe loopback download_url fallback. */
@@ -158,7 +165,7 @@ export interface HttpFetchHandler {
   close: () => Promise<void>;
   mcpHandler: McpHttpHandler;
   metrics?: MetricsRegistry;
-  artifactStore?: ArtifactStore;
+  artifactStore?: ArtifactBackend;
   effectiveAllowedHosts?: string[];
   effectiveAllowedOrigins?: string[];
 }
@@ -177,7 +184,7 @@ export interface RunningHttpServer {
   port: number;
   path: string;
   metrics?: MetricsRegistry;
-  artifactStore?: ArtifactStore;
+  artifactStore?: ArtifactBackend;
   skills?: SkillsExtension;
   effectiveAllowedHosts?: string[];
   effectiveAllowedOrigins?: string[];
@@ -644,7 +651,14 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
   }
 
   const hasStaticAuthToken = httpConfig.authToken !== undefined;
-  const configuredSecrets = [httpConfig.authToken, httpConfig.metricsAuthToken];
+  const configuredSecrets = [
+    httpConfig.authToken,
+    httpConfig.metricsAuthToken,
+    httpConfig.artifactHmacSecret,
+    httpConfig.artifactHmacSecretPrevious,
+    httpConfig.redisUrl,
+    httpConfig.pgUrl,
+  ];
   const logger = (
     options.logger ??
     createConsoleLogger({
@@ -656,17 +670,50 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
   const ownsMetrics = options.metrics === undefined && httpConfig.metricsEnabled;
   const metrics =
     options.metrics ?? (httpConfig.metricsEnabled ? createMetricsRegistry() : undefined);
+  const ownerHasher =
+    options.ownerHasher ??
+    createOwnerHasher({
+      secret: httpConfig.artifactHmacSecret,
+      previousSecret: httpConfig.artifactHmacSecretPrevious,
+    });
   const ownsArtifactStore = options.artifactStore === undefined && httpConfig.artifactsEnabled;
   const artifactStore =
     options.artifactStore ??
     (httpConfig.artifactsEnabled
-      ? new ArtifactStore({
-          maxTotalBytes: httpConfig.artifactMaxTotalBytes,
-          maxOwnerBytes: httpConfig.artifactMaxOwnerBytes,
-          maxItemBytes: httpConfig.artifactMaxItemBytes,
-          ttlMs: httpConfig.artifactTtlSeconds * 1000,
+      ? createArtifactBackend(httpConfig, {
+          onError: (backend, err) => {
+            logger.warn('artifact.backend.error', { backend, error: err.message });
+          },
         })
       : undefined);
+  const observeArtifactOp = <T>(
+    op: 'put' | 'get' | 'delete' | 'ping',
+    fn: () => Promise<T>,
+    isMiss?: (result: T) => boolean,
+  ): Promise<T> => {
+    const backendKind = artifactStore?.kind ?? 'none';
+    const started = performance.now();
+    return fn().then(
+      (result) => {
+        metrics?.observeArtifactOp({
+          backend: backendKind,
+          op,
+          outcome: isMiss?.(result) ? 'miss' : 'ok',
+          durationSeconds: (performance.now() - started) / 1000,
+        });
+        return result;
+      },
+      (error) => {
+        metrics?.observeArtifactOp({
+          backend: backendKind,
+          op,
+          outcome: 'error',
+          durationSeconds: (performance.now() - started) / 1000,
+        });
+        throw error;
+      },
+    );
+  };
   const artifactsBasePath = getArtifactsBasePath(httpConfig.path);
   const skills = options.skills ?? undefined;
 
@@ -854,7 +901,12 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
           }
         },
       });
-      const artifactOwnerKeyHash = requestApiKey ? hashOwnerApiKey(requestApiKey) : undefined;
+      const artifactOwnerKeyHash = requestApiKey
+        ? ownerHasher.hashPrimary(requestApiKey)
+        : undefined;
+      const artifactOwnerKeyHashes = requestApiKey
+        ? ownerHasher.hashCandidates(requestApiKey)
+        : undefined;
       const artifactPublicBaseUrl = resolveArtifactPublicBaseUrl(
         httpConfig,
         loopback,
@@ -873,6 +925,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
         maxTtsBytes: httpConfig.maxTtsBytes,
         artifactStore,
         artifactOwnerKeyHash,
+        artifactOwnerKeyHashes,
         artifactBasePath: artifactStore ? artifactsBasePath : undefined,
         artifactPublicBaseUrl: artifactStore ? artifactPublicBaseUrl : undefined,
         onToolCallStart: (toolName) => {
@@ -991,7 +1044,8 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
 
     try {
       const isHealthRoute = httpConfig.path !== '/health' && pathname === '/health';
-      const isHealthProbe = isHealthRoute && (method === 'GET' || method === 'HEAD');
+      const isReadyRoute = httpConfig.path !== '/ready' && pathname === '/ready';
+      const isHealthProbe = (isHealthRoute || isReadyRoute) && (method === 'GET' || method === 'HEAD');
 
       if (effectiveAllowedHosts && !isHealthProbe) {
         const hostRejection = hostHeaderValidationResponse(request, effectiveAllowedHosts);
@@ -1027,6 +1081,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
           !isArtifactsCollection &&
           !isArtifactItem &&
           !isHealthRoute &&
+          !isReadyRoute &&
           !isMetricsRoute
         ) {
           const response = jsonResponse({ error: 'Not Found' }, 404);
@@ -1078,6 +1133,87 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
         outcomeRecorded = true;
         logRejection('method_not_allowed', response.status);
         return { response, allowedCorsOrigin };
+      }
+
+      if (isReadyRoute) {
+        if (method !== 'GET' && method !== 'HEAD') {
+          const response = jsonResponse({ error: 'Method Not Allowed' }, 405, {
+            Allow: 'GET, HEAD',
+          });
+          outcomeRecorded = true;
+          logRejection('method_not_allowed', response.status);
+          return { response, allowedCorsOrigin };
+        }
+        if (!artifactStore) {
+          const response =
+            method === 'HEAD'
+              ? new Response(null, {
+                  status: 200,
+                  headers: { 'content-type': 'application/json; charset=utf-8' },
+                })
+              : jsonResponse(
+                  {
+                    status: 'ready',
+                    name: SERVER_NAME,
+                    version: SERVER_VERSION,
+                    artifact_store: 'disabled',
+                  },
+                  200,
+                );
+          outcomeRecorded = true;
+          logCompletion(response.status, true);
+          return { response, allowedCorsOrigin };
+        }
+        try {
+          await observeArtifactOp('ping', () => artifactStore.ping());
+          const response =
+            method === 'HEAD'
+              ? new Response(null, {
+                  status: 200,
+                  headers: { 'content-type': 'application/json; charset=utf-8' },
+                })
+              : jsonResponse(
+                  {
+                    status: 'ready',
+                    name: SERVER_NAME,
+                    version: SERVER_VERSION,
+                    artifact_store: artifactStore.kind,
+                  },
+                  200,
+                );
+          outcomeRecorded = true;
+          logCompletion(response.status, true);
+          return { response, allowedCorsOrigin };
+        } catch (error) {
+          const rawMsg = error instanceof Error ? error.message : String(error);
+          reqLogger.warn('server.readiness.failed', {
+            artifact_store: artifactStore.kind,
+            error: redactSecrets(rawMsg, configuredSecrets),
+          });
+          const response =
+            method === 'HEAD'
+              ? new Response(null, {
+                  status: 503,
+                  headers: {
+                    'content-type': 'application/json; charset=utf-8',
+                    'retry-after': '1',
+                  },
+                })
+              : jsonResponse(
+                  {
+                    status: 'not_ready',
+                    name: SERVER_NAME,
+                    version: SERVER_VERSION,
+                    artifact_store: artifactStore.kind,
+                    error: 'Artifact store unavailable',
+                  },
+                  503,
+                  { 'Retry-After': '1' },
+                );
+          outcomeRecorded = true;
+          logCompletion(response.status, false);
+          return { response, allowedCorsOrigin };
+        }
       }
 
       if (isMetricsRoute) {
@@ -1154,7 +1290,8 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
           return { response, allowedCorsOrigin };
         }
 
-        const ownerKeyHash = hashOwnerApiKey(requestApiKey);
+        const ownerKeyHash = ownerHasher.hashPrimary(requestApiKey);
+        const ownerKeyHashes = ownerHasher.hashCandidates(requestApiKey);
 
         if (isArtifactsCollection) {
           if (method !== 'POST') {
@@ -1188,12 +1325,14 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
               maxBodyDeadlineMs,
               uploadReservation,
             );
-            const meta = artifactStore.put({
-              data: uploaded.data,
-              filename: uploaded.filename,
-              mimeType: uploaded.mimeType,
-              ownerKeyHash,
-            });
+            const meta = await observeArtifactOp('put', () =>
+              artifactStore.put({
+                data: uploaded.data,
+                filename: uploaded.filename,
+                mimeType: uploaded.mimeType,
+                ownerKeyHash,
+              }),
+            );
             const downloadPath = `${artifactsBasePath}/${meta.artifact_id}`;
             const publicBase = resolveArtifactPublicBaseUrl(
               httpConfig,
@@ -1238,6 +1377,16 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
               logCompletion(response.status, false);
               return { response, allowedCorsOrigin };
             }
+            if (isArtifactBackendError(error)) {
+              const response = jsonResponse(
+                { error: 'Artifact store temporarily unavailable' },
+                503,
+                { 'Retry-After': '1' },
+              );
+              outcomeRecorded = true;
+              logCompletion(response.status, false);
+              return { response, allowedCorsOrigin };
+            }
             if (error instanceof Error && /empty|0 bytes/i.test(error.message)) {
               const response = jsonResponse({ error: error.message }, 400);
               outcomeRecorded = true;
@@ -1270,7 +1419,26 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
         }
 
         if (method === 'GET' || method === 'HEAD') {
-          const entry = artifactStore.get(artifactId, ownerKeyHash);
+          let entry;
+          try {
+            entry = await observeArtifactOp(
+              'get',
+              () => artifactStore.get(artifactId, ownerKeyHashes),
+              (res) => res === undefined,
+            );
+          } catch (error) {
+            if (isArtifactBackendError(error)) {
+              const response = jsonResponse(
+                { error: 'Artifact store temporarily unavailable' },
+                503,
+                { 'Retry-After': '1' },
+              );
+              outcomeRecorded = true;
+              logCompletion(response.status, false);
+              return { response, allowedCorsOrigin };
+            }
+            throw error;
+          }
           if (!entry) {
             const response = jsonResponse({ error: 'Artifact not found or expired' }, 404);
             outcomeRecorded = true;
@@ -1297,7 +1465,26 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
         }
 
         if (method === 'DELETE') {
-          const deleted = artifactStore.delete(artifactId, ownerKeyHash);
+          let deleted: boolean;
+          try {
+            deleted = await observeArtifactOp(
+              'delete',
+              () => artifactStore.delete(artifactId, ownerKeyHashes),
+              (res) => !res,
+            );
+          } catch (error) {
+            if (isArtifactBackendError(error)) {
+              const response = jsonResponse(
+                { error: 'Artifact store temporarily unavailable' },
+                503,
+                { 'Retry-After': '1' },
+              );
+              outcomeRecorded = true;
+              logCompletion(response.status, false);
+              return { response, allowedCorsOrigin };
+            }
+            throw error;
+          }
           if (!deleted) {
             const response = jsonResponse({ error: 'Artifact not found or expired' }, 404);
             outcomeRecorded = true;
@@ -1542,7 +1729,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
         await mcpHandler.close();
       } finally {
         if (ownsArtifactStore) {
-          artifactStore?.close();
+          await artifactStore?.close();
         }
         if (ownsMetrics) {
           metrics?.close();
@@ -1855,7 +2042,14 @@ async function writeWebResponse(req: IncomingMessage, res: ServerResponse, respo
  */
 export async function startHttpServer(options: StartHttpServerOptions = {}): Promise<RunningHttpServer> {
   const httpConfig = options.httpConfig ?? loadHttpConfig();
-  const configuredSecrets = [httpConfig.authToken, httpConfig.metricsAuthToken];
+  const configuredSecrets = [
+    httpConfig.authToken,
+    httpConfig.metricsAuthToken,
+    httpConfig.artifactHmacSecret,
+    httpConfig.artifactHmacSecretPrevious,
+    httpConfig.redisUrl,
+    httpConfig.pgUrl,
+  ];
   const logger = (
     options.logger ??
     createConsoleLogger({
@@ -1876,6 +2070,25 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
   );
   const maxBodyDeadlineMs = Math.max(httpConfig.bodyTimeoutMs * 10, maxUpstreamTimeoutMs);
 
+  const ownsExternalArtifactStore =
+    options.artifactStore === undefined &&
+    httpConfig.artifactsEnabled &&
+    httpConfig.artifactStore !== 'memory';
+  let resolvedArtifactStore = options.artifactStore;
+  if (ownsExternalArtifactStore) {
+    resolvedArtifactStore = createArtifactBackend(httpConfig, {
+      onError: (backend, err) => {
+        logger.warn('artifact.backend.error', { backend, error: err.message });
+      },
+    });
+    try {
+      await resolvedArtifactStore.init?.();
+    } catch (error) {
+      await resolvedArtifactStore.close().catch(() => {});
+      throw error;
+    }
+  }
+
   let fallbackAuthority = `${formatHostForAuthority(httpConfig.host)}:${httpConfig.port}`;
   const handler = createHttpFetchHandler({
     ...options,
@@ -1883,6 +2096,7 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
     httpConfig,
     logger,
     skills,
+    artifactStore: resolvedArtifactStore,
     getBoundAuthority: () => fallbackAuthority,
   });
 
@@ -2067,6 +2281,9 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
         serverCloseError = error;
       } finally {
         await handler.close();
+        if (ownsExternalArtifactStore) {
+          await resolvedArtifactStore?.close();
+        }
       }
       if (serverCloseError) {
         throw serverCloseError;
