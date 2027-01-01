@@ -87,16 +87,16 @@ export const createCompletionOutputSchema = z.looseObject({
   object: z.string(),
   created: z.number(),
   model: z.string(),
-  system_fingerprint: z.string().optional(),
+  system_fingerprint: z.string().nullish(),
   choices: z.array(
     z.looseObject({
       text: z.string(),
       index: z.number(),
-      logprobs: z.looseObject({}).nullable(),
-      finish_reason: z.string().nullable(),
+      logprobs: z.looseObject({}).nullish(),
+      finish_reason: z.string().nullish(),
     }),
   ),
-  usage: z.looseObject({}).optional(),
+  usage: z.looseObject({}).nullish(),
 });
 
 export type CreateCompletionInput = z.infer<typeof createCompletionInputSchema>;
@@ -136,13 +136,15 @@ export function registerCreateCompletionTool(server: McpServer, client: DeepSeek
         openWorldHint: true,
       },
     },
-    async (input) => {
+    async (input, ctx) => {
       try {
+        const signal = ctx?.mcpReq?.signal;
         const body = buildCompletionPayload(input);
         const result = await client.requestJson<FimCompletionResponse>('/beta/completions', {
           method: 'POST',
           body,
           timeoutMs: client.getConfig().inferenceTimeoutMs,
+          signal,
         });
         return formatJsonResult(result);
       } catch (error) {

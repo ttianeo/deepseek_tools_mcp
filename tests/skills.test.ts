@@ -124,7 +124,10 @@ describe('built-in DeepSeek MCP skills', () => {
       skills: null,
     });
 
-    const client = new Client({ name: 'skills-disabled-http-test', version: '1.0.0' });
+    const client = new Client(
+      { name: 'skills-disabled-http-test', version: '1.0.0' },
+      { logger: {} },
+    );
     try {
       expect(running.skills).toBeUndefined();
       await client.connect(new StreamableHTTPClientTransport(new URL(running.url)));
@@ -159,10 +162,40 @@ describe('built-in DeepSeek MCP skills', () => {
       const skillsClient = new SkillsClient(client);
       const listing = await skillsClient.list();
       expect(listing.skills).toHaveLength(EXPECTED_BUILTIN_SKILL_NAMES.length);
-      if (listing.ttlMs !== undefined) {
-        expect(listing.ttlMs).toBe(60_000);
-        expect(listing.cacheScope).toBe('public');
-      }
+
+      // @modelcontextprotocol/client@2.6.0 negotiates 2025-11-25 legacy envelopes,
+      // which omit ttlMs/cacheScope; verify cacheHint propagation over 2026-07-28 directly.
+      const modernResponse = await fetch(running.url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          'mcp-protocol-version': '2026-07-28',
+          'mcp-method': 'skills/list',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'skills/list',
+          params: {
+            _meta: {
+              'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+              'io.modelcontextprotocol/clientCapabilities': {},
+            },
+          },
+        }),
+      });
+      expect(modernResponse.status).toBe(200);
+      const payload = (await modernResponse.json()) as {
+        result?: {
+          skills?: unknown[];
+          ttlMs?: number;
+          cacheScope?: string;
+        };
+      };
+      expect(payload.result?.skills).toHaveLength(EXPECTED_BUILTIN_SKILL_NAMES.length);
+      expect(payload.result?.ttlMs).toBe(60_000);
+      expect(payload.result?.cacheScope).toBe('public');
     } finally {
       await client.close();
       await running.close();

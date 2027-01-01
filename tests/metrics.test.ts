@@ -298,6 +298,8 @@ describe('MetricsRegistry', () => {
     registry.incHttpRejection('origin');
     registry.incHttpRejection('auth');
     registry.incHttpRejection('metrics_auth');
+    registry.incHttpRejection('bad_request');
+    registry.incHttpRejection('body_timeout');
     registry.incHttpRejection('not_found');
     registry.incHttpRejection('method_not_allowed');
 
@@ -353,6 +355,8 @@ describe('MetricsRegistry', () => {
     expect(text).toContain('deepseek_mcp_http_rejections_total{reason="origin"} 1');
     expect(text).toContain('deepseek_mcp_http_rejections_total{reason="auth"} 1');
     expect(text).toContain('deepseek_mcp_http_rejections_total{reason="metrics_auth"} 1');
+    expect(text).toContain('deepseek_mcp_http_rejections_total{reason="bad_request"} 1');
+    expect(text).toContain('deepseek_mcp_http_rejections_total{reason="body_timeout"} 1');
     expect(text).toContain('deepseek_mcp_http_rejections_total{reason="not_found"} 1');
     expect(text).toContain('deepseek_mcp_http_rejections_total{reason="method_not_allowed"} 1');
 

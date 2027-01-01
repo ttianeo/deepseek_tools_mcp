@@ -31,12 +31,13 @@ export function registerRetrieveFileTool(server: McpServer, client: DeepSeekClie
         openWorldHint: true,
       },
     },
-    async ({ file_id }) => {
+    async ({ file_id }, ctx) => {
       try {
+        const signal = ctx?.mcpReq?.signal;
         const validatedId = validateFileId(file_id);
         const result = await client.requestJson<FileObject>(
           `/files/${encodeURIComponent(validatedId)}`,
-          { method: 'GET' },
+          { method: 'GET', signal },
         );
         return formatJsonResult(result);
       } catch (error) {

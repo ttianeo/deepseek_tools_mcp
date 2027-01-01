@@ -37,12 +37,13 @@ export function registerDeleteFileTool(server: McpServer, client: DeepSeekClient
         openWorldHint: true,
       },
     },
-    async ({ file_id }) => {
+    async ({ file_id }, ctx) => {
       try {
+        const signal = ctx?.mcpReq?.signal;
         const validatedId = validateFileId(file_id);
         const result = await client.requestJson<FileDeleteResponse>(
           `/files/${encodeURIComponent(validatedId)}`,
-          { method: 'DELETE' },
+          { method: 'DELETE', signal },
         );
         return formatJsonResult(result);
       } catch (error) {

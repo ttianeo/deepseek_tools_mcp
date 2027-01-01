@@ -8,11 +8,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_HTTP_ALLOW_INSECURE_NON_LOOPBACK,
   DEFAULT_HTTP_ALLOW_REMOTE_FILE_URLS,
   DEFAULT_HTTP_ARTIFACT_MAX_ITEM_BYTES,
   DEFAULT_HTTP_ARTIFACT_MAX_TOTAL_BYTES,
   DEFAULT_HTTP_ARTIFACT_TTL_SECONDS,
   DEFAULT_HTTP_ARTIFACTS_ENABLED,
+  DEFAULT_HTTP_BODY_TIMEOUT_MS,
   DEFAULT_HTTP_HEADERS_TIMEOUT_MS,
   DEFAULT_HTTP_HOST,
   DEFAULT_HTTP_LOG_FORMAT,
@@ -24,13 +26,15 @@ import {
   DEFAULT_HTTP_METRICS_PATH,
   DEFAULT_HTTP_PATH,
   DEFAULT_HTTP_PORT,
+  MAX_ARTIFACT_TTL_SECONDS,
+  MAX_TIMEOUT_MS,
   isLoopbackHost,
   loadConfig,
   loadHttpConfig,
   loadTransportMode,
   parseCliArgs,
 } from '../src/config.js';
-import { extractClientApiKey, startHttpServer } from '../src/http.js';
+import { createHttpFetchHandler, extractClientApiKey, startHttpServer } from '../src/http.js';
 import { createConsoleLogger } from '../src/logger.js';
 import { PROMETHEUS_CONTENT_TYPE } from '../src/metrics.js';
 import { EXPECTED_BUILTIN_SKILL_NAMES } from '../src/skills.js';
@@ -180,12 +184,16 @@ describe('transport and HTTP config parsing', () => {
       allowedHosts: undefined,
       allowedOrigins: undefined,
       authToken: undefined,
+      allowInsecureNonLoopback: DEFAULT_HTTP_ALLOW_INSECURE_NON_LOOPBACK,
       maxBodyBytes: DEFAULT_HTTP_MAX_BODY_BYTES,
+      headersTimeoutMs: DEFAULT_HTTP_HEADERS_TIMEOUT_MS,
+      bodyTimeoutMs: DEFAULT_HTTP_BODY_TIMEOUT_MS,
       maxTtsBytes: DEFAULT_HTTP_MAX_TTS_BYTES,
       maxConcurrentRequests: DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS,
       artifactsEnabled: DEFAULT_HTTP_ARTIFACTS_ENABLED,
       artifactTtlSeconds: DEFAULT_HTTP_ARTIFACT_TTL_SECONDS,
       artifactMaxTotalBytes: DEFAULT_HTTP_ARTIFACT_MAX_TOTAL_BYTES,
+      artifactMaxOwnerBytes: undefined,
       artifactMaxItemBytes: DEFAULT_HTTP_ARTIFACT_MAX_ITEM_BYTES,
       allowRemoteFileUrls: DEFAULT_HTTP_ALLOW_REMOTE_FILE_URLS,
       logLevel: DEFAULT_HTTP_LOG_LEVEL,
@@ -204,12 +212,16 @@ describe('transport and HTTP config parsing', () => {
         MCP_HTTP_ALLOWED_HOSTS: 'mcp.example.com, localhost ',
         MCP_HTTP_ALLOWED_ORIGINS: 'app.example.com',
         MCP_HTTP_AUTH_TOKEN: '  secret-token  ',
+        MCP_HTTP_ALLOW_INSECURE_NON_LOOPBACK: 'true',
         MCP_HTTP_MAX_BODY_BYTES: '16777216',
+        MCP_HTTP_HEADERS_TIMEOUT_MS: '70000',
+        MCP_HTTP_BODY_TIMEOUT_MS: '15000',
         MCP_HTTP_MAX_TTS_BYTES: '8388608',
         MCP_HTTP_MAX_CONCURRENT_REQUESTS: '32',
         MCP_HTTP_ARTIFACTS_ENABLED: '0',
         MCP_HTTP_ARTIFACT_TTL_SECONDS: '120',
         MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES: '1048576',
+        MCP_HTTP_ARTIFACT_MAX_OWNER_BYTES: '262144',
         MCP_HTTP_ARTIFACT_MAX_ITEM_BYTES: '524288',
         MCP_HTTP_ALLOW_REMOTE_FILE_URLS: 'false',
         MCP_HTTP_LOG_LEVEL: 'warn',
@@ -229,12 +241,16 @@ describe('transport and HTTP config parsing', () => {
       allowedHosts: ['mcp.example.com', 'localhost'],
       allowedOrigins: ['app.example.com'],
       authToken: 'secret-token',
+      allowInsecureNonLoopback: true,
       maxBodyBytes: 16_777_216,
+      headersTimeoutMs: 70_000,
+      bodyTimeoutMs: 15_000,
       maxTtsBytes: 8_388_608,
       maxConcurrentRequests: 32,
       artifactsEnabled: true,
       artifactTtlSeconds: 120,
       artifactMaxTotalBytes: 1_048_576,
+      artifactMaxOwnerBytes: 262_144,
       artifactMaxItemBytes: 524_288,
       allowRemoteFileUrls: false,
       logLevel: 'debug',
@@ -243,6 +259,19 @@ describe('transport and HTTP config parsing', () => {
       metricsPath: '/internal/metrics',
       metricsAuthToken: 'scrape-secret',
     });
+
+    expect(() =>
+      loadHttpConfig({ MCP_HTTP_BODY_TIMEOUT_MS: String(MAX_TIMEOUT_MS + 1) }),
+    ).toThrow(/MCP_HTTP_BODY_TIMEOUT_MS/);
+    expect(() =>
+      loadHttpConfig({ MCP_HTTP_HEADERS_TIMEOUT_MS: String(MAX_TIMEOUT_MS + 1) }),
+    ).toThrow(/MCP_HTTP_HEADERS_TIMEOUT_MS/);
+    expect(() =>
+      loadHttpConfig({ MCP_HTTP_ARTIFACT_TTL_SECONDS: String(MAX_ARTIFACT_TTL_SECONDS + 1) }),
+    ).toThrow(/MCP_HTTP_ARTIFACT_TTL_SECONDS/);
+    expect(() => loadHttpConfig({ MCP_HTTP_ARTIFACT_MAX_OWNER_BYTES: '0' })).toThrow(
+      /MCP_HTTP_ARTIFACT_MAX_OWNER_BYTES/,
+    );
 
     expect(() =>
       loadHttpConfig({ MCP_HTTP_PATH: '/mcp', MCP_HTTP_METRICS_PATH: '/mcp/artifacts' }),
@@ -698,6 +727,14 @@ describe('Streamable HTTP server integration', () => {
     expect(helpOutput.stdout).toContain('MCP_HTTP_METRICS_AUTH_TOKEN');
     expect(helpOutput.stdout).toContain('MCP_HTTP_MAX_TTS_BYTES');
     expect(helpOutput.stdout).toContain('MCP_HTTP_MAX_CONCURRENT_REQUESTS');
+    expect(helpOutput.stdout).toContain('DEEPSEEK_TIMEOUT_MS');
+    expect(helpOutput.stdout).toContain('DEEPSEEK_INFERENCE_TIMEOUT_MS');
+    expect(helpOutput.stdout).toContain('DEEPSEEK_FILES_TIMEOUT_MS');
+    expect(helpOutput.stdout).toContain('DEEPSEEK_OCR_TIMEOUT_MS');
+    expect(helpOutput.stdout).toContain('DEEPSEEK_TTS_TIMEOUT_MS');
+    expect(helpOutput.stdout).toContain('DEEPSEEK_ASR_TIMEOUT_MS');
+    expect(helpOutput.stdout).toContain('DEEPSEEK_TTS_OUTPUT_DIR');
+    expect(helpOutput.stdout).toContain('DEEPSEEK_TTS_MAX_INLINE_BYTES');
     expect(helpOutput.stdout).toContain('X-DeepSeek-API-Key');
 
     // Start real CLI process in HTTP mode on ephemeral port
@@ -2424,6 +2461,683 @@ describe('Streamable HTTP server integration', () => {
     } finally {
       await restrictedClient.close();
       await restrictedServer.close();
+    }
+  });
+
+  it('enforces non-loopback fail-closed guard, default Origin allowlist, and /metrics auth fallback', async () => {
+    // 1. Non-loopback without authToken or allowInsecureNonLoopback throws (even if allowedHosts is set)
+    expect(() =>
+      createHttpFetchHandler({
+        httpConfig: loadHttpConfig({ MCP_HTTP_HOST: '0.0.0.0' }),
+      }),
+    ).toThrow(/MCP_HTTP_ALLOW_INSECURE_NON_LOOPBACK/);
+
+    expect(() =>
+      createHttpFetchHandler({
+        httpConfig: loadHttpConfig({
+          MCP_HTTP_HOST: '0.0.0.0',
+          MCP_HTTP_ALLOWED_HOSTS: 'mcp.example.com',
+        }),
+      }),
+    ).toThrow(/MCP_HTTP_AUTH_TOKEN/);
+
+    // 2. Explicit allowInsecureNonLoopback=true permits startup, does NOT auto-trust localhost CORS origins,
+    // and blocks browser cross-origin requests.
+    const insecureHandler = createHttpFetchHandler({
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_HOST: '0.0.0.0',
+        MCP_HTTP_ALLOW_INSECURE_NON_LOOPBACK: 'true',
+      }),
+    });
+    try {
+      expect(insecureHandler.effectiveAllowedOrigins).toEqual([]);
+      const crossOriginRes = await insecureHandler.fetch(
+        new Request('http://0.0.0.0:3000/mcp', {
+          method: 'POST',
+          headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+          body: '{}',
+        }),
+      );
+      expect(crossOriginRes.status).toBe(403);
+
+      const localhostOriginRes = await insecureHandler.fetch(
+        new Request('http://0.0.0.0:3000/mcp', {
+          method: 'POST',
+          headers: { Origin: 'http://localhost:3000', 'Content-Type': 'application/json' },
+          body: '{}',
+        }),
+      );
+      expect(localhostOriginRes.status).toBe(403);
+    } finally {
+      await insecureHandler.close();
+    }
+
+    // 3. Non-loopback with MCP_HTTP_AUTH_TOKEN falls back to authToken on /metrics and derives origins
+    // only from publicUrl and allowedHosts (without implicitly trusting localhost).
+    const authHandler = createHttpFetchHandler({
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_HOST: '0.0.0.0',
+        MCP_HTTP_AUTH_TOKEN: 'non-loopback-secret',
+        MCP_HTTP_PUBLIC_URL: 'https://mcp.example.com/deepseek',
+        MCP_HTTP_ALLOWED_HOSTS: 'api.example.com',
+      }),
+    });
+    try {
+      expect(authHandler.effectiveAllowedOrigins).toEqual(['mcp.example.com', 'api.example.com']);
+
+      // /metrics requires MCP_HTTP_AUTH_TOKEN on non-loopback when MCP_HTTP_METRICS_AUTH_TOKEN is unset
+      const unauthMetrics = await authHandler.fetch(
+        new Request('http://api.example.com/metrics', {
+          method: 'GET',
+          headers: { Host: 'api.example.com' },
+        }),
+      );
+      expect(unauthMetrics.status).toBe(401);
+
+      const authMetrics = await authHandler.fetch(
+        new Request('http://api.example.com/metrics', {
+          method: 'GET',
+          headers: { Host: 'api.example.com', Authorization: 'Bearer non-loopback-secret' },
+        }),
+      );
+      expect(authMetrics.status).toBe(200);
+    } finally {
+      await authHandler.close();
+    }
+  });
+
+  it('supports CORS preflight OPTIONS before auth and attaches CORS response headers for allowed origins', async () => {
+    const running = await startHttpServer({
+      config: loadConfig({}),
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_PORT: '0',
+        MCP_HTTP_AUTH_TOKEN: 'cors-gateway-token',
+        MCP_HTTP_ALLOWED_ORIGINS: 'inspector.example.com, localhost',
+      }),
+    });
+
+    try {
+      // Allowed origin OPTIONS preflight returns 204 without requiring Authorization header
+      const preflight = await fetch(running.url, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://inspector.example.com',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'Authorization, X-DeepSeek-API-Key, Content-Type',
+        },
+      });
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers.get('access-control-allow-origin')).toBe(
+        'https://inspector.example.com',
+      );
+      expect(preflight.headers.get('vary')).toContain('Origin');
+      expect(preflight.headers.get('access-control-allow-methods')).toContain('POST');
+      const allowHeaders = preflight.headers.get('access-control-allow-headers') ?? '';
+      expect(allowHeaders).toContain('X-DeepSeek-API-Key');
+      expect(allowHeaders).toContain('MCP-Method');
+      expect(allowHeaders).toContain('MCP-Name');
+      expect(allowHeaders).toContain('Mcp-Session-Id');
+      expect(preflight.headers.get('access-control-max-age')).toBe('600');
+
+      // Disallowed origin OPTIONS preflight is rejected with 403
+      const badPreflight = await fetch(running.url, {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://evil.example' },
+      });
+      expect(badPreflight.status).toBe(403);
+
+      // Actual cross-origin response includes Access-Control-Allow-Origin, Vary, and Expose-Headers
+      const initRes = await fetch(running.url, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://inspector.example.com',
+          Authorization: 'Bearer cors-gateway-token',
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-06-18',
+            capabilities: {},
+            clientInfo: { name: 'browser-client', version: '1.0.0' },
+          },
+        }),
+      });
+      expect(initRes.status).toBe(200);
+      expect(initRes.headers.get('access-control-allow-origin')).toBe(
+        'https://inspector.example.com',
+      );
+      expect(initRes.headers.get('vary')).toContain('Origin');
+      expect(initRes.headers.get('access-control-expose-headers')).toContain('Mcp-Session-Id');
+      expect(initRes.headers.get('access-control-expose-headers')).toContain('Content-Disposition');
+      await initRes.text();
+    } finally {
+      await running.close();
+    }
+  });
+
+  it('rejects host-poisoned request targets (// and absolute URI) with HTTP 400 and allows K8s Pod IP /health probes', async () => {
+    const running = await startHttpServer({
+      config: loadConfig({}),
+      httpConfig: loadHttpConfig({ MCP_HTTP_PORT: '0' }),
+    });
+
+    try {
+      // Double-slash request target rejected with 400
+      const doubleSlash = await rawHttpRequest({
+        port: running.port,
+        method: 'POST',
+        path: '//evil.example/mcp/artifacts',
+        headers: {
+          Host: `127.0.0.1:${running.port}`,
+          Authorization: 'Bearer sk-test',
+        },
+        body: 'payload',
+      });
+      expect(doubleSlash.status).toBe(400);
+
+      // Absolute-form URI rejected with 400
+      const absUri = await rawHttpRequest({
+        port: running.port,
+        method: 'GET',
+        path: 'http://evil.example/health',
+        headers: { Host: `127.0.0.1:${running.port}` },
+      });
+      expect(absUri.status).toBe(400);
+
+      // K8s Pod IP Host on GET /health succeeds (200) without Origin
+      const k8sProbe = await rawHttpRequest({
+        port: running.port,
+        method: 'GET',
+        path: '/health',
+        headers: { Host: '10.244.0.15:3000' },
+      });
+      expect(k8sProbe.status).toBe(200);
+
+      // Cross-origin browser probe to /health is still blocked (403)
+      const browserHealthProbe = await rawHttpRequest({
+        port: running.port,
+        method: 'GET',
+        path: '/health',
+        headers: { Host: '10.244.0.15:3000', Origin: 'https://evil.example' },
+      });
+      expect(browserHealthProbe.status).toBe(403);
+
+      // Non-read-only POST /health with bad Host is still blocked (403)
+      const postHealthBadHost = await rawHttpRequest({
+        port: running.port,
+        method: 'POST',
+        path: '/health',
+        headers: { Host: 'evil.example:3000' },
+      });
+      expect(postHealthBadHost.status).toBe(403);
+
+      // Reverse proxy keepAliveTimeout < headersTimeout (65s < 66s)
+      expect(running.server.headersTimeout).toBe(66_000);
+      expect(running.server.keepAliveTimeout).toBe(65_000);
+    } finally {
+      await running.close();
+    }
+  });
+
+  it('includes bound loopback host (127.0.0.2 / expanded IPv6) in default allowlists and strips IPv6 brackets on listen', async () => {
+    const handler127002 = createHttpFetchHandler({
+      httpConfig: loadHttpConfig({ MCP_HTTP_HOST: '127.0.0.2' }),
+    });
+    try {
+      expect(handler127002.effectiveAllowedHosts).toContain('127.0.0.2');
+      expect(handler127002.effectiveAllowedOrigins).toContain('127.0.0.2');
+      const okRes = await handler127002.fetch(
+        new Request('http://127.0.0.2:3000/health', {
+          headers: { Host: '127.0.0.2:3000', Origin: 'http://127.0.0.2:3000' },
+        }),
+      );
+      expect(okRes.status).toBe(200);
+    } finally {
+      await handler127002.close();
+    }
+
+    const handlerIpv6Expanded = createHttpFetchHandler({
+      httpConfig: loadHttpConfig({ MCP_HTTP_HOST: '0:0:0:0:0:0:0:1' }),
+    });
+    try {
+      expect(handlerIpv6Expanded.effectiveAllowedHosts).toContain('[::1]');
+      expect(handlerIpv6Expanded.effectiveAllowedOrigins).toContain('[::1]');
+    } finally {
+      await handlerIpv6Expanded.close();
+    }
+
+    // Binding with bracketed [::1] strips brackets cleanly for Linux/macOS/Windows compatibility
+    try {
+      const ipv6Server = await startHttpServer({
+        config: loadConfig({}),
+        httpConfig: loadHttpConfig({ MCP_HTTP_HOST: '[::1]', MCP_HTTP_PORT: '0' }),
+      });
+      try {
+        const res = await fetch(`http://[::1]:${ipv6Server.port}/health`);
+        expect(res.status).toBe(200);
+      } finally {
+        await ipv6Server.close();
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'EADDRNOTAVAIL' && code !== 'EAFNOSUPPORT') {
+        throw error;
+      }
+    }
+  });
+
+  it('drains active requests before closing ArtifactStore during graceful shutdown and deduplicates concurrent close()', async () => {
+    let releaseUpstream: (() => void) | undefined;
+    let upstreamStartedResolve: (() => void) | undefined;
+    const upstreamStarted = new Promise<void>((resolve) => {
+      upstreamStartedResolve = resolve;
+    });
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => {
+      upstreamStartedResolve?.();
+      await new Promise<void>((resolve) => {
+        releaseUpstream = resolve;
+      });
+      return new Response(Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt drained'), {
+        status: 200,
+        headers: { 'content-type': 'audio/wav' },
+      });
+    });
+
+    const running = await startHttpServer({
+      config: loadConfig({}),
+      fetchImpl: fetchMock,
+      httpConfig: loadHttpConfig({ MCP_HTTP_PORT: '0' }),
+      shutdownGraceMs: 2_000,
+    });
+
+    const inFlightReq = fetch(running.url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-protocol-version': '2025-06-18',
+        authorization: 'Bearer sk-drain-test',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'deepseek_tts', arguments: { text: 'drain me', return_audio: 'artifact_only' } },
+      }),
+    });
+
+    await upstreamStarted;
+
+    // Trigger concurrent close() calls while TTS tool (which writes to ArtifactStore!) is still in flight
+    const closePromise1 = running.close();
+    const closePromise2 = running.close();
+
+    // Release upstream after a short delay; ArtifactStore must still be open so put() succeeds!
+    setTimeout(() => releaseUpstream?.(), 40);
+
+    const res = await inFlightReq;
+    expect(res.status).toBe(200);
+    const bodyText = await res.text();
+    expect(bodyText).toContain('art_');
+
+    await Promise.all([closePromise1, closePromise2]);
+  });
+
+  it('enforces MCP_HTTP_BODY_TIMEOUT_MS against slow-loris uploads and wires MCP_HTTP_ARTIFACT_MAX_OWNER_BYTES', async () => {
+    const running = await startHttpServer({
+      config: loadConfig({}),
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_PORT: '0',
+        MCP_HTTP_BODY_TIMEOUT_MS: '120',
+        MCP_HTTP_ARTIFACT_MAX_OWNER_BYTES: '4096',
+      }),
+    });
+
+    try {
+      expect(running.artifactStore?.getMaxOwnerBytes()).toBe(4_096);
+
+      // Slow-loris POST to /mcp/artifacts stalls mid-body -> 408 Request Timeout
+      const slowResult = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: running.port,
+            method: 'POST',
+            path: '/mcp/artifacts',
+            headers: {
+              Authorization: 'Bearer sk-slow-loris',
+              'Content-Type': 'application/octet-stream',
+              'Content-Length': '100',
+              'X-Filename': 'slow.bin',
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () => {
+              resolve({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString('utf8'),
+              });
+            });
+          },
+        );
+        req.on('error', (err) => {
+          // If server closes socket after writing 408, tolerate ECONNRESET only if response already handled
+          reject(err);
+        });
+        req.write('abc');
+        // Intentionally never finish sending the remaining 97 bytes
+      });
+
+      expect(slowResult.status).toBe(408);
+
+      const metricsText = await (await fetch(running.metricsUrl!)).text();
+      expect(metricsText).toContain('deepseek_mcp_http_rejections_total{reason="body_timeout"} 1');
+
+      // Steady chunked upload lasting longer than bodyTimeoutMs (120ms) succeeds because timer resets on chunks.
+      const steadyResult = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const chunks = [
+          Buffer.from('chunk-1-'),
+          Buffer.from('chunk-2-'),
+          Buffer.from('chunk-3-'),
+          Buffer.from('chunk-4-'),
+          Buffer.from('chunk-5-'),
+          Buffer.from('chunk-6'),
+        ];
+        const totalLength = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: running.port,
+            method: 'POST',
+            path: '/mcp/artifacts',
+            headers: {
+              Authorization: 'Bearer sk-steady-upload',
+              'Content-Type': 'application/octet-stream',
+              'Content-Length': String(totalLength),
+              'X-Filename': 'steady.bin',
+            },
+          },
+          (res) => {
+            const respChunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => respChunks.push(chunk));
+            res.on('end', () => {
+              resolve({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(respChunks).toString('utf8'),
+              });
+            });
+          },
+        );
+        req.on('error', reject);
+        let idx = 0;
+        const sendNext = (): void => {
+          if (idx >= chunks.length) {
+            req.end();
+            return;
+          }
+          req.write(chunks[idx]!);
+          idx += 1;
+          setTimeout(sendNext, 45);
+        };
+        sendNext();
+      });
+      expect(steadyResult.status).toBe(201);
+    } finally {
+      await running.close();
+    }
+  });
+
+  it('allows exact maxItemBytes multipart upload and small+medium overlap while rejecting concurrent multipart overflow with 503', async () => {
+    const exactLimit = 262_144; // 256 KiB
+    const running = await startHttpServer({
+      config: loadConfig({}),
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_PORT: '0',
+        MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES: String(exactLimit * 2), // 512 KiB (raw ceiling = 576 KiB)
+        MCP_HTTP_ARTIFACT_MAX_ITEM_BYTES: String(exactLimit), // 256 KiB (transient ceiling = 960 KiB)
+        MCP_HTTP_ARTIFACT_MAX_OWNER_BYTES: String(exactLimit * 2),
+      }),
+    });
+
+    const boundary = '----ConcurrentTestBoundary';
+    const makeMultipartBody = (payload: Buffer, filename: string) => {
+      const partHeader = Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`,
+      );
+      const partFooter = Buffer.from(`\r\n--${boundary}--\r\n`);
+      return Buffer.concat([partHeader, payload, partFooter]);
+    };
+
+    const sendHeldMultipart = (mpBody: Buffer, releasePromise: Promise<void>) =>
+      new Promise<{ status: number }>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: running.port,
+            method: 'POST',
+            path: '/mcp/artifacts',
+            headers: {
+              Authorization: 'Bearer sk-conc-mp',
+              'Content-Type': `multipart/form-data; boundary=${boundary}`,
+              'Content-Length': String(mpBody.byteLength),
+            },
+          },
+          (resp) => {
+            resp.resume();
+            resp.on('end', () => resolve({ status: resp.statusCode ?? 0 }));
+          },
+        );
+        req.on('error', reject);
+        req.write(mpBody.subarray(0, mpBody.byteLength - 1));
+        void releasePromise.then(() => {
+          req.end(mpBody.subarray(mpBody.byteLength - 1));
+        });
+      });
+
+    try {
+      // 1. Single exact-maxItemBytes multipart upload succeeds.
+      const payload = Buffer.alloc(exactLimit, 0x41);
+      const form = new FormData();
+      form.append('file', new Blob([payload], { type: 'application/octet-stream' }), 'exact.bin');
+      const res = await fetch(running.artifactsUrl!, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer sk-exact-multipart' },
+        body: form,
+      });
+      expect(res.status).toBe(201);
+      const meta = (await res.json()) as { artifact_id: string; byte_length: number };
+      expect(meta.byte_length).toBe(exactLimit);
+
+      // 1b. FUNC4-01: exact-maxItemBytes multipart upload with 40 KiB of extra form fields
+      // fits within (maxItemBytes + MULTIPART_OVERHEAD_BYTES) * 3 and succeeds.
+      const paddedForm = new FormData();
+      paddedForm.append('note', 'x'.repeat(40 * 1024));
+      paddedForm.append('file', new Blob([payload], { type: 'application/octet-stream' }), 'exact-padded.bin');
+      const paddedRes = await fetch(`${running.url}/artifacts`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer sk-exact-multipart-padded' },
+        body: paddedForm,
+      });
+      expect(paddedRes.status).toBe(201);
+
+      // 2. FUNC3-01: holding a tiny 10-byte multipart upload open must NOT cause a valid overlapping
+      // medium multipart upload (~45% of maxItemBytes) to fail with 503.
+      const tinyBody = makeMultipartBody(Buffer.alloc(10, 0x43), 'tiny.bin');
+      const mediumBody = makeMultipartBody(Buffer.alloc(115_000, 0x44), 'medium.bin'); // ~115 KiB * 3 = 345 KiB <= 960 KiB
+      let releaseTiny!: () => void;
+      const tinyGate = new Promise<void>((r) => {
+        releaseTiny = r;
+      });
+      const tinyPromise = sendHeldMultipart(tinyBody, tinyGate);
+      await new Promise((r) => setTimeout(r, 30));
+      const mediumResult = await sendHeldMultipart(mediumBody, Promise.resolve());
+      releaseTiny();
+      const tinyResult = await tinyPromise;
+
+      expect(mediumResult.status).toBe(201);
+      expect(tinyResult.status).toBe(201);
+
+      // 3. SEC2-08: two concurrent 256 KiB multipart uploads fit under raw ceiling (512 KiB <= 576 KiB)
+      // but exceed the transient parsing ceiling (512 KiB raw + 512 KiB extra = 1024 KiB > 960 KiB) -> 503.
+      const maxBody = makeMultipartBody(Buffer.alloc(exactLimit, 0x42), 'big.bin');
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((r) => {
+        releaseFirst = r;
+      });
+      const firstPromise = sendHeldMultipart(maxBody, firstGate);
+      await new Promise((r) => setTimeout(r, 30));
+      const secondResult = await sendHeldMultipart(maxBody, Promise.resolve());
+      releaseFirst();
+      const firstResult = await firstPromise;
+
+      expect(firstResult.status).toBe(201);
+      expect(secondResult.status).toBe(503);
+    } finally {
+      await running.close();
+    }
+  });
+
+  it('allows 10-byte + 450 KiB overlapping multipart uploads on 1 MiB / 1000 KiB config (FUNC3-01 repro)', async () => {
+    const running = await startHttpServer({
+      config: loadConfig({}),
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_PORT: '0',
+        MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES: String(1024 * 1024),
+        MCP_HTTP_ARTIFACT_MAX_ITEM_BYTES: String(1000 * 1024),
+        MCP_HTTP_ARTIFACT_MAX_OWNER_BYTES: String(1024 * 1024),
+      }),
+    });
+
+    const boundary = '----Func301ReproBoundary';
+    const makeMultipartBody = (payload: Buffer, filename: string) => {
+      const partHeader = Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`,
+      );
+      const partFooter = Buffer.from(`\r\n--${boundary}--\r\n`);
+      return Buffer.concat([partHeader, payload, partFooter]);
+    };
+
+    const sendHeldMultipart = (mpBody: Buffer, releasePromise: Promise<void>) =>
+      new Promise<{ status: number }>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: running.port,
+            method: 'POST',
+            path: '/mcp/artifacts',
+            headers: {
+              Authorization: 'Bearer sk-func301-repro',
+              'Content-Type': `multipart/form-data; boundary=${boundary}`,
+              'Content-Length': String(mpBody.byteLength),
+            },
+          },
+          (resp) => {
+            resp.resume();
+            resp.on('end', () => resolve({ status: resp.statusCode ?? 0 }));
+          },
+        );
+        req.on('error', reject);
+        req.write(mpBody.subarray(0, mpBody.byteLength - 1));
+        void releasePromise.then(() => {
+          req.end(mpBody.subarray(mpBody.byteLength - 1));
+        });
+      });
+
+    try {
+      const tinyBody = makeMultipartBody(Buffer.alloc(10, 0x61), 'tiny.bin');
+      const midBody = makeMultipartBody(Buffer.alloc(450 * 1024, 0x62), 'mid.bin');
+      let releaseTiny!: () => void;
+      const tinyGate = new Promise<void>((r) => {
+        releaseTiny = r;
+      });
+      const tinyPromise = sendHeldMultipart(tinyBody, tinyGate);
+      await new Promise((r) => setTimeout(r, 30));
+      const midResult = await sendHeldMultipart(midBody, Promise.resolve());
+      releaseTiny();
+      const tinyResult = await tinyPromise;
+
+      expect(midResult.status).toBe(201);
+      expect(tinyResult.status).toBe(201);
+    } finally {
+      await running.close();
+    }
+  });
+
+  it('tracks modern 2026-07-28 POST subscriptions/listen SSE streams separately so they do not starve RPC slots', async () => {
+    const running = await startHttpServer({
+      config: loadConfig({}),
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_PORT: '0',
+        MCP_HTTP_MAX_CONCURRENT_REQUESTS: '1',
+      }),
+    });
+    const abortController = new AbortController();
+
+    try {
+      // Open a modern 2026-07-28 POST subscriptions/listen SSE stream while maxConcurrentRequests=1.
+      const listenRes = await fetch(running.url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'text/event-stream, application/json',
+          'mcp-protocol-version': '2026-07-28',
+          'mcp-method': 'subscriptions/listen',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'subscriptions/listen',
+          params: {
+            notifications: { toolsListChanged: true },
+            _meta: {
+              'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+              'io.modelcontextprotocol/clientCapabilities': {},
+            },
+          },
+        }),
+        signal: abortController.signal,
+      });
+      expect(listenRes.status).toBe(200);
+      expect(listenRes.headers.get('content-type')).toContain('text/event-stream');
+
+      // While the subscription SSE stream remains open, regular RPC calls and artifact uploads must still succeed (not 503).
+      const listRes = await fetch(running.url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          'mcp-protocol-version': '2025-06-18',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/list',
+          params: {},
+        }),
+      });
+      expect(listRes.status).toBe(200);
+      await listRes.text();
+
+      const artifactRes = await fetch(running.artifactsUrl!, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer sk-listen-coexist',
+          'Content-Type': 'application/octet-stream',
+          'X-Filename': 'ok.bin',
+        },
+        body: Buffer.from('hello'),
+      });
+      expect(artifactRes.status).toBe(201);
+    } finally {
+      abortController.abort();
+      await running.close();
     }
   });
 });

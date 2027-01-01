@@ -103,7 +103,11 @@ const userMessageSchema = z.object({
 
 const assistantMessageSchema = z.object({
   role: z.literal('assistant'),
-  content: z.string().nullable().describe('Assistant message content (may be null for tool calls).'),
+  content: z
+    .string()
+    .nullable()
+    .optional()
+    .describe('Assistant message content (may be null or omitted for tool calls).'),
   name: z.string().optional().describe('Optional participant name.'),
   prefix: z
     .boolean()
@@ -165,7 +169,9 @@ const functionToolSchema = z.object({
     strict: z
       .boolean()
       .optional()
-      .describe('(Beta) Enable strict JSON Schema adherence for function arguments.'),
+      .describe(
+        '(Beta) Enable strict JSON Schema adherence for function arguments. Automatically routes to /beta/chat/completions.',
+      ),
   }),
 });
 
@@ -185,7 +191,21 @@ const toolChoiceSchema = z.union([
   }),
 ]);
 
+function isDefaultThinkingModel(model: string): boolean {
+  const normalized = model.trim().toLowerCase();
+  return (
+    normalized === 'deepseek-reasoner' ||
+    normalized.startsWith('deepseek-reasoner-') ||
+    normalized === 'deepseek-v4' ||
+    normalized.startsWith('deepseek-v4-') ||
+    normalized.startsWith('deepseek-v4.') ||
+    normalized === 'deepseek-flash' ||
+    normalized.startsWith('deepseek-flash-')
+  );
+}
+
 function isChatThinkingEnabled(
+  model: string,
   thinking: { type: 'enabled' | 'disabled' } | null | undefined,
   reasoningEffort: string | undefined,
 ): boolean {
@@ -195,7 +215,10 @@ function isChatThinkingEnabled(
   if (thinking?.type === 'disabled') {
     return false;
   }
-  return reasoningEffort !== 'none';
+  if (reasoningEffort !== undefined) {
+    return reasoningEffort !== 'none';
+  }
+  return isDefaultThinkingModel(model);
 }
 
 export const createChatCompletionInputSchema = z
@@ -329,7 +352,11 @@ export const createChatCompletionInputSchema = z
         (tool) => tool.type === 'deepseek_web_search' || tool.type === 'deepseek_read_url',
       ),
     );
-    const thinkingActive = isChatThinkingEnabled(input.thinking, input.reasoning_effort);
+    const thinkingActive = isChatThinkingEnabled(
+      input.model,
+      input.thinking,
+      input.reasoning_effort,
+    );
     if (thinkingActive && input.tool_choice !== undefined && input.tool_choice !== null) {
       if (typeof input.tool_choice === 'object') {
         ctx.addIssue({
@@ -364,25 +391,25 @@ export const createChatCompletionOutputSchema = z.looseObject({
   object: z.string(),
   created: z.number(),
   model: z.string(),
-  system_fingerprint: z.string().optional(),
+  system_fingerprint: z.string().nullish(),
   choices: z.array(
     z.looseObject({
       index: z.number(),
-      finish_reason: z.string().nullable(),
+      finish_reason: z.string().nullish(),
       message: z.looseObject({
         role: z.string(),
-        content: z.string().nullable(),
-        reasoning_content: z.string().nullable().optional(),
-        tool_calls: z.array(z.looseObject({ id: z.string(), type: z.string() })).optional(),
-        annotations: z.array(z.looseObject({})).optional(),
-        server_tool_calls: z.array(z.looseObject({})).optional(),
-        title: z.string().optional(),
-        refusal: z.string().optional(),
+        content: z.string().nullish(),
+        reasoning_content: z.string().nullish(),
+        tool_calls: z.array(z.looseObject({ id: z.string(), type: z.string() })).nullish(),
+        annotations: z.array(z.looseObject({})).nullish(),
+        server_tool_calls: z.array(z.looseObject({})).nullish(),
+        title: z.string().nullish(),
+        refusal: z.string().nullish(),
       }),
-      logprobs: z.looseObject({}).nullable().optional(),
+      logprobs: z.looseObject({}).nullish(),
     }),
   ),
-  usage: z.looseObject({}).optional(),
+  usage: z.looseObject({}).nullish(),
 });
 
 export type CreateChatCompletionInput = z.infer<typeof createChatCompletionInputSchema>;
@@ -468,8 +495,13 @@ function validateAndNormalizeChatPayload(input: CreateChatCompletionInput): {
         : validateUtf8MaxBytes(input.user_id, MAX_USER_ID_BYTES, 'user_id');
   }
 
+  const usesBetaStrict = Boolean(
+    input.tools?.some((tool) => tool.type === 'function' && tool.function.strict === true),
+  );
+  const usesBeta = usesBetaPrefix || usesBetaStrict;
+
   return {
-    pathname: usesBetaPrefix ? '/beta/chat/completions' : '/chat/completions',
+    pathname: usesBeta ? '/beta/chat/completions' : '/chat/completions',
     body,
   };
 }
@@ -480,7 +512,7 @@ export function registerCreateChatCompletionTool(server: McpServer, client: Deep
     {
       title: 'DeepSeek Chat Completion',
       description:
-        'Create a chat completion via DeepSeek Chat Completions API (POST /chat/completions; automatically routes to /beta/chat/completions when any assistant message sets prefix: true). Supports thinking mode, reasoning effort, tool calls, DeepSeek web tools (deepseek_web_search, deepseek_read_url), image/file inputs, JSON mode, logprobs, safety_check, and title generation. Always runs non-streaming (stream: false) because MCP tool calls are single request/response invocations.',
+        'Create a chat completion via DeepSeek Chat Completions API (POST /chat/completions; automatically routes to /beta/chat/completions when any assistant message sets prefix: true or any function tool sets strict: true). Supports thinking mode, reasoning effort, tool calls, DeepSeek web tools (deepseek_web_search, deepseek_read_url), image/file inputs, JSON mode, logprobs, safety_check, and title generation. Always runs non-streaming (stream: false) because MCP tool calls are single request/response invocations.',
       inputSchema: createChatCompletionInputSchema,
       outputSchema: createChatCompletionOutputSchema,
       annotations: {
@@ -489,13 +521,15 @@ export function registerCreateChatCompletionTool(server: McpServer, client: Deep
         openWorldHint: true,
       },
     },
-    async (input) => {
+    async (input, ctx) => {
       try {
+        const signal = ctx?.mcpReq?.signal;
         const { pathname, body } = validateAndNormalizeChatPayload(input);
         const result = await client.requestJson<ChatCompletionResponse>(pathname, {
           method: 'POST',
           body,
           timeoutMs: client.getConfig().inferenceTimeoutMs,
+          signal,
         });
         return formatJsonResult(result);
       } catch (error) {

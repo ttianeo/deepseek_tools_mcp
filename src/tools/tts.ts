@@ -3,7 +3,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import type { McpServer } from '@modelcontextprotocol/server';
+import type { McpServer, ServerContext } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import type { ArtifactStore } from '../artifacts.js';
 import { DeepSeekApiError, type DeepSeekClient } from '../client.js';
@@ -17,10 +17,58 @@ import {
   assertContentLengthWithinLimit,
   readStreamToBufferWithLimit,
   resolveTtsOutputPath,
+  validateTtsOutputPathPreFlight,
   writeStreamToFileAtomic,
 } from '../utils/files.js';
 import { formatErrorResult, type ToolContentBlock } from '../utils/results.js';
 import { ValidationError, countTtsBilledChars, isNonWhitespace } from '../utils/validation.js';
+
+const MAX_TTS_JSON_ERROR_READ_BYTES = 4096;
+const MAX_TTS_JSON_ERROR_CHARS = 500;
+
+async function readBoundedErrorText(
+  response: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  const body = response.body;
+  if (!body) {
+    return '';
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (totalBytes < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      const remaining = maxBytes - totalBytes;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      chunks.push(slice);
+      totalBytes += slice.byteLength;
+      if (totalBytes >= maxBytes) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+  } catch (error) {
+    if (
+      signal?.aborted ||
+      (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError'))
+    ) {
+      throw error;
+    }
+    // Best-effort read of unexpected JSON body.
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, totalBytes).toString('utf8');
+}
 
 export const ttsInputSchema = z.object({
   text: z
@@ -46,6 +94,10 @@ export const ttsInputSchema = z.object({
     .string()
     .optional()
     .describe('Optional local file path to save the audio. If omitted, a unique file is created under DEEPSEEK_TTS_OUTPUT_DIR (defaults to system temp directory).'),
+  overwrite: z
+    .boolean()
+    .optional()
+    .describe('Allow overwriting an existing file at output_path. Default: false.'),
   return_audio: z
     .enum(['auto', 'always', 'never', 'text_base64'])
     .default('auto')
@@ -155,6 +207,7 @@ interface TtsToolArgs {
   format: 'wav' | 'pcm';
   filter_markdown: boolean;
   output_path?: string;
+  overwrite?: boolean;
   return_audio: 'auto' | 'always' | 'never' | 'text_base64' | 'artifact_only';
 }
 
@@ -193,14 +246,15 @@ export function registerTtsTool(
       outputSchema,
       annotations: {
         readOnlyHint: !allowLocalFiles,
-        destructiveHint: false,
+        destructiveHint: allowLocalFiles,
         idempotentHint: false,
         openWorldHint: true,
       },
     },
-    async (rawInput: unknown) => {
+    async (rawInput: unknown, ctx?: ServerContext) => {
       const input = rawInput as TtsToolArgs;
       try {
+        const signal = ctx?.mcpReq?.signal;
         const billedChars = countTtsBilledChars(input.text);
         if (billedChars > MAX_TTS_BILLED_CHARS) {
           throw new ValidationError(
@@ -223,186 +277,244 @@ export function registerTtsTool(
 
         const config = client.getConfig();
         const mimeType: 'audio/wav' | 'audio/pcm' = input.format === 'wav' ? 'audio/wav' : 'audio/pcm';
+        const allowOverwrite = Boolean(input.overwrite);
 
-        const response = await client.requestStream('/v1/tools/tts', requestBody, config.ttsTimeoutMs);
+        if (!allowLocalFiles && input.return_audio === 'artifact_only') {
+          if (!options.artifactStore || !options.artifactOwnerKeyHash) {
+            throw new ValidationError(
+              'Unable to store TTS audio as an ephemeral artifact: artifact storage is unavailable for this request. Retry with return_audio: "auto" or "text_base64".',
+            );
+          }
+        }
 
-        const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
-        if (contentType.includes('application/json')) {
-          const errorText = await response.text().catch(() => '');
-          throw new DeepSeekApiError({
-            message: `DeepSeek TTS returned an unexpected JSON response: ${errorText || 'empty body'}`,
-            status: response.status,
-            retryable: false,
+        let targetPath: string | undefined;
+        if (allowLocalFiles) {
+          targetPath = resolveTtsOutputPath(input.output_path, config.ttsOutputDir, input.format, {
+            allowedLocalDirs: config.allowedLocalDirs,
+            signal,
+          });
+          await validateTtsOutputPathPreFlight(targetPath, {
+            allowOverwrite,
+            allowedLocalDirs: config.allowedLocalDirs,
           });
         }
 
-        if (!allowLocalFiles) {
-          await assertContentLengthWithinLimit(response, maxTtsBytes, 'DeepSeek TTS audio response');
-          const audioBuffer = await readStreamToBufferWithLimit(
-            response.body,
-            maxTtsBytes,
-            'DeepSeek TTS audio response',
-          );
-
-          let artifactId: string | undefined;
-          let downloadPath: string | undefined;
-          let downloadUrl: string | undefined;
-          let expiresAt: number | undefined;
-          let artifactStoreFailure: string | undefined;
-
-          if (options.artifactStore && options.artifactOwnerKeyHash) {
-            try {
-              const stored = options.artifactStore.put({
-                data: audioBuffer,
-                filename: buildGeneratedAudioFilename(input.format),
-                mimeType,
-                ownerKeyHash: options.artifactOwnerKeyHash,
+        return await client.requestStreamWithConsumer(
+          '/v1/tools/tts',
+          requestBody,
+          config.ttsTimeoutMs,
+          async (response) => {
+            const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+            if (contentType.includes('application/json')) {
+              const rawErrorText = await readBoundedErrorText(
+                response,
+                MAX_TTS_JSON_ERROR_READ_BYTES,
+                signal,
+              );
+              const redacted = client.redactErrorText(rawErrorText).trim();
+              const truncated =
+                redacted.length > MAX_TTS_JSON_ERROR_CHARS
+                  ? `${redacted.slice(0, MAX_TTS_JSON_ERROR_CHARS)}...`
+                  : redacted;
+              throw new DeepSeekApiError({
+                message: `DeepSeek TTS returned an unexpected JSON response: ${truncated || 'empty body'}`,
+                status: response.status,
+                retryable: false,
               });
-              artifactId = stored.artifact_id;
-              expiresAt = stored.expires_at;
-              downloadPath = `${artifactBasePath}/${stored.artifact_id}`;
-              if (options.artifactPublicBaseUrl) {
-                downloadUrl = `${options.artifactPublicBaseUrl}/${stored.artifact_id}`;
-              }
-            } catch (err) {
-              artifactStoreFailure = err instanceof Error ? err.message : String(err);
             }
-          }
 
-          if (input.return_audio === 'artifact_only') {
-            if (!artifactId) {
-              throw new ValidationError(
-                `Unable to store TTS audio as an ephemeral artifact${artifactStoreFailure ? `: ${artifactStoreFailure}` : '.'} Retry with return_audio: "auto" or "text_base64".`,
+            if (!allowLocalFiles) {
+              const effectiveMaxTtsBytes =
+                input.return_audio === 'artifact_only' && options.artifactStore
+                  ? Math.min(maxTtsBytes, options.artifactStore.getMaxItemBytes())
+                  : maxTtsBytes;
+
+              await assertContentLengthWithinLimit(
+                response,
+                effectiveMaxTtsBytes,
+                'DeepSeek TTS audio response',
+              );
+              const audioBuffer = await readStreamToBufferWithLimit(
+                response.body,
+                effectiveMaxTtsBytes,
+                'DeepSeek TTS audio response',
+              );
+
+              let artifactId: string | undefined;
+              let downloadPath: string | undefined;
+              let downloadUrl: string | undefined;
+              let expiresAt: number | undefined;
+              let artifactStoreFailure: string | undefined;
+
+              if (options.artifactStore && options.artifactOwnerKeyHash) {
+                try {
+                  const stored = options.artifactStore.put({
+                    data: audioBuffer,
+                    filename: buildGeneratedAudioFilename(input.format),
+                    mimeType,
+                    ownerKeyHash: options.artifactOwnerKeyHash,
+                  });
+                  artifactId = stored.artifact_id;
+                  expiresAt = stored.expires_at;
+                  downloadPath = `${artifactBasePath}/${stored.artifact_id}`;
+                  if (options.artifactPublicBaseUrl) {
+                    downloadUrl = `${options.artifactPublicBaseUrl}/${stored.artifact_id}`;
+                  }
+                } catch (err) {
+                  artifactStoreFailure = err instanceof Error ? err.message : String(err);
+                }
+              }
+
+              if (input.return_audio === 'artifact_only') {
+                if (!artifactId) {
+                  throw new ValidationError(
+                    `Unable to store TTS audio as an ephemeral artifact${artifactStoreFailure ? `: ${artifactStoreFailure}` : '.'} Retry with return_audio: "auto" or "text_base64".`,
+                  );
+                }
+                const downloadTarget =
+                  downloadUrl ?? downloadPath ?? `${artifactBasePath}/${artifactId}`;
+                const metadata: TtsResultMetadata = {
+                  artifact_id: artifactId,
+                  ...(downloadPath ? { download_path: downloadPath } : {}),
+                  ...(downloadUrl ? { download_url: downloadUrl } : {}),
+                  ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
+                  format: input.format,
+                  mime_type: mimeType,
+                  voice_id: input.voice_id,
+                  filter_markdown: input.filter_markdown,
+                  byte_length: audioBuffer.byteLength,
+                  audio_included: false,
+                  billed_char_estimate: billedChars,
+                  note: `Inline audio omitted (return_audio: "artifact_only"). Download raw ${input.format.toUpperCase()} via GET ${downloadTarget} with your API key header, or pass artifact_id directly to deepseek_asr.`,
+                };
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(metadata, null, 2) }],
+                  structuredContent: metadata as unknown as Record<string, unknown>,
+                };
+              }
+
+              if (input.return_audio === 'text_base64') {
+                const metadata: TtsResultMetadata = {
+                  ...(artifactId ? { artifact_id: artifactId } : {}),
+                  ...(downloadPath ? { download_path: downloadPath } : {}),
+                  ...(downloadUrl ? { download_url: downloadUrl } : {}),
+                  ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
+                  format: input.format,
+                  mime_type: mimeType,
+                  voice_id: input.voice_id,
+                  filter_markdown: input.filter_markdown,
+                  byte_length: audioBuffer.byteLength,
+                  audio_included: true,
+                  audio_base64: audioBuffer.toString('base64'),
+                  billed_char_estimate: billedChars,
+                };
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(metadata, null, 2) }],
+                  structuredContent: metadata as unknown as Record<string, unknown>,
+                };
+              }
+
+              const downloadTarget = downloadUrl ?? downloadPath;
+              const noteParts: string[] = [];
+              if (artifactId && downloadTarget) {
+                noteParts.push(
+                  `If your MCP client drops binary audio blocks, download raw ${input.format.toUpperCase()} via GET ${downloadTarget} (with your API key header), pass artifact_id directly to deepseek_asr, or call with return_audio: "text_base64".`,
+                );
+              } else {
+                noteParts.push(
+                  'If your MCP client drops binary audio blocks, retry with return_audio: "text_base64" to embed audio_base64 in the JSON text response.',
+                );
+                if (artifactStoreFailure) {
+                  noteParts.push(`Ephemeral artifact storage skipped: ${artifactStoreFailure}`);
+                }
+              }
+
+              const metadata: TtsResultMetadata = {
+                ...(artifactId ? { artifact_id: artifactId } : {}),
+                ...(downloadPath ? { download_path: downloadPath } : {}),
+                ...(downloadUrl ? { download_url: downloadUrl } : {}),
+                ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
+                format: input.format,
+                mime_type: mimeType,
+                voice_id: input.voice_id,
+                filter_markdown: input.filter_markdown,
+                byte_length: audioBuffer.byteLength,
+                audio_included: true,
+                billed_char_estimate: billedChars,
+                note: noteParts.join(' '),
+              };
+              const content: ToolContentBlock[] = [
+                { type: 'text', text: JSON.stringify(metadata, null, 2) },
+                {
+                  type: 'audio',
+                  data: audioBuffer.toString('base64'),
+                  mimeType,
+                },
+              ];
+              return {
+                content,
+                structuredContent: metadata as unknown as Record<string, unknown>,
+              };
+            }
+
+            if (config.ttsMaxBytes !== undefined) {
+              await assertContentLengthWithinLimit(
+                response,
+                config.ttsMaxBytes,
+                'DeepSeek TTS audio response',
               );
             }
-            const downloadTarget = downloadUrl ?? downloadPath ?? `${artifactBasePath}/${artifactId}`;
+
+            const byteLength = await writeStreamToFileAtomic(response.body, targetPath!, {
+              maxBytes: config.ttsMaxBytes,
+              signal,
+              allowOverwrite,
+              allowedLocalDirs: config.allowedLocalDirs,
+            });
+
+            const includeTextBase64 = input.return_audio === 'text_base64';
+            const includeInlineAudio =
+              input.return_audio === 'always' ||
+              (input.return_audio === 'auto' && byteLength <= config.ttsMaxInlineBytes);
+
             const metadata: TtsResultMetadata = {
-              artifact_id: artifactId,
-              ...(downloadPath ? { download_path: downloadPath } : {}),
-              ...(downloadUrl ? { download_url: downloadUrl } : {}),
-              ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
+              output_path: targetPath!,
               format: input.format,
               mime_type: mimeType,
               voice_id: input.voice_id,
               filter_markdown: input.filter_markdown,
-              byte_length: audioBuffer.byteLength,
-              audio_included: false,
-              billed_char_estimate: billedChars,
-              note: `Inline audio omitted (return_audio: "artifact_only"). Download raw ${input.format.toUpperCase()} via GET ${downloadTarget} with your API key header, or pass artifact_id directly to deepseek_asr.`,
-            };
-            return {
-              content: [{ type: 'text' as const, text: JSON.stringify(metadata, null, 2) }],
-              structuredContent: metadata as unknown as Record<string, unknown>,
-            };
-          }
-
-          if (input.return_audio === 'text_base64') {
-            const metadata: TtsResultMetadata = {
-              ...(artifactId ? { artifact_id: artifactId } : {}),
-              ...(downloadPath ? { download_path: downloadPath } : {}),
-              ...(downloadUrl ? { download_url: downloadUrl } : {}),
-              ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
-              format: input.format,
-              mime_type: mimeType,
-              voice_id: input.voice_id,
-              filter_markdown: input.filter_markdown,
-              byte_length: audioBuffer.byteLength,
-              audio_included: true,
-              audio_base64: audioBuffer.toString('base64'),
+              byte_length: byteLength,
+              audio_included: includeInlineAudio || includeTextBase64,
               billed_char_estimate: billedChars,
             };
-            return {
-              content: [{ type: 'text' as const, text: JSON.stringify(metadata, null, 2) }],
-              structuredContent: metadata as unknown as Record<string, unknown>,
-            };
-          }
 
-          const downloadTarget = downloadUrl ?? downloadPath;
-          const noteParts: string[] = [];
-          if (artifactId && downloadTarget) {
-            noteParts.push(
-              `If your MCP client drops binary audio blocks, download raw ${input.format.toUpperCase()} via GET ${downloadTarget} (with your API key header), pass artifact_id directly to deepseek_asr, or call with return_audio: "text_base64".`,
-            );
-          } else {
-            noteParts.push(
-              'If your MCP client drops binary audio blocks, retry with return_audio: "text_base64" to embed audio_base64 in the JSON text response.',
-            );
-            if (artifactStoreFailure) {
-              noteParts.push(`Ephemeral artifact storage skipped: ${artifactStoreFailure}`);
+            if (includeTextBase64) {
+              const audioBuffer = await readFile(targetPath!);
+              metadata.audio_base64 = audioBuffer.toString('base64');
+            } else if (!includeInlineAudio && input.return_audio === 'auto') {
+              metadata.note = `Inline audio omitted because size (${byteLength} bytes) exceeds DEEPSEEK_TTS_MAX_INLINE_BYTES (${config.ttsMaxInlineBytes} bytes). Read the file from output_path or call with return_audio: "always" or "text_base64".`;
             }
-          }
 
-          const metadata: TtsResultMetadata = {
-            ...(artifactId ? { artifact_id: artifactId } : {}),
-            ...(downloadPath ? { download_path: downloadPath } : {}),
-            ...(downloadUrl ? { download_url: downloadUrl } : {}),
-            ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
-            format: input.format,
-            mime_type: mimeType,
-            voice_id: input.voice_id,
-            filter_markdown: input.filter_markdown,
-            byte_length: audioBuffer.byteLength,
-            audio_included: true,
-            billed_char_estimate: billedChars,
-            note: noteParts.join(' '),
-          };
-          const content: ToolContentBlock[] = [
-            { type: 'text', text: JSON.stringify(metadata, null, 2) },
-            {
-              type: 'audio',
-              data: audioBuffer.toString('base64'),
-              mimeType,
-            },
-          ];
-          return {
-            content,
-            structuredContent: metadata as unknown as Record<string, unknown>,
-          };
-        }
+            const content: ToolContentBlock[] = [
+              { type: 'text', text: JSON.stringify(metadata, null, 2) },
+            ];
 
-        const targetPath = resolveTtsOutputPath(input.output_path, config.ttsOutputDir, input.format);
-        const byteLength = await writeStreamToFileAtomic(response.body, targetPath);
+            if (includeInlineAudio) {
+              const audioBuffer = await readFile(targetPath!);
+              content.push({
+                type: 'audio',
+                data: audioBuffer.toString('base64'),
+                mimeType,
+              });
+            }
 
-        const includeTextBase64 = input.return_audio === 'text_base64';
-        const includeInlineAudio =
-          input.return_audio === 'always' ||
-          (input.return_audio === 'auto' && byteLength <= config.ttsMaxInlineBytes);
-
-        const metadata: TtsResultMetadata = {
-          output_path: targetPath,
-          format: input.format,
-          mime_type: mimeType,
-          voice_id: input.voice_id,
-          filter_markdown: input.filter_markdown,
-          byte_length: byteLength,
-          audio_included: includeInlineAudio || includeTextBase64,
-          billed_char_estimate: billedChars,
-        };
-
-        if (includeTextBase64) {
-          const audioBuffer = await readFile(targetPath);
-          metadata.audio_base64 = audioBuffer.toString('base64');
-        } else if (!includeInlineAudio && input.return_audio === 'auto') {
-          metadata.note = `Inline audio omitted because size (${byteLength} bytes) exceeds DEEPSEEK_TTS_MAX_INLINE_BYTES (${config.ttsMaxInlineBytes} bytes). Read the file from output_path or call with return_audio: "always" or "text_base64".`;
-        }
-
-        const content: ToolContentBlock[] = [
-          { type: 'text', text: JSON.stringify(metadata, null, 2) },
-        ];
-
-        if (includeInlineAudio) {
-          const audioBuffer = await readFile(targetPath);
-          content.push({
-            type: 'audio',
-            data: audioBuffer.toString('base64'),
-            mimeType,
-          });
-        }
-
-        return {
-          content,
-          structuredContent: metadata as unknown as Record<string, unknown>,
-        };
+            return {
+              content,
+              structuredContent: metadata as unknown as Record<string, unknown>,
+            };
+          },
+          { signal },
+        );
       } catch (error) {
         return formatErrorResult(error);
       }

@@ -1,30 +1,33 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-import type { McpServer } from '@modelcontextprotocol/server';
+import type { McpServer, ServerContext } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import type { ArtifactStore } from '../artifacts.js';
 import type { DeepSeekClient } from '../client.js';
-import { DEFAULT_HTTP_MAX_BODY_BYTES, MAX_OCR_FILE_BYTES } from '../config.js';
+import {
+  DEFAULT_HTTP_MAX_BODY_BYTES,
+  MAX_FILENAME_BYTES,
+  MAX_OCR_FILE_BYTES,
+} from '../config.js';
 import type { OcrResponse } from '../types.js';
-import { resolveBinaryInput } from '../utils/files.js';
+import { resolveBinaryBlobInput } from '../utils/files.js';
 import type { RemoteFileFetcher } from '../utils/remote-fetch.js';
 import { formatErrorResult, formatJsonResult } from '../utils/results.js';
+import { sanitizeFilename } from '../utils/validation.js';
 
 const OCR_LAYOUT_TOKEN_REGEX =
-  /<[｜|]ref[｜|]>[\s\S]*?<[｜|]\/ref[｜|]>|<[｜|]box[｜|]>[\s\S]*?<[｜|]\/box[｜|]>/g;
+  /(?:<[｜|]ref[｜|]>[\s\S]*?<[｜|]\/ref[｜|]>|<[｜|]box[｜|]>[\s\S]*?<[｜|]\/box[｜|]>)[ \t]*/g;
 
 /**
  * Strip DeepSeek OCR `<｜ref｜>...<｜/ref｜>` and `<｜box｜>...<｜/box｜>` layout tokens
- * from recognized page text while keeping line structure readable.
+ * from recognized page text while preserving indentation of Markdown lists, YAML, and code blocks.
  */
 export function stripOcrLayoutTokens(text: string): string {
   return text
     .replace(OCR_LAYOUT_TOKEN_REGEX, '')
-    .split('\n')
-    .map((line) => line.replace(/^[ \t]+/, ''))
-    .join('\n')
-    .trim();
+    .replace(/^(?:[ \t]*\r?\n)+/, '')
+    .replace(/\s+$/, '');
 }
 
 function formatApproxInlineBudget(maxBodyBytes: number): string {
@@ -37,8 +40,17 @@ function formatApproxInlineBudget(maxBodyBytes: number): string {
   return `~${kib} KiB`;
 }
 
-export const ocrInputSchema = z
-  .object({
+export interface OcrLocalSchemaOptions {
+  allowRemoteFileUrls?: boolean;
+}
+
+export function buildOcrLocalInputSchema(options: OcrLocalSchemaOptions = {}) {
+  const allowRemoteFileUrls = options.allowRemoteFileUrls ?? true;
+  const allowedText = allowRemoteFileUrls
+    ? 'file_path, file_base64, or file_url'
+    : 'file_path or file_base64';
+
+  const shape: Record<string, z.ZodType> = {
     purpose: z
       .enum(['text_recognition', 'rich_layout_recognition'])
       .describe(
@@ -48,42 +60,54 @@ export const ocrInputSchema = z
       .string()
       .optional()
       .describe(
-        'Local path to the document or image (PDF, DOC/DOCX, PPT/PPTX, PNG, JPEG, WebP, GIF, BMP, TIFF; max 100 MiB, max 1,000 pages). Provide exactly one of file_path, file_base64, or file_url.',
+        `Local path to the document or image (PDF, DOC/DOCX, PPT/PPTX, PNG, JPEG, WebP, GIF, BMP, TIFF; max 100 MiB, max 1,000 pages). Provide exactly one of ${allowedText}.`,
       ),
     file_base64: z
       .string()
       .optional()
       .describe('Standard Base64 file contents without a "data:" prefix (decoded max 100 MiB). Requires filename.'),
-    file_url: z
+  };
+
+  if (allowRemoteFileUrls) {
+    shape.file_url = z
       .string()
       .max(8_192)
       .optional()
       .describe(
         'Public HTTP/HTTPS URL to fetch server-side (SSRF-protected, no credentials, max 8,192 chars) for OCR up to 100 MiB without Base64 overhead.',
-      ),
-    filename: z
-      .string()
-      .optional()
-      .describe(
-        'Filename sent with the multipart upload. Required when using file_base64; optional override when using file_path or file_url.',
-      ),
-    strip_layout_tokens: z
-      .boolean()
-      .default(false)
-      .describe(
-        'When true, strips DeepSeek <｜ref｜>/<｜box｜> layout tokens from pages[].text for cleaner plain text. Defaults to false (raw model output preserved unmodified).',
-      ),
-  })
-  .superRefine((input, ctx) => {
+      );
+  }
+
+  shape.filename = z
+    .string()
+    .optional()
+    .describe(
+      `Filename sent with the multipart upload. Required when using file_base64; optional override when using ${allowRemoteFileUrls ? 'file_path or file_url' : 'file_path'}.`,
+    );
+
+  shape.strip_layout_tokens = z
+    .boolean()
+    .default(false)
+    .describe(
+      'When true, strips DeepSeek <｜ref｜>/<｜box｜> layout tokens from pages[].text for cleaner plain text. Defaults to false (raw model output preserved unmodified).',
+    );
+
+  return z.object(shape).superRefine((raw, ctx) => {
+    const input = raw as {
+      file_path?: string;
+      file_base64?: string;
+      file_url?: string;
+      filename?: string;
+    };
     const sources = [
       input.file_path !== undefined,
       input.file_base64 !== undefined,
-      input.file_url !== undefined,
+      allowRemoteFileUrls && input.file_url !== undefined,
     ].filter(Boolean).length;
     if (sources !== 1) {
       ctx.addIssue({
         code: 'custom',
-        message: 'Provide exactly one of file_path, file_base64, or file_url.',
+        message: `Provide exactly one of ${allowedText}.`,
       });
     }
     if (input.file_base64 !== undefined && (!input.filename || input.filename.trim() === '')) {
@@ -94,6 +118,9 @@ export const ocrInputSchema = z
       });
     }
   });
+}
+
+export const ocrInputSchema = buildOcrLocalInputSchema();
 
 export const ocrOutputSchema = z.looseObject({
   id: z.string(),
@@ -105,14 +132,16 @@ export const ocrOutputSchema = z.looseObject({
     z.looseObject({
       index: z.number(),
       text: z.string(),
-      finish_reason: z.string(),
+      finish_reason: z.string().nullish(),
     }),
   ),
-  usage: z.looseObject({
-    input_tokens: z.number(),
-    output_tokens: z.number(),
-    total_tokens: z.number(),
-  }),
+  usage: z
+    .looseObject({
+      input_tokens: z.number(),
+      output_tokens: z.number(),
+      total_tokens: z.number(),
+    })
+    .nullish(),
 });
 
 export interface OcrRemoteSchemaOptions {
@@ -254,7 +283,7 @@ export function registerOcrTool(
   const artifactBasePath = options.artifactBasePath ?? '/mcp/artifacts';
 
   const inputSchema = allowLocalFiles
-    ? ocrInputSchema
+    ? buildOcrLocalInputSchema({ allowRemoteFileUrls })
     : buildOcrRemoteInputSchema({
         allowRemoteFileUrls,
         allowArtifacts,
@@ -270,8 +299,12 @@ export function registerOcrTool(
     .filter((part): part is string => part !== null)
     .join(', ');
 
+  const localSourcesNote = allowRemoteFileUrls
+    ? 'a local file_path, public file_url, or pure Base64 file_base64 (with filename)'
+    : 'a local file_path or pure Base64 file_base64 (with filename)';
+
   const description = allowLocalFiles
-    ? 'Recognize text in PDF, Word (DOC/DOCX), PowerPoint (PPT/PPTX), or image files page by page using the DeepSeek OCR API. Accepts a local file_path, public file_url, or pure Base64 file_base64 (with filename). Limits: 100 MiB, 1,000 pages, 180s total recognition window, 15 concurrent recognitions per account. Raw model output (including special layout/box tokens with normalized 0-1000 coordinates) is preserved unmodified unless strip_layout_tokens is set to true. Note: disconnecting does not cancel an in-progress recognition job.'
+    ? `Recognize text in PDF, Word (DOC/DOCX), PowerPoint (PPT/PPTX), or image files page by page using the DeepSeek OCR API. Accepts ${localSourcesNote}. Limits: 100 MiB, 1,000 pages, 180s total recognition window, 15 concurrent recognitions per account. Raw model output (including special layout/box tokens with normalized 0-1000 coordinates) is preserved unmodified unless strip_layout_tokens is set to true. Note: disconnecting does not cancel an in-progress recognition job.`
     : `Recognize text in PDF, Word (DOC/DOCX), PowerPoint (PPT/PPTX), or image files page by page using the DeepSeek OCR API. Local file_path is disabled in HTTP mode; provide ${remoteTransferNote}. Upstream limits: 100 MiB, 1,000 pages, 180s total recognition window, 15 concurrent recognitions per account. Raw model output (including special layout/box tokens with normalized 0-1000 coordinates) is preserved unmodified unless strip_layout_tokens is set to true. Note: disconnecting does not cancel an in-progress recognition job.`;
 
   server.registerTool(
@@ -287,10 +320,15 @@ export function registerOcrTool(
         openWorldHint: true,
       },
     },
-    async (rawInput: unknown) => {
+    async (rawInput: unknown, ctx?: ServerContext) => {
       const input = rawInput as OcrToolArgs;
       try {
-        const binary = await resolveBinaryInput({
+        const signal = ctx?.mcpReq?.signal;
+        // Require a DeepSeek API key before fetching remote file_url or reading local files.
+        client.requireApiKey();
+
+        const config = client.getConfig();
+        const binary = await resolveBinaryBlobInput({
           filePath: allowLocalFiles ? input.file_path : undefined,
           fileBase64: input.file_base64,
           fileUrl: allowRemoteFileUrls ? input.file_url : undefined,
@@ -298,24 +336,28 @@ export function registerOcrTool(
           filename: input.filename,
           allowLocalFiles,
           allowRemoteFileUrls,
+          allowedLocalDirs: config.allowedLocalDirs,
+          signal,
           remoteFileFetcher: options.remoteFileFetcher,
-          remoteFetchTimeoutMs: client.getConfig().timeoutMs,
+          remoteFetchTimeoutMs: config.timeoutMs,
           artifactStore: options.artifactStore,
           ownerKeyHash: options.artifactOwnerKeyHash,
           maxBytes: MAX_OCR_FILE_BYTES,
           label: 'OCR',
         });
 
+        const safeFilename = sanitizeFilename(binary.filename, MAX_FILENAME_BYTES);
+
         // DeepSeek OCR rejects any multipart field other than "purpose" and "file".
         const formData = new FormData();
         formData.append('purpose', input.purpose);
-        formData.append('file', new Blob([new Uint8Array(binary.data)]), binary.filename);
+        formData.append('file', binary.blob, safeFilename);
 
         const result = await client.requestMultipartJson<OcrResponse>(
           '/v1/tools/ocr',
           formData,
-          client.getConfig().ocrTimeoutMs,
-          { checkEmbeddedError: 'ocr' },
+          config.ocrTimeoutMs,
+          { checkEmbeddedError: 'ocr', signal },
         );
 
         if (input.strip_layout_tokens) {

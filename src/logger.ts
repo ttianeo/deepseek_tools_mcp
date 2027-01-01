@@ -125,25 +125,33 @@ function sanitizeJsonValue(
       return '[Circular]';
     }
     seen.add(value);
-    return value.map((item) => sanitizeJsonValue(item, secrets, seen));
+    try {
+      return value.map((item) => sanitizeJsonValue(item, secrets, seen));
+    } finally {
+      seen.delete(value);
+    }
   }
   if (typeof value === 'object') {
     if (seen.has(value)) {
       return '[Circular]';
     }
     seen.add(value);
-    const out: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value)) {
-      if (entry === undefined) {
-        continue;
+    try {
+      const out: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(value)) {
+        if (entry === undefined) {
+          continue;
+        }
+        if (SENSITIVE_FIELD_KEYS.has(key.toLowerCase())) {
+          out[key] = '[REDACTED]';
+        } else {
+          out[key] = sanitizeJsonValue(entry, secrets, seen);
+        }
       }
-      if (SENSITIVE_FIELD_KEYS.has(key.toLowerCase())) {
-        out[key] = '[REDACTED]';
-      } else {
-        out[key] = sanitizeJsonValue(entry, secrets, seen);
-      }
+      return out;
+    } finally {
+      seen.delete(value);
     }
-    return out;
   }
   return redactSecrets(String(value), secrets);
 }
@@ -346,7 +354,7 @@ export class ConsoleLogger {
       if (value === undefined) {
         continue;
       }
-      if (key === 'timestamp' || key === 'level' || key === 'event') {
+      if (key === 'timestamp' || key === 'level' || key === 'event' || key === 'message') {
         continue;
       }
       if (SENSITIVE_FIELD_KEYS.has(key.toLowerCase())) {

@@ -5,9 +5,11 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ArtifactStore, hashOwnerApiKey } from '../src/artifacts.js';
 import { DeepSeekClient, type FetchLike } from '../src/client.js';
-import type { DeepSeekConfig } from '../src/config.js';
-import { createServer } from '../src/server.js';
+import { DEFAULT_HTTP_MAX_TTS_BYTES, MAX_SEARCH_BODY_BYTES, type DeepSeekConfig } from '../src/config.js';
+import { createServer, type CreateServerOptions } from '../src/server.js';
+import { stripOcrLayoutTokens } from '../src/tools/ocr.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -29,6 +31,7 @@ async function makeTempDir(): Promise<string> {
 async function setupConnectedClient(
   fetchImpl: FetchLike,
   configOverrides: Partial<DeepSeekConfig> = {},
+  serverOptions: Omit<CreateServerOptions, 'config' | 'client'> = {},
 ) {
   const ttsOutputDir = await makeTempDir();
   const config: DeepSeekConfig = {
@@ -42,10 +45,11 @@ async function setupConnectedClient(
     inferenceTimeoutMs: 5_000,
     ttsOutputDir,
     ttsMaxInlineBytes: 64,
+    ttsMaxBytes: DEFAULT_HTTP_MAX_TTS_BYTES,
     ...configOverrides,
   };
   const deepSeekClient = new DeepSeekClient(config, fetchImpl);
-  const server = createServer({ config, client: deepSeekClient });
+  const server = createServer({ config, client: deepSeekClient, ...serverOptions });
   const client = new Client({ name: 'test-client', version: '1.0.0' });
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -212,6 +216,28 @@ describe('DeepSeek MCP tools', () => {
       need_content: false,
     });
 
+    // Text-to-image search
+    const textToImgRes = await client.callTool({
+      name: 'deepseek_search',
+      arguments: {
+        type: 'text_to_image',
+        query: 'mountain poster',
+        count: 3,
+        need_content: true,
+      },
+    });
+    expect(textToImgRes.isError).toBeFalsy();
+    expect(textToImgRes.structuredContent).toMatchObject({
+      type: 'text_to_image',
+      results: [{ title: 'Poster', image: { image_alt: 'Poster image' } }],
+    });
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toMatchObject({
+      type: 'text_to_image',
+      query: 'mountain poster',
+      count: 3,
+      need_content: true,
+    });
+
     // Image search from URL + region
     const imgUrlRes = await client.callTool({
       name: 'deepseek_search',
@@ -223,7 +249,7 @@ describe('DeepSeek MCP tools', () => {
       },
     });
     expect(imgUrlRes.isError).toBeFalsy();
-    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toMatchObject({
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toMatchObject({
       type: 'image_to_image',
       image: {
         url: 'https://example.com/photo.png',
@@ -241,7 +267,7 @@ describe('DeepSeek MCP tools', () => {
       },
     });
     expect(imgPathRes.isError).toBeFalsy();
-    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toMatchObject({
+    expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body))).toMatchObject({
       type: 'image_to_image',
       image: { base64: Buffer.from('fake-png-bytes').toString('base64') },
     });
@@ -1346,7 +1372,7 @@ describe('DeepSeek MCP tools', () => {
     expect(
       (searchTrunc.structuredContent as { results: Array<{ summary: string }> }).results[0]
         ?.summary,
-    ).toBe('0123456789…');
+    ).toBe('012345678…');
 
     const searchZero = await client.callTool({
       name: 'deepseek_search',
@@ -1369,5 +1395,740 @@ describe('DeepSeek MCP tools', () => {
     expect(ttsMeta.audio_base64).toBe(wavBytes.toString('base64'));
     expect(existsSync(String(ttsMeta.output_path))).toBe(true);
     expect(ttsRes.content).toHaveLength(1);
+  });
+
+  it('accepts explicit null optional fields and omitted logprobs in outputSchema across tools', async () => {
+    const fetchMock = vi
+      .fn<FetchLike>()
+      // 1. chat completion with null optional fields
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'chatcmpl-nulls',
+            object: 'chat.completion',
+            created: 1_700_000_000,
+            model: 'deepseek-chat',
+            system_fingerprint: null,
+            choices: [
+              {
+                index: 0,
+                finish_reason: null,
+                message: {
+                  role: 'assistant',
+                  content: 'ok',
+                  reasoning_content: null,
+                  tool_calls: null,
+                  annotations: null,
+                  server_tool_calls: null,
+                  title: null,
+                  refusal: null,
+                },
+                logprobs: null,
+              },
+            ],
+            usage: null,
+          }),
+          { status: 200 },
+        ),
+      )
+      // 2. FIM completion with omitted logprobs and null optional fields
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'cmpl-nulls',
+            object: 'text_completion',
+            created: 1_700_000_000,
+            model: 'deepseek-chat',
+            system_fingerprint: null,
+            choices: [{ text: 'pass', index: 0, finish_reason: null }],
+            usage: null,
+          }),
+          { status: 200 },
+        ),
+      )
+      // 3. responses API with null optional fields
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'resp-nulls',
+            object: 'response',
+            created_at: 1_700_000_000,
+            status: 'completed',
+            error: null,
+            incomplete_details: null,
+            model: 'deepseek-chat',
+            output: [],
+            title: null,
+            usage: null,
+          }),
+          { status: 200 },
+        ),
+      )
+      // 4. messages API with null optional fields
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'msg-nulls',
+            type: 'message',
+            role: 'assistant',
+            model: 'deepseek-chat',
+            content: [{ type: 'text', text: 'hi' }],
+            stop_reason: null,
+            stop_sequence: null,
+            stop_details: null,
+            title: null,
+            usage: null,
+          }),
+          { status: 200 },
+        ),
+      )
+      // 5. retrieve file with expires_at: null
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'file-api-null',
+            object: 'file',
+            bytes: 42,
+            created_at: 1_700_000_000,
+            filename: 'a.txt',
+            purpose: 'user_data',
+            expires_at: null,
+          }),
+          { status: 200 },
+        ),
+      )
+      // 6. list models with null optional metadata
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            object: 'list',
+            data: [
+              {
+                id: 'deepseek-chat',
+                object: 'model',
+                owned_by: 'deepseek',
+                name: null,
+                context_window: null,
+                max_output_tokens: null,
+                input_modalities: null,
+                output_modalities: null,
+                effort: null,
+                api_capabilities: null,
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      )
+      // 7. search with null summary/snippet/content/image and null image.originurl
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            type: 'text',
+            results: [
+              {
+                rerank_score: 1.0,
+                title: 'Null Fields',
+                url: 'https://example.com/1',
+                snippet: null,
+                summary: null,
+                content: null,
+                site_name: null,
+                site_icon: null,
+                date: null,
+                authority: 1,
+                image: null,
+              },
+              {
+                rerank_score: 0.9,
+                title: 'Null Originurl',
+                url: 'https://example.com/2',
+                snippet: 's',
+                summary: 'sum',
+                content: '',
+                site_name: null,
+                site_icon: null,
+                date: null,
+                authority: 1,
+                image: {
+                  originurl: null,
+                  image_alt: null,
+                  url: null,
+                  thumbnail_url: null,
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      );
+
+    const { client } = await setupConnectedClient(fetchMock);
+
+    const chatRes = await client.callTool({
+      name: 'deepseek_create_chat_completion',
+      arguments: { model: 'deepseek-chat', messages: [{ role: 'user', content: 'hi' }] },
+    });
+    expect(chatRes.isError).toBeFalsy();
+
+    const fimRes = await client.callTool({
+      name: 'deepseek_create_completion',
+      arguments: { model: 'deepseek-chat', prompt: 'def f():\n  ' },
+    });
+    expect(fimRes.isError).toBeFalsy();
+
+    const respRes = await client.callTool({
+      name: 'deepseek_create_response',
+      arguments: { model: 'deepseek-chat', input: 'hi' },
+    });
+    expect(respRes.isError).toBeFalsy();
+
+    const msgRes = await client.callTool({
+      name: 'deepseek_create_message',
+      arguments: { model: 'deepseek-chat', messages: [{ role: 'user', content: 'hi' }] },
+    });
+    expect(msgRes.isError).toBeFalsy();
+
+    const fileRes = await client.callTool({
+      name: 'deepseek_retrieve_file',
+      arguments: { file_id: 'file-api-null' },
+    });
+    expect(fileRes.isError).toBeFalsy();
+
+    const modelsRes = await client.callTool({
+      name: 'deepseek_list_models',
+      arguments: {},
+    });
+    expect(modelsRes.isError).toBeFalsy();
+
+    const searchRes = await client.callTool({
+      name: 'deepseek_search',
+      arguments: { query: 'nulls' },
+    });
+    expect(searchRes.isError).toBeFalsy();
+  });
+
+  it('routes strict: true chat tools to /beta/chat/completions, allows assistant without content, and relaxes deepseek-chat tool_choice check', async () => {
+    const mockChatResponse = {
+      id: 'chatcmpl-beta-strict',
+      object: 'chat.completion',
+      created: 1_700_000_000,
+      model: 'deepseek-chat',
+      choices: [
+        {
+          index: 0,
+          finish_reason: 'stop',
+          message: { role: 'assistant', content: 'Done' },
+          logprobs: null,
+        },
+      ],
+    };
+
+    const fetchMock = vi
+      .fn<FetchLike>()
+      .mockImplementation(async () => new Response(JSON.stringify(mockChatResponse), { status: 200 }));
+
+    const { client } = await setupConnectedClient(fetchMock);
+
+    // 1. strict: true function tool routes to /beta/chat/completions
+    const strictRes = await client.callTool({
+      name: 'deepseek_create_chat_completion',
+      arguments: {
+        model: 'deepseek-chat',
+        messages: [{ role: 'user', content: 'Get weather' }],
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'get_weather',
+              parameters: { type: 'object', properties: {}, additionalProperties: false },
+              strict: true,
+            },
+          },
+        ],
+      },
+    });
+    expect(strictRes.isError).toBeFalsy();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('https://api.deepseek.com/beta/chat/completions');
+
+    // 2. deepseek-chat without explicit thinking allows named function tool_choice and omitted assistant.content
+    const chatToolChoiceRes = await client.callTool({
+      name: 'deepseek_create_chat_completion',
+      arguments: {
+        model: 'deepseek-chat',
+        messages: [
+          { role: 'user', content: 'Run lookup' },
+          {
+            role: 'assistant',
+            tool_calls: [
+              { id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{}' } },
+            ],
+          },
+          { role: 'tool', tool_call_id: 'call_1', content: '{"ok":true}' },
+          { role: 'user', content: 'Again' },
+        ],
+        tools: [{ type: 'function', function: { name: 'lookup' } }],
+        tool_choice: { type: 'function', function: { name: 'lookup' } },
+      },
+    });
+    expect(chatToolChoiceRes.isError).toBeFalsy();
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('https://api.deepseek.com/chat/completions');
+
+    // 3. deepseek-chat with explicit thinking: enabled still rejects named function tool_choice
+    const rejectedExplicitThinking = await client.callTool({
+      name: 'deepseek_create_chat_completion',
+      arguments: {
+        model: 'deepseek-chat',
+        thinking: { type: 'enabled' },
+        messages: [{ role: 'user', content: 'Run lookup' }],
+        tools: [{ type: 'function', function: { name: 'lookup' } }],
+        tool_choice: { type: 'function', function: { name: 'lookup' } },
+      },
+    });
+    expect(rejectedExplicitThinking.isError).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('supports Anthropic type: "custom" client tools with web tools, relaxes deepseek-chat check, and widens create_response item types', async () => {
+    const mockMsg = {
+      id: 'msg-custom',
+      type: 'message',
+      role: 'assistant',
+      model: 'deepseek-chat',
+      content: [{ type: 'text', text: 'ok' }],
+      stop_reason: 'end_turn',
+    };
+    const mockResp = {
+      id: 'resp-replay',
+      object: 'response',
+      created_at: 1_700_000_000,
+      status: 'completed',
+      model: 'deepseek-chat',
+      output: [],
+    };
+
+    const fetchMock = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(new Response(JSON.stringify(mockMsg), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(mockMsg), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(mockResp), { status: 200 }));
+
+    const { client } = await setupConnectedClient(fetchMock);
+
+    // 1. type: "custom" client tool combined with deepseek_web_search is allowed
+    const customPlusWeb = await client.callTool({
+      name: 'deepseek_create_message',
+      arguments: {
+        model: 'deepseek-flash',
+        messages: [{ role: 'user', content: 'Search and format' }],
+        tools: [
+          { type: 'custom', name: 'format_result', input_schema: { type: 'object' } },
+          { type: 'deepseek_web_search', name: 'deepseek_web_search' },
+        ],
+        tool_choice: { type: 'any' },
+      },
+    });
+    expect(customPlusWeb.isError).toBeFalsy();
+
+    // 2. type: "custom" alone with tool_choice: { type: "any" } in thinking mode is rejected as client-only
+    const customOnlyThinking = await client.callTool({
+      name: 'deepseek_create_message',
+      arguments: {
+        model: 'deepseek-flash',
+        messages: [{ role: 'user', content: 'Format' }],
+        tools: [{ type: 'custom', name: 'format_result', input_schema: { type: 'object' } }],
+        tool_choice: { type: 'any' },
+      },
+    });
+    expect(customOnlyThinking.isError).toBe(true);
+
+    // 3. deepseek-chat without explicit thinking allows tool_choice: { type: "tool" }
+    const chatMessageToolChoice = await client.callTool({
+      name: 'deepseek_create_message',
+      arguments: {
+        model: 'deepseek-chat',
+        messages: [{ role: 'user', content: 'Format' }],
+        tools: [{ type: 'custom', name: 'format_result', input_schema: { type: 'object' } }],
+        tool_choice: { type: 'tool', name: 'format_result' },
+      },
+    });
+    expect(chatMessageToolChoice.isError).toBeFalsy();
+
+    // 4. create_response accepts arbitrary server-returned output item types for multi-turn replay
+    const customItemReplay = await client.callTool({
+      name: 'deepseek_create_response',
+      arguments: {
+        model: 'deepseek-chat',
+        input: [
+          { type: 'file_search_call', id: 'fsc_1', status: 'completed' },
+          { role: 'user', content: 'Continue' },
+        ],
+      },
+    });
+    expect(customItemReplay.isError).toBeFalsy();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('preserves Markdown, YAML, and code block indentation in stripOcrLayoutTokens', () => {
+    const ocrWithIndentedContent = [
+      '<｜ref｜>text<｜/ref｜><｜box｜>[[0,0,100,100]]<｜/box｜> - top item',
+      '  - nested item',
+      '    - deeply nested item',
+      '```yaml',
+      'root:',
+      '  child: value',
+      '    leaf: 42',
+      '```',
+      '<｜ref｜>text<｜/ref｜><｜box｜>[[0,100,100,200]]<｜/box｜>   def greet():',
+      '    return "hi"',
+    ].join('\n');
+
+    expect(stripOcrLayoutTokens(ocrWithIndentedContent)).toBe(
+      [
+        '- top item',
+        '  - nested item',
+        '    - deeply nested item',
+        '```yaml',
+        'root:',
+        '  child: value',
+        '    leaf: 42',
+        '```',
+        'def greet():',
+        '    return "hi"',
+      ].join('\n'),
+    );
+  });
+
+  it('handles Unicode surrogate pairs in search max_summary_chars and enforces MAX_SEARCH_BODY_BYTES', async () => {
+    const emojiSummary = '😀😁😂😃😄'; // 5 code points, 10 UTF-16 code units
+    const fetchMock = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            type: 'text',
+            results: [
+              {
+                rerank_score: 1,
+                title: 'Emoji',
+                url: 'https://example.com',
+                snippet: 's',
+                summary: emojiSummary,
+                content: '',
+                site_name: null,
+                site_icon: null,
+                date: null,
+                authority: 1,
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            type: 'text',
+            results: [
+              {
+                rerank_score: 1,
+                title: 'Emoji',
+                url: 'https://example.com',
+                snippet: 's',
+                summary: emojiSummary,
+                content: '',
+                site_name: null,
+                site_icon: null,
+                date: null,
+                authority: 1,
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      );
+
+    const { client } = await setupConnectedClient(fetchMock);
+
+    // Truncating to 3 code points keeps 2 full emojis + ellipsis with no lone surrogate
+    const res3 = await client.callTool({
+      name: 'deepseek_search',
+      arguments: { query: 'emoji', count: 1, max_summary_chars: 3 },
+    });
+    expect(res3.isError).toBeFalsy();
+    const summary3 = (res3.structuredContent as { results: Array<{ summary: string }> }).results[0]
+      ?.summary;
+    expect(summary3).toBe('😀😁…');
+    expect(Array.from(summary3!).length).toBe(3);
+
+    // Truncating to 1 code point yields single ellipsis
+    const res1 = await client.callTool({
+      name: 'deepseek_search',
+      arguments: { query: 'emoji', count: 1, max_summary_chars: 1 },
+    });
+    expect(res1.isError).toBeFalsy();
+    expect(
+      (res1.structuredContent as { results: Array<{ summary: string }> }).results[0]?.summary,
+    ).toBe('…');
+
+    // Oversized search request body (> 48 MiB) rejected before network call
+    const oversizedBodyRes = await client.callTool({
+      name: 'deepseek_search',
+      arguments: {
+        query: 'test',
+        localization: 'x'.repeat(MAX_SEARCH_BODY_BYTES + 1),
+      },
+    });
+    expect(oversizedBodyRes.isError).toBe(true);
+    expect((oversizedBodyRes.content as Array<{ text: string }>)[0]?.text).toContain(
+      'exceeds maximum allowed',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('enforces TTS destructiveHint, overwrite protection, directory pre-flight, redacted JSON 200 errors, and artifact_only size cap', async () => {
+    const secretKey = 'sk-tts-super-secret-999';
+    const wavBytes = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt new-audio');
+    const fetchMock = vi.fn<FetchLike>();
+
+    // 1. Stdio mode: destructiveHint is true, overwrite: false & directory pre-flight reject before API call
+    const { client: stdioClient, ttsOutputDir } = await setupConnectedClient(fetchMock, {
+      apiKey: secretKey,
+    });
+    const stdioTools = (await stdioClient.listTools()).tools;
+    const stdioTts = stdioTools.find((t) => t.name === 'deepseek_tts');
+    expect(stdioTts?.annotations?.destructiveHint).toBe(true);
+
+    const existingFile = path.join(ttsOutputDir, 'existing.wav');
+    await writeFile(existingFile, Buffer.from('original'));
+
+    // Rejects existing file when overwrite is omitted (defaults to false) before API call
+    const noOverwriteRes = await stdioClient.callTool({
+      name: 'deepseek_tts',
+      arguments: { text: 'Hello', output_path: existingFile },
+    });
+    expect(noOverwriteRes.isError).toBe(true);
+    expect((noOverwriteRes.content as Array<{ text: string }>)[0]?.text).toContain('overwrite');
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Rejects existing directory before API call
+    const dirTargetRes = await stdioClient.callTool({
+      name: 'deepseek_tts',
+      arguments: { text: 'Hello', output_path: ttsOutputDir },
+    });
+    expect(dirTargetRes.isError).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Allows overwrite when overwrite: true
+    fetchMock.mockResolvedValueOnce(
+      new Response(wavBytes, { status: 200, headers: { 'content-type': 'audio/wav' } }),
+    );
+    const overwriteOk = await stdioClient.callTool({
+      name: 'deepseek_tts',
+      arguments: { text: 'Hello', output_path: existingFile, overwrite: true },
+    });
+    expect(overwriteOk.isError).toBeFalsy();
+    expect((await readFile(existingFile)).equals(wavBytes)).toBe(true);
+
+    // Unexpected application/json HTTP 200 error is redacted and truncated
+    const longLeakBody = JSON.stringify({
+      error: `Failed with key ${secretKey} ${'Z'.repeat(800)}`,
+    });
+    fetchMock.mockResolvedValueOnce(
+      new Response(longLeakBody, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    const jsonErrRes = await stdioClient.callTool({
+      name: 'deepseek_tts',
+      arguments: { text: 'Hello' },
+    });
+    expect(jsonErrRes.isError).toBe(true);
+    const jsonErrText = (jsonErrRes.content as Array<{ text: string }>)[0]?.text ?? '';
+    expect(jsonErrText).not.toContain(secretKey);
+    expect(jsonErrText).toContain('[REDACTED]');
+    expect(jsonErrText.length).toBeLessThan(650);
+
+    // 2. HTTP mode: destructiveHint is false, artifact_only caps stream at artifactStore.getMaxItemBytes()
+    const artifactStore = new ArtifactStore({
+      maxTotalBytes: 256,
+      maxItemBytes: 64,
+      ttlMs: 60_000,
+    });
+    cleanups.push(async () => {
+      artifactStore.close();
+    });
+    const httpFetchMock = vi.fn<FetchLike>().mockResolvedValueOnce(
+      new Response(Buffer.alloc(128, 3), {
+        status: 200,
+        headers: { 'content-type': 'audio/wav' },
+      }),
+    );
+    const { client: httpClient } = await setupConnectedClient(
+      httpFetchMock,
+      { apiKey: secretKey },
+      {
+        allowLocalFiles: false,
+        maxTtsBytes: 1024,
+        artifactStore,
+        artifactOwnerKeyHash: hashOwnerApiKey(secretKey),
+      },
+    );
+    const httpTools = (await httpClient.listTools()).tools;
+    const httpTts = httpTools.find((t) => t.name === 'deepseek_tts');
+    expect(httpTts?.annotations?.destructiveHint).toBe(false);
+
+    const cappedRes = await httpClient.callTool({
+      name: 'deepseek_tts',
+      arguments: { text: 'Hello', return_audio: 'artifact_only' },
+    });
+    expect(cappedRes.isError).toBe(true);
+    expect((cappedRes.content as Array<{ text: string }>)[0]?.text).toContain('64 bytes');
+  });
+
+  it('calls requireApiKey() before fetching file_url and omits file_url locally when allowRemoteFileUrls is false', async () => {
+    const fetchMock = vi.fn<FetchLike>();
+    const remoteFetcher = vi.fn(async () => ({
+      data: Buffer.from('remote-bytes'),
+      filename: 'remote.bin',
+    }));
+
+    const { client: noKeyClient } = await setupConnectedClient(
+      fetchMock,
+      { apiKey: undefined },
+      { remoteFileFetcher: remoteFetcher },
+    );
+
+    const ocrRes = await noKeyClient.callTool({
+      name: 'deepseek_ocr',
+      arguments: { purpose: 'text_recognition', file_url: 'https://example.com/doc.pdf' },
+    });
+    expect(ocrRes.isError).toBe(true);
+    expect((ocrRes.content as Array<{ text: string }>)[0]?.text).toContain('DEEPSEEK_API_KEY');
+
+    const createFileRes = await noKeyClient.callTool({
+      name: 'deepseek_create_file',
+      arguments: { purpose: 'user_data', file_url: 'https://example.com/img.png' },
+    });
+    expect(createFileRes.isError).toBe(true);
+    expect((createFileRes.content as Array<{ text: string }>)[0]?.text).toContain(
+      'DEEPSEEK_API_KEY',
+    );
+
+    const asrRes = await noKeyClient.callTool({
+      name: 'deepseek_asr',
+      arguments: { file_url: 'https://example.com/audio.wav' },
+    });
+    expect(asrRes.isError).toBe(true);
+    expect((asrRes.content as Array<{ text: string }>)[0]?.text).toContain('DEEPSEEK_API_KEY');
+
+    expect(remoteFetcher).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Local mode with allowRemoteFileUrls: false omits file_url from advertised input schemas
+    const { client: noRemoteClient } = await setupConnectedClient(
+      fetchMock,
+      {},
+      { allowLocalFiles: true, allowRemoteFileUrls: false },
+    );
+    const { tools } = await noRemoteClient.listTools();
+    for (const toolName of ['deepseek_create_file', 'deepseek_ocr', 'deepseek_asr']) {
+      const tool = tools.find((t) => t.name === toolName);
+      const props = (tool?.inputSchema as { properties?: Record<string, unknown> })?.properties ?? {};
+      expect(props).toHaveProperty('file_path');
+      expect(props).toHaveProperty('file_base64');
+      expect(props).not.toHaveProperty('file_url');
+    }
+  });
+
+  it('propagates ctx.mcpReq.signal cancellation to upstream DeepSeek requests', async () => {
+    let observedSignal: AbortSignal | undefined;
+    let notifyFetchStarted: (() => void) | undefined;
+    const fetchStarted = new Promise<void>((resolve) => {
+      notifyFetchStarted = resolve;
+    });
+
+    const fetchMock = vi.fn<FetchLike>().mockImplementation((_url, init) => {
+      observedSignal = init?.signal ?? undefined;
+      notifyFetchStarted?.();
+      return new Promise<Response>((_resolve, reject) => {
+        const onAbort = () => {
+          const err = new Error('The operation was aborted');
+          err.name = 'AbortError';
+          reject(err);
+        };
+        if (observedSignal?.aborted) {
+          onAbort();
+          return;
+        }
+        observedSignal?.addEventListener('abort', onAbort, { once: true });
+      });
+    });
+
+    const { client } = await setupConnectedClient(fetchMock);
+    const ac = new AbortController();
+
+    const callPromise = client
+      .callTool(
+        { name: 'deepseek_get_user_balance', arguments: {} },
+        { signal: ac.signal },
+      )
+      .catch((err) => err);
+
+    await fetchStarted;
+    expect(observedSignal).toBeDefined();
+    expect(observedSignal?.aborted).toBe(false);
+
+    ac.abort();
+    await callPromise;
+    // Wait briefly for the cancellation notification to be processed by the server transport
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(observedSignal?.aborted).toBe(true);
+  });
+
+  it('rethrows TimeoutError/AbortError from TTS JSON error body reader instead of reporting empty body', async () => {
+    const fetchMock = vi.fn<FetchLike>().mockResolvedValueOnce(
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            const err = new Error('body timed out');
+            err.name = 'TimeoutError';
+            controller.error(err);
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    const { client } = await setupConnectedClient(fetchMock);
+    const res = await client.callTool({
+      name: 'deepseek_tts',
+      arguments: { text: 'Hello world' },
+    });
+    expect(res.isError).toBe(true);
+    const msg = (res.content as Array<{ text: string }>)[0]?.text ?? '';
+    expect(msg).toMatch(/timed out/i);
+    expect(msg).not.toContain('empty body');
+  });
+
+  it('guards null or non-object items in search applyMaxSummaryChars without throwing TypeError', async () => {
+    const fetchMock = vi.fn<FetchLike>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          type: 'text',
+          results: [null, 'bad-item', { url: 'https://example.com', summary: 'abcdefghij' }],
+        }),
+        { status: 200 },
+      ),
+    );
+    const { client } = await setupConnectedClient(fetchMock);
+    const res = await client.callTool({
+      name: 'deepseek_search',
+      arguments: { query: 'test', max_summary_chars: 5 },
+    });
+    expect(res.isError).toBe(true);
+    const msg = (res.content as Array<{ text: string }>)[0]?.text ?? '';
+    expect(msg).not.toMatch(/TypeError/i);
+    expect(msg).not.toContain('Cannot read properties of null');
   });
 });

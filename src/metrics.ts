@@ -25,6 +25,8 @@ export type HttpRejectionReason =
   | 'auth'
   | 'metrics_auth'
   | 'concurrency'
+  | 'bad_request'
+  | 'body_timeout'
   | 'not_found'
   | 'method_not_allowed';
 

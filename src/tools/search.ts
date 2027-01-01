@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-import type { McpServer } from '@modelcontextprotocol/server';
+import type { McpServer, ServerContext } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import type { ArtifactStore } from '../artifacts.js';
 import type { DeepSeekClient } from '../client.js';
@@ -11,7 +11,7 @@ import {
   MAX_SEARCH_IMAGE_BYTES,
 } from '../config.js';
 import type { SearchImageRegion, SearchRequest, SearchResponse } from '../types.js';
-import { decodeBase64Strict, readLocalFileWithLimit } from '../utils/files.js';
+import { readLocalFileWithLimit, validateAndCleanBase64 } from '../utils/files.js';
 import { formatErrorResult, formatJsonResult } from '../utils/results.js';
 import { ValidationError, isNonWhitespace, validateHttpUrl } from '../utils/validation.js';
 
@@ -299,31 +299,31 @@ export const searchRemoteInputSchema = buildSearchRemoteInputSchema();
 
 const searchContentSegmentSchema = z.discriminatedUnion('type', [
   z.looseObject({ type: z.literal('text'), text: z.string() }),
-  z.looseObject({ type: z.literal('image'), img_url: z.string(), img_alt: z.string() }),
+  z.looseObject({ type: z.literal('image'), img_url: z.string(), img_alt: z.string().nullish() }),
 ]);
 
 export const searchOutputSchema = z.looseObject({
   type: z.string(),
   results: z.array(
     z.looseObject({
-      rerank_score: z.number(),
-      title: z.string(),
+      rerank_score: z.number().nullish(),
+      title: z.string().nullish(),
       url: z.string(),
-      snippet: z.string(),
-      summary: z.string(),
-      content: z.union([z.string(), z.array(searchContentSegmentSchema)]),
-      site_name: z.string().nullable(),
-      site_icon: z.string().nullable(),
-      date: z.string().nullable(),
-      authority: z.number(),
+      snippet: z.string().nullish(),
+      summary: z.string().nullish(),
+      content: z.union([z.string(), z.array(searchContentSegmentSchema)]).nullish(),
+      site_name: z.string().nullish(),
+      site_icon: z.string().nullish(),
+      date: z.string().nullish(),
+      authority: z.number().nullish(),
       image: z
         .looseObject({
-          originurl: z.string().optional(),
-          image_alt: z.string(),
-          url: z.string().nullable(),
-          thumbnail_url: z.string().nullable(),
+          originurl: z.string().nullish(),
+          image_alt: z.string().nullish(),
+          url: z.string().nullish(),
+          thumbnail_url: z.string().nullish(),
         })
-        .optional(),
+        .nullish(),
     }),
   ),
 });
@@ -332,14 +332,16 @@ export type SearchInput = z.infer<typeof searchInputSchema> & { artifact_id?: st
 
 interface BuildSearchPayloadContext {
   allowLocalFiles: boolean;
+  allowedLocalDirs?: readonly string[];
+  signal?: AbortSignal;
   artifactStore?: ArtifactStore;
   artifactOwnerKeyHash?: string;
 }
 
-async function buildSearchPayload(
+async function buildSearchPayloadRawBody(
   input: SearchInput,
   ctx: BuildSearchPayloadContext,
-): Promise<SearchRequest> {
+): Promise<string> {
   const payload: SearchRequest = {
     type: input.type,
     count: input.count,
@@ -364,9 +366,13 @@ async function buildSearchPayload(
         ...(region ? { region } : {}),
       };
     } else if (input.image_base64 !== undefined) {
-      const decoded = decodeBase64Strict(input.image_base64, MAX_SEARCH_IMAGE_BYTES, 'image_base64');
+      const { cleaned } = validateAndCleanBase64(
+        input.image_base64,
+        MAX_SEARCH_IMAGE_BYTES,
+        'image_base64',
+      );
       payload.image = {
-        base64: decoded.toString('base64'),
+        base64: cleaned,
         ...(region ? { region } : {}),
       };
     } else if (input.artifact_id !== undefined) {
@@ -399,7 +405,15 @@ async function buildSearchPayload(
           'image_path is disabled in remote HTTP mode; provide image_url, image_base64, or artifact_id instead.',
         );
       }
-      const file = await readLocalFileWithLimit(input.image_path, MAX_SEARCH_IMAGE_BYTES, 'image_path');
+      const file = await readLocalFileWithLimit(
+        input.image_path,
+        MAX_SEARCH_IMAGE_BYTES,
+        'image_path',
+        {
+          allowedLocalDirs: ctx.allowedLocalDirs,
+          signal: ctx.signal,
+        },
+      );
       payload.image = {
         base64: file.data.toString('base64'),
         ...(region ? { region } : {}),
@@ -407,26 +421,40 @@ async function buildSearchPayload(
     }
   }
 
-  const bodyBytes = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+  const rawBody = JSON.stringify(payload);
+  const bodyBytes = Buffer.byteLength(rawBody, 'utf8');
   if (bodyBytes > MAX_SEARCH_BODY_BYTES) {
     throw new ValidationError(
       `Search request body size (${bodyBytes} bytes) exceeds maximum allowed (${MAX_SEARCH_BODY_BYTES} bytes).`,
     );
   }
 
-  return payload;
+  return rawBody;
 }
 
 function applyMaxSummaryChars(result: SearchResponse, maxSummaryChars: number): SearchResponse {
+  if (!Array.isArray(result.results)) {
+    return result;
+  }
   return {
     ...result,
     results: result.results.map((item) => {
-      if (typeof item.summary !== 'string' || item.summary.length <= maxSummaryChars) {
+      if (item === null || typeof item !== 'object' || typeof item.summary !== 'string') {
         return item;
+      }
+      const codePoints = Array.from(item.summary);
+      if (codePoints.length <= maxSummaryChars) {
+        return item;
+      }
+      if (maxSummaryChars === 0) {
+        return { ...item, summary: '' };
+      }
+      if (maxSummaryChars === 1) {
+        return { ...item, summary: '…' };
       }
       return {
         ...item,
-        summary: maxSummaryChars === 0 ? '' : `${item.summary.slice(0, maxSummaryChars)}…`,
+        summary: `${codePoints.slice(0, maxSummaryChars - 1).join('')}…`,
       };
     }),
   };
@@ -475,17 +503,24 @@ export function registerSearchTool(
         openWorldHint: true,
       },
     },
-    async (rawInput: unknown) => {
+    async (rawInput: unknown, ctx?: ServerContext) => {
       const input = rawInput as SearchInput;
       try {
-        const payload = await buildSearchPayload(input, {
+        const signal = ctx?.mcpReq?.signal;
+        // Require a DeepSeek API key before reading local image files or large inputs.
+        client.requireApiKey();
+
+        const rawBody = await buildSearchPayloadRawBody(input, {
           allowLocalFiles,
+          allowedLocalDirs: client.getConfig().allowedLocalDirs,
+          signal,
           artifactStore: options.artifactStore,
           artifactOwnerKeyHash: options.artifactOwnerKeyHash,
         });
         const rawResult = await client.requestJson<SearchResponse>('/v1/tools/search', {
           method: 'POST',
-          body: payload,
+          rawBody,
+          signal,
         });
         const result =
           input.max_summary_chars !== undefined

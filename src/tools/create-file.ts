@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-import type { McpServer } from '@modelcontextprotocol/server';
+import type { McpServer, ServerContext } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import type { ArtifactStore } from '../artifacts.js';
 import type { DeepSeekClient } from '../client.js';
@@ -16,7 +16,7 @@ import type { FileObject } from '../types.js';
 import { isSupportedImageMagic, resolveBinaryBlobInput } from '../utils/files.js';
 import type { RemoteFileFetcher } from '../utils/remote-fetch.js';
 import { formatErrorResult, formatJsonResult } from '../utils/results.js';
-import { ValidationError } from '../utils/validation.js';
+import { ValidationError, sanitizeFilename } from '../utils/validation.js';
 
 export const filePurposeSchema = z.enum([
   'user_data',
@@ -31,7 +31,7 @@ export const fileObjectSchema = z.looseObject({
   created_at: z.number(),
   filename: z.string(),
   purpose: z.string(),
-  expires_at: z.number().optional(),
+  expires_at: z.number().nullish(),
 });
 
 function formatApproxInlineBudget(maxBodyBytes: number): string {
@@ -44,52 +44,73 @@ function formatApproxInlineBudget(maxBodyBytes: number): string {
   return `~${kib} KiB`;
 }
 
-export const createFileInputSchema = z
-  .object({
+export interface CreateFileLocalSchemaOptions {
+  allowRemoteFileUrls?: boolean;
+}
+
+export function buildCreateFileLocalInputSchema(options: CreateFileLocalSchemaOptions = {}) {
+  const allowRemoteFileUrls = options.allowRemoteFileUrls ?? true;
+  const allowedText = allowRemoteFileUrls
+    ? 'file_path, file_base64, or file_url'
+    : 'file_path or file_base64';
+
+  const shape: Record<string, z.ZodType> = {
     purpose: filePurposeSchema.describe(
       'File purpose: "user_data" (images JPEG/PNG/GIF/WebP up to 64 MiB; plain text, spreadsheets XLSX/XLS, and ebooks EPUB/MOBI up to 32 MiB), "text_recognition" (PDF/Word/PowerPoint/images up to 100 MiB, text-only parsing), or "rich_layout_recognition" (same formats up to 100 MiB, text and figures).',
     ),
     file_path: z
       .string()
       .optional()
-      .describe('Local path to the file to upload. Provide exactly one of file_path, file_base64, or file_url.'),
+      .describe(`Local path to the file to upload. Provide exactly one of ${allowedText}.`),
     file_base64: z
       .string()
       .optional()
       .describe('Pure standard Base64 file contents without a "data:" prefix. Requires filename.'),
-    file_url: z
+  };
+
+  if (allowRemoteFileUrls) {
+    shape.file_url = z
       .string()
       .max(8_192)
       .optional()
       .describe(
         'Public HTTP/HTTPS URL to download and upload (SSRF-protected, no credentials, max 8,192 chars). Ideal for large files without passing Base64.',
-      ),
-    filename: z
-      .string()
-      .optional()
-      .describe(
-        'Bare filename (no path separators, max 512 UTF-8 bytes). Required when using file_base64; optional override when using file_path or file_url.',
-      ),
-    expires_after_seconds: z
-      .number()
-      .int()
-      .min(3_600)
-      .max(2_592_000)
-      .optional()
-      .describe(
-        'Optional file lifetime in seconds (3,600 to 2,592,000; 1 hour to 30 days). Automatically sends expires_after[anchor]=created_at. Omit to keep the file permanently.',
-      ),
-  })
-  .superRefine((input, ctx) => {
+      );
+  }
+
+  shape.filename = z
+    .string()
+    .optional()
+    .describe(
+      `Bare filename (no path separators, max 512 UTF-8 bytes). Required when using file_base64; optional override when using ${allowRemoteFileUrls ? 'file_path or file_url' : 'file_path'}.`,
+    );
+
+  shape.expires_after_seconds = z
+    .number()
+    .int()
+    .min(3_600)
+    .max(2_592_000)
+    .optional()
+    .describe(
+      'Optional file lifetime in seconds (3,600 to 2,592,000; 1 hour to 30 days). Automatically sends expires_after[anchor]=created_at. Omit to keep the file permanently.',
+    );
+
+  return z.object(shape).superRefine((raw, ctx) => {
+    const input = raw as {
+      file_path?: string;
+      file_base64?: string;
+      file_url?: string;
+      filename?: string;
+    };
     const sources = [
       input.file_path !== undefined,
       input.file_base64 !== undefined,
-      input.file_url !== undefined,
+      allowRemoteFileUrls && input.file_url !== undefined,
     ].filter(Boolean).length;
     if (sources !== 1) {
       ctx.addIssue({
         code: 'custom',
-        message: 'Provide exactly one of file_path, file_base64, or file_url.',
+        message: `Provide exactly one of ${allowedText}.`,
       });
     }
     if (input.file_base64 !== undefined && (!input.filename || input.filename.trim() === '')) {
@@ -100,6 +121,9 @@ export const createFileInputSchema = z
       });
     }
   });
+}
+
+export const createFileInputSchema = buildCreateFileLocalInputSchema();
 
 export interface CreateFileRemoteSchemaOptions {
   allowRemoteFileUrls?: boolean;
@@ -242,7 +266,7 @@ export function registerCreateFileTool(
   const artifactBasePath = options.artifactBasePath ?? '/mcp/artifacts';
 
   const inputSchema = allowLocalFiles
-    ? createFileInputSchema
+    ? buildCreateFileLocalInputSchema({ allowRemoteFileUrls })
     : buildCreateFileRemoteInputSchema({
         allowRemoteFileUrls,
         allowArtifacts,
@@ -258,8 +282,12 @@ export function registerCreateFileTool(
     .filter((part): part is string => part !== null)
     .join(', ');
 
+  const localSourcesNote = allowRemoteFileUrls
+    ? 'a local file_path, public file_url, or pure Base64 file_base64 (with filename)'
+    : 'a local file_path or pure Base64 file_base64 (with filename)';
+
   const description = allowLocalFiles
-    ? 'Upload an image or document to the DeepSeek Files API (POST /files) and receive a file_id (e.g., file-api-...) for reuse in chat requests. Accepts a local file_path, public file_url, or pure Base64 file_base64 (with filename). Always sends purpose before file as required for documents. Limits: 64 MiB for images, 100 MiB for PDF/Word/PowerPoint documents, 32 MiB for plain text/spreadsheets/ebooks; filename max 512 bytes; account quotas of 25 GiB and 10,000 files. Note: for document parsing purposes, disconnecting does not cancel server-side parsing and stored files are still billed if parsing completes.'
+    ? `Upload an image or document to the DeepSeek Files API (POST /files) and receive a file_id (e.g., file-api-...) for reuse in chat requests. Accepts ${localSourcesNote}. Always sends purpose before file as required for documents. Limits: 64 MiB for images, 100 MiB for PDF/Word/PowerPoint documents, 32 MiB for plain text/spreadsheets/ebooks; filename max 512 bytes; account quotas of 25 GiB and 10,000 files. Note: for document parsing purposes, disconnecting does not cancel server-side parsing and stored files are still billed if parsing completes.`
     : `Upload an image or document to the DeepSeek Files API (POST /files) and receive a file_id (e.g., file-api-...) for reuse in chat requests. Local file_path is disabled in HTTP mode; provide ${remoteTransferNote}. Always sends purpose before file as required for documents. Upstream limits: 64 MiB for images, 100 MiB for PDF/Word/PowerPoint documents, 32 MiB for plain text/spreadsheets/ebooks; filename max 512 bytes; account quotas of 25 GiB and 10,000 files. Note: for document parsing purposes, disconnecting does not cancel server-side parsing and stored files are still billed if parsing completes.`;
 
   server.registerTool(
@@ -276,9 +304,14 @@ export function registerCreateFileTool(
         openWorldHint: true,
       },
     },
-    async (rawInput: unknown) => {
+    async (rawInput: unknown, ctx?: ServerContext) => {
       const input = rawInput as CreateFileToolArgs;
       try {
+        const signal = ctx?.mcpReq?.signal;
+        // Require a DeepSeek API key before fetching remote file_url or reading local files.
+        client.requireApiKey();
+
+        const config = client.getConfig();
         const isUserData = input.purpose === 'user_data';
         const binary = await resolveBinaryBlobInput({
           filePath: allowLocalFiles ? input.file_path : undefined,
@@ -288,8 +321,10 @@ export function registerCreateFileTool(
           filename: input.filename,
           allowLocalFiles,
           allowRemoteFileUrls,
+          allowedLocalDirs: config.allowedLocalDirs,
+          signal,
           remoteFileFetcher: options.remoteFileFetcher,
-          remoteFetchTimeoutMs: client.getConfig().timeoutMs,
+          remoteFetchTimeoutMs: config.timeoutMs,
           artifactStore: options.artifactStore,
           ownerKeyHash: options.artifactOwnerKeyHash,
           maxBytes: isUserData ? MAX_FILE_USER_DATA_IMAGE_BYTES : MAX_FILE_DOCUMENT_BYTES,
@@ -309,12 +344,7 @@ export function registerCreateFileTool(
           label: 'file upload',
         });
 
-        const filenameBytes = Buffer.byteLength(binary.filename, 'utf8');
-        if (filenameBytes > MAX_FILENAME_BYTES) {
-          throw new ValidationError(
-            `Invalid filename: UTF-8 byte length (${filenameBytes}) exceeds maximum of ${MAX_FILENAME_BYTES} bytes.`,
-          );
-        }
+        const safeFilename = sanitizeFilename(binary.filename, MAX_FILENAME_BYTES);
 
         // DeepSeek requires "purpose" before "file" when uploading documents.
         const formData = new FormData();
@@ -323,12 +353,13 @@ export function registerCreateFileTool(
           formData.append('expires_after[anchor]', 'created_at');
           formData.append('expires_after[seconds]', String(input.expires_after_seconds));
         }
-        formData.append('file', binary.blob, binary.filename);
+        formData.append('file', binary.blob, safeFilename);
 
         const result = await client.requestMultipartJson<FileObject>(
           '/files',
           formData,
-          client.getConfig().filesTimeoutMs,
+          config.filesTimeoutMs,
+          { signal },
         );
         return formatJsonResult(result);
       } catch (error) {

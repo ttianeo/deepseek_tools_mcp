@@ -2,6 +2,7 @@
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
 import { DeepSeekApiError } from '../client.js';
+import { redactSecrets } from '../logger.js';
 import { ValidationError } from './validation.js';
 
 export interface ToolTextContent {
@@ -24,7 +25,35 @@ export function formatJsonResult<T extends Record<string, unknown>>(data: T) {
   };
 }
 
-export function formatErrorResult(error: unknown) {
+function extractNonErrorMessage(error: unknown): string {
+  if (typeof error === 'string') {
+    const trimmed = error.trim();
+    return trimmed.length > 0 ? trimmed : 'Unexpected error.';
+  }
+  if (typeof error === 'object' && error !== null) {
+    if ('message' in error && typeof (error as { message?: unknown }).message === 'string') {
+      const msg = (error as { message: string }).message.trim();
+      if (msg.length > 0) {
+        return msg;
+      }
+    }
+    try {
+      const serialized = JSON.stringify(error);
+      if (serialized && serialized !== '{}') {
+        return serialized.slice(0, 500);
+      }
+    } catch {
+      // Fall through to generic message
+    }
+    return 'Unexpected error.';
+  }
+  return String(error);
+}
+
+export function formatErrorResult(
+  error: unknown,
+  secrets?: ReadonlyArray<string | undefined>,
+) {
   let message: string;
 
   if (error instanceof DeepSeekApiError) {
@@ -32,17 +61,31 @@ export function formatErrorResult(error: unknown) {
   } else if (error instanceof ValidationError) {
     message = error.message;
   } else if (error instanceof Error) {
-    if (error.name === 'TimeoutError' || error.name === 'AbortError') {
-      message = `Request timed out or was aborted: ${error.message}`;
+    const detail = error.message.trim();
+    if (error.name === 'TimeoutError') {
+      message = /^request timed out/i.test(detail)
+        ? detail
+        : `Request timed out: ${detail || 'operation timed out.'}`;
+    } else if (error.name === 'AbortError') {
+      message = /^request (was )?aborted/i.test(detail)
+        ? detail
+        : `Request was aborted: ${detail || 'operation aborted.'}`;
     } else {
-      message = error.message;
+      message = detail || error.name || 'Unexpected error.';
     }
   } else {
-    message = String(error);
+    message = extractNonErrorMessage(error);
   }
+
+  const sanitized = redactSecrets(message, [
+    ...(secrets ?? []),
+    process.env.DEEPSEEK_API_KEY,
+    process.env.MCP_HTTP_AUTH_TOKEN,
+    process.env.MCP_HTTP_METRICS_AUTH_TOKEN,
+  ]);
 
   return {
     isError: true,
-    content: [{ type: 'text' as const, text: message }],
+    content: [{ type: 'text' as const, text: sanitized }],
   };
 }

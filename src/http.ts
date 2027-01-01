@@ -8,6 +8,7 @@ import {
   localhostAllowedOrigins,
   originValidationResponse,
   type McpHttpHandler,
+  type SdkLogger,
 } from '@modelcontextprotocol/server';
 import type { SkillsExtension } from '@modelcontextprotocol/server/ext/skills';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -17,7 +18,6 @@ import { Readable } from 'node:stream';
 import { ArtifactStore, hashOwnerApiKey } from './artifacts.js';
 import { DeepSeekClient, type DeepSeekClientOptions, type FetchLike } from './client.js';
 import {
-  DEFAULT_HTTP_HEADERS_TIMEOUT_MS,
   isLoopbackHost,
   loadConfig,
   loadHttpConfig,
@@ -39,7 +39,6 @@ import {
 } from './metrics.js';
 import { createServer, SERVER_NAME, SERVER_VERSION } from './server.js';
 import { loadBuiltinSkills } from './skills.js';
-import { readStreamToBufferWithLimit } from './utils/files.js';
 import type { RemoteFileFetcher } from './utils/remote-fetch.js';
 import { ValidationError, sanitizeFilename } from './utils/validation.js';
 
@@ -51,10 +50,54 @@ interface RequestContext {
   apiKey?: string;
 }
 
-function withSecurityHeaders(response: Response): Response {
+class BadRequestError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BadRequestError';
+  }
+}
+
+class BodyTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Request body read timed out after ${timeoutMs}ms.`);
+    this.name = 'BodyTimeoutError';
+  }
+}
+
+class UploadConcurrencyLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UploadConcurrencyLimitError';
+  }
+}
+
+const CORS_ALLOW_METHODS = 'GET, POST, DELETE, HEAD, OPTIONS';
+const CORS_ALLOW_HEADERS =
+  'Content-Type, Authorization, X-DeepSeek-API-Key, MCP-Protocol-Version, MCP-Method, MCP-Name, Mcp-Session-Id, Last-Event-ID, X-Filename, X-Request-Id';
+const CORS_EXPOSE_HEADERS = 'Mcp-Session-Id, Content-Disposition';
+const CORS_MAX_AGE_SECONDS = '600';
+const DEFAULT_SHUTDOWN_GRACE_MS = 15_000;
+const MAX_AGGREGATE_IN_FLIGHT_UPLOAD_BYTES = 256 * 1024 * 1024; // 256 MiB ceiling
+
+const timedOutRequests = new WeakSet<Request>();
+
+function appendVaryHeader(headers: Headers, value: string): void {
+  const existing = headers.get('vary');
+  if (!existing) {
+    headers.set('vary', value);
+    return;
+  }
+  const tokens = existing.split(',').map((token) => token.trim().toLowerCase());
+  if (!tokens.includes(value.toLowerCase())) {
+    headers.set('vary', `${existing}, ${value}`);
+  }
+}
+
+function withSecurityAndCorsHeaders(response: Response, allowedCorsOrigin?: string): Response {
   const needsNoSniff = !response.headers.has('x-content-type-options');
   const needsNoStore = !response.headers.has('cache-control');
-  if (!needsNoSniff && !needsNoStore) {
+  const needsCors = allowedCorsOrigin !== undefined;
+  if (!needsNoSniff && !needsNoStore && !needsCors) {
     return response;
   }
   const headers = new Headers(response.headers);
@@ -64,11 +107,36 @@ function withSecurityHeaders(response: Response): Response {
   if (needsNoStore) {
     headers.set('cache-control', 'no-store');
   }
+  if (allowedCorsOrigin !== undefined) {
+    if (!headers.has('access-control-allow-origin')) {
+      headers.set('access-control-allow-origin', allowedCorsOrigin);
+    }
+    appendVaryHeader(headers, 'Origin');
+    if (!headers.has('access-control-expose-headers')) {
+      headers.set('access-control-expose-headers', CORS_EXPOSE_HEADERS);
+    }
+  }
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
     headers,
   });
+}
+
+function extractValidatedCorsOrigin(request: Request): string | undefined {
+  const rawOrigin = request.headers.get('origin')?.trim();
+  if (!rawOrigin || rawOrigin.toLowerCase() === 'null') {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(rawOrigin);
+    if (!parsed.hostname) {
+      return undefined;
+    }
+    return rawOrigin;
+  } catch {
+    return undefined;
+  }
 }
 
 export interface CreateHttpFetchHandlerOptions {
@@ -81,6 +149,8 @@ export interface CreateHttpFetchHandlerOptions {
   artifactStore?: ArtifactStore;
   skills?: SkillsExtension | null;
   onerror?: (error: Error) => void;
+  /** Optional supplier returning the bound authority (e.g. "127.0.0.1:12345") for safe loopback download_url fallback. */
+  getBoundAuthority?: () => string | undefined;
 }
 
 export interface HttpFetchHandler {
@@ -93,7 +163,10 @@ export interface HttpFetchHandler {
   effectiveAllowedOrigins?: string[];
 }
 
-export interface StartHttpServerOptions extends CreateHttpFetchHandlerOptions {}
+export interface StartHttpServerOptions extends CreateHttpFetchHandlerOptions {
+  /** Maximum milliseconds to wait for active requests to drain during close() before forcing connections closed. Defaults to 15000. */
+  shutdownGraceMs?: number;
+}
 
 export interface RunningHttpServer {
   server: http.Server;
@@ -111,12 +184,67 @@ export interface RunningHttpServer {
   close: () => Promise<void>;
 }
 
+function stripIpv6Brackets(host: string): string {
+  return host.trim().replace(/^\[|\]$/g, '');
+}
+
 function formatHostForAuthority(host: string): string {
   const trimmed = host.trim();
   if (trimmed.includes(':') && !trimmed.startsWith('[')) {
     return `[${trimmed}]`;
   }
   return trimmed;
+}
+
+function dedupeHostnames(hostnames: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of hostnames) {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(trimmed);
+    }
+  }
+  return result;
+}
+
+function expandBoundLoopbackHostnames(host: string): string[] {
+  const authority = formatHostForAuthority(host);
+  const candidates: string[] = [authority];
+  try {
+    const normalized = new URL(`http://${authority}`).hostname;
+    if (normalized) {
+      candidates.push(normalized);
+    }
+  } catch {
+    // Ignore unparseable custom host string
+  }
+  return candidates;
+}
+
+function deriveNonLoopbackAllowedOrigins(httpConfig: HttpServerConfig): string[] {
+  const candidates: string[] = [];
+  if (httpConfig.publicUrl) {
+    try {
+      const parsed = new URL(httpConfig.publicUrl);
+      if (parsed.hostname) {
+        candidates.push(parsed.hostname);
+      }
+    } catch {
+      // publicUrl is already validated in loadHttpConfig
+    }
+  }
+  if (httpConfig.allowedHosts) {
+    for (const host of httpConfig.allowedHosts) {
+      candidates.push(host);
+    }
+  }
+  return dedupeHostnames(candidates);
 }
 
 export function formatHttpUrl(host: string, port: number, pathname: string): string {
@@ -229,23 +357,42 @@ function getArtifactsBasePath(mcpPath: string): string {
   return mcpPath === '/' ? '/artifacts' : `${mcpPath}/artifacts`;
 }
 
+function parseValidatedHostAuthority(hostHeader: string | null): string | undefined {
+  const trimmed = hostHeader?.trim();
+  if (!trimmed || /[\s/\\?#@]/.test(trimmed)) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (!parsed.host || parsed.username !== '' || parsed.password !== '') {
+      return undefined;
+    }
+    return parsed.host;
+  } catch {
+    return undefined;
+  }
+}
+
 function resolveArtifactPublicBaseUrl(
   httpConfig: HttpServerConfig,
   loopback: boolean,
-  requestUrl: string | undefined,
+  request: Request | undefined,
+  boundAuthority: string | undefined,
   artifactsBasePath: string,
 ): string | undefined {
   if (httpConfig.publicUrl) {
     return `${httpConfig.publicUrl}/artifacts`;
   }
-  if (loopback && requestUrl) {
-    try {
-      const parsed = new URL(requestUrl);
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        return `${parsed.origin}${artifactsBasePath}`;
-      }
-    } catch {
-      return undefined;
+  if (loopback) {
+    const validatedHost = request ? parseValidatedHostAuthority(request.headers.get('host')) : undefined;
+    if (validatedHost) {
+      return `http://${validatedHost}${artifactsBasePath}`;
+    }
+    if (boundAuthority) {
+      return `http://${boundAuthority}${artifactsBasePath}`;
+    }
+    if (httpConfig.port > 0) {
+      return formatHttpUrl(httpConfig.host, httpConfig.port, artifactsBasePath);
     }
   }
   return undefined;
@@ -260,9 +407,120 @@ function parseContentLengthHeader(headers: Headers): number | undefined {
   return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
+interface UploadByteReservation {
+  reserve(bytes: number): void;
+  reserveMultipartExtra(bytes: number): void;
+  releaseAll(): void;
+}
+
+async function readStreamToBufferWithTimeoutAndBudget(
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+  label: string,
+  idleTimeoutMs: number,
+  maxDeadlineMs: number,
+  reservation?: UploadByteReservation,
+): Promise<Buffer> {
+  if (!body) {
+    throw new Error(`${label} returned an empty response body.`);
+  }
+
+  const reader = body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let timeoutError: BodyTimeoutError | undefined;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const triggerTimeout = (ms: number): void => {
+    if (timeoutError) {
+      return;
+    }
+    timeoutError = new BodyTimeoutError(ms);
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+    void reader.cancel(timeoutError).catch(() => {});
+  };
+
+  const resetIdleTimer = (): void => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+    }
+    idleTimer = setTimeout(() => {
+      idleTimer = undefined;
+      triggerTimeout(idleTimeoutMs);
+    }, idleTimeoutMs);
+    idleTimer.unref?.();
+  };
+
+  const deadlineTimer = setTimeout(() => {
+    triggerTimeout(maxDeadlineMs);
+  }, maxDeadlineMs);
+  deadlineTimer.unref?.();
+  resetIdleTimer();
+
+  try {
+    while (true) {
+      let readResult: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readResult = await reader.read();
+      } catch (error) {
+        if (timeoutError) {
+          throw timeoutError;
+        }
+        if (error instanceof BodyTimeoutError) {
+          throw error;
+        }
+        throw error;
+      }
+      if (timeoutError) {
+        throw timeoutError;
+      }
+      const { done, value } = readResult;
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      resetIdleTimer();
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new ValidationError(
+          `${label} size exceeds maximum allowed (${maxBytes} bytes).`,
+        );
+      }
+      try {
+        reservation?.reserve(value.byteLength);
+      } catch (error) {
+        await reader.cancel().catch(() => {});
+        throw error;
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+    }
+    clearTimeout(deadlineTimer);
+    reader.releaseLock();
+  }
+
+  if (totalBytes === 0) {
+    throw new Error(`${label} stream ended with 0 bytes.`);
+  }
+
+  return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes);
+}
+
 async function parseArtifactUpload(
   request: Request,
   maxItemBytes: number,
+  bodyTimeoutMs: number,
+  maxBodyDeadlineMs: number,
+  reservation: UploadByteReservation,
 ): Promise<{ data: Buffer; filename: string; mimeType: string }> {
   const contentType = request.headers.get('content-type')?.trim() ?? '';
   const lowerContentType = contentType.toLowerCase();
@@ -275,18 +533,30 @@ async function parseArtifactUpload(
         `Artifact upload size (${contentLength} bytes) exceeds maximum allowed (${maxItemBytes} bytes).`,
       );
     }
-    const rawBody = await readStreamToBufferWithLimit(
+    let rawBody: Buffer | undefined = await readStreamToBufferWithTimeoutAndBudget(
       request.body,
       envelopeLimit,
       'Artifact upload',
+      bodyTimeoutMs,
+      maxBodyDeadlineMs,
+      reservation,
     );
-    const bodyView = new Uint8Array(
-      rawBody.buffer as ArrayBuffer,
-      rawBody.byteOffset,
-      rawBody.byteLength,
-    );
+    // Account for transient formData() + arrayBuffer() parsing copies (~2x extra beyond rawBody).
+    // Checking against maxInFlightMultipartTransientBytes prevents OOM amplification from overlapping
+    // large multipart uploads while allowing a single maxItemBytes upload or small+medium overlap.
+    try {
+      reservation.reserveMultipartExtra(rawBody.byteLength * 2);
+    } catch (error) {
+      rawBody = undefined;
+      throw error;
+    }
     let formData: FormData;
     try {
+      const bodyView = new Uint8Array(
+        rawBody.buffer as ArrayBuffer,
+        rawBody.byteOffset,
+        rawBody.byteLength,
+      );
       const synthetic = new Response(bodyView, {
         headers: { 'content-type': contentType },
       });
@@ -295,6 +565,9 @@ async function parseArtifactUpload(
       throw new ValidationError(
         `Invalid multipart/form-data artifact upload: ${(error as Error).message}`,
       );
+    } finally {
+      // Drop reference to rawBody promptly so it can be garbage-collected before extracting file bytes.
+      rawBody = undefined;
     }
     const fileEntry = formData.get('file');
     if (!fileEntry || typeof fileEntry === 'string') {
@@ -319,7 +592,8 @@ async function parseArtifactUpload(
         : 'upload.bin';
     const filename = sanitizeFilename(explicitName || fallbackName, 'filename');
     const mimeType = fileEntry.type?.trim() || 'application/octet-stream';
-    const data = Buffer.from(await fileEntry.arrayBuffer());
+    const arrayBuf = await fileEntry.arrayBuffer();
+    const data = Buffer.from(arrayBuf);
     return { data, filename, mimeType };
   }
 
@@ -328,7 +602,14 @@ async function parseArtifactUpload(
       `Artifact upload size (${contentLength} bytes) exceeds maximum allowed (${maxItemBytes} bytes).`,
     );
   }
-  const data = await readStreamToBufferWithLimit(request.body, maxItemBytes, 'Artifact upload');
+  const data = await readStreamToBufferWithTimeoutAndBudget(
+    request.body,
+    maxItemBytes,
+    'Artifact upload',
+    bodyTimeoutMs,
+    maxBodyDeadlineMs,
+    reservation,
+  );
   const parsedUrl = new URL(request.url, 'http://localhost');
   const rawFilename =
     request.headers.get('x-filename')?.trim() ||
@@ -352,6 +633,16 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
   };
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const httpConfig = options.httpConfig ?? loadHttpConfig();
+  const loopback = isLoopbackHost(httpConfig.host);
+
+  if (!loopback && !httpConfig.allowInsecureNonLoopback && !httpConfig.authToken) {
+    throw new Error(
+      `Refusing to start Streamable HTTP server on non-loopback host "${httpConfig.host}" without MCP_HTTP_AUTH_TOKEN. ` +
+        'Configure MCP_HTTP_AUTH_TOKEN (note: MCP_HTTP_ALLOWED_HOSTS alone only mitigates browser DNS rebinding and does not authenticate callers) ' +
+        'or set MCP_HTTP_ALLOW_INSECURE_NON_LOOPBACK=true to opt in explicitly.',
+    );
+  }
+
   const hasStaticAuthToken = httpConfig.authToken !== undefined;
   const configuredSecrets = [httpConfig.authToken, httpConfig.metricsAuthToken];
   const logger = (
@@ -371,6 +662,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
     (httpConfig.artifactsEnabled
       ? new ArtifactStore({
           maxTotalBytes: httpConfig.artifactMaxTotalBytes,
+          maxOwnerBytes: httpConfig.artifactMaxOwnerBytes,
           maxItemBytes: httpConfig.artifactMaxItemBytes,
           ttlMs: httpConfig.artifactTtlSeconds * 1000,
         })
@@ -378,9 +670,96 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
   const artifactsBasePath = getArtifactsBasePath(httpConfig.path);
   const skills = options.skills ?? undefined;
 
+  const maxUpstreamTimeoutMs = Math.max(
+    baseConfig.timeoutMs,
+    baseConfig.inferenceTimeoutMs,
+    baseConfig.ocrTimeoutMs,
+    baseConfig.filesTimeoutMs,
+    baseConfig.ttsTimeoutMs,
+    baseConfig.asrTimeoutMs,
+  );
+  const maxBodyDeadlineMs = Math.max(httpConfig.bodyTimeoutMs * 10, maxUpstreamTimeoutMs);
+
   const requestContexts = new WeakMap<Request, RequestContext>();
   const requestContextStorage = new AsyncLocalStorage<RequestContext>();
   let activeMcpRequests = 0;
+  let activeSseListeners = 0;
+  let inFlightArtifactUploadBytes = 0;
+  let inFlightMultipartExtraBytes = 0;
+  const maxInFlightArtifactUploadBytes = artifactStore
+    ? Math.min(
+        MAX_AGGREGATE_IN_FLIGHT_UPLOAD_BYTES,
+        Math.max(artifactStore.getMaxTotalBytes(), artifactStore.getMaxItemBytes()) +
+          MULTIPART_OVERHEAD_BYTES,
+      )
+    : 0;
+  const maxInFlightMultipartTransientBytes = artifactStore
+    ? Math.max(
+        maxInFlightArtifactUploadBytes,
+        (artifactStore.getMaxItemBytes() + MULTIPART_OVERHEAD_BYTES) * 3,
+      )
+    : 0;
+
+  const createUploadReservation = (): UploadByteReservation => {
+    let reserved = 0;
+    let reservedMultipartExtra = 0;
+    return {
+      reserve(bytes: number): void {
+        if (bytes <= 0) {
+          return;
+        }
+        if (
+          maxInFlightArtifactUploadBytes > 0 &&
+          inFlightArtifactUploadBytes + bytes > maxInFlightArtifactUploadBytes
+        ) {
+          throw new UploadConcurrencyLimitError(
+            'Server busy: in-flight artifact upload memory limit reached',
+          );
+        }
+        if (
+          maxInFlightMultipartTransientBytes > 0 &&
+          inFlightMultipartExtraBytes > 0 &&
+          inFlightArtifactUploadBytes + inFlightMultipartExtraBytes + bytes >
+            maxInFlightMultipartTransientBytes
+        ) {
+          throw new UploadConcurrencyLimitError(
+            'Server busy: in-flight artifact upload memory limit reached',
+          );
+        }
+        inFlightArtifactUploadBytes += bytes;
+        reserved += bytes;
+      },
+      reserveMultipartExtra(bytes: number): void {
+        if (bytes <= 0) {
+          return;
+        }
+        if (
+          maxInFlightMultipartTransientBytes > 0 &&
+          inFlightArtifactUploadBytes + inFlightMultipartExtraBytes + bytes >
+            maxInFlightMultipartTransientBytes
+        ) {
+          throw new UploadConcurrencyLimitError(
+            'Server busy: in-flight artifact upload memory limit reached',
+          );
+        }
+        inFlightMultipartExtraBytes += bytes;
+        reservedMultipartExtra += bytes;
+      },
+      releaseAll(): void {
+        if (reserved > 0) {
+          inFlightArtifactUploadBytes = Math.max(0, inFlightArtifactUploadBytes - reserved);
+          reserved = 0;
+        }
+        if (reservedMultipartExtra > 0) {
+          inFlightMultipartExtraBytes = Math.max(
+            0,
+            inFlightMultipartExtraBytes - reservedMultipartExtra,
+          );
+          reservedMultipartExtra = 0;
+        }
+      },
+    };
+  };
 
   const clientOptions: DeepSeekClientOptions = {
     missingApiKeyMessage: hasStaticAuthToken
@@ -389,9 +768,49 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
     invalidApiKeyHint: 'Verify that the DeepSeek API key provided by the client is valid.',
   };
 
-  const loopback = isLoopbackHost(httpConfig.host);
-  const effectiveAllowedHosts = httpConfig.allowedHosts ?? (loopback ? localhostAllowedHostnames() : undefined);
-  const effectiveAllowedOrigins = httpConfig.allowedOrigins ?? (loopback ? localhostAllowedOrigins() : undefined);
+  const effectiveAllowedHosts =
+    httpConfig.allowedHosts ??
+    (loopback
+      ? dedupeHostnames([
+          ...localhostAllowedHostnames(),
+          ...expandBoundLoopbackHostnames(httpConfig.host),
+        ])
+      : undefined);
+  const effectiveAllowedOrigins =
+    httpConfig.allowedOrigins ??
+    (loopback
+      ? dedupeHostnames([
+          ...localhostAllowedOrigins(),
+          ...expandBoundLoopbackHostnames(httpConfig.host),
+        ])
+      : deriveNonLoopbackAllowedOrigins(httpConfig));
+  const effectiveMetricsAuthToken =
+    httpConfig.metricsAuthToken ?? (!loopback ? httpConfig.authToken : undefined);
+
+  const baseSdkLogger = logger.toSdkLogger();
+  const contextualSdkLogger: SdkLogger = {
+    debug: (...args: unknown[]) => {
+      const activeLogger = requestContextStorage.getStore()?.logger;
+      if (activeLogger) {
+        activeLogger.toSdkLogger().debug?.(...args);
+      } else {
+        baseSdkLogger.debug?.(...args);
+      }
+    },
+    warn: (...args: unknown[]) => {
+      const activeLogger = requestContextStorage.getStore()?.logger;
+      if (activeLogger) {
+        activeLogger.toSdkLogger().warn?.(...args);
+      } else {
+        baseSdkLogger.warn?.(...args);
+      }
+    },
+  };
+
+  const maxSubscriptions =
+    httpConfig.maxConcurrentRequests > 0
+      ? Math.max(1, Math.min(64, Math.floor(httpConfig.maxConcurrentRequests / 2)))
+      : undefined;
 
   const mcpHandler = createMcpHandler(
     (ctx) => {
@@ -439,7 +858,8 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
       const artifactPublicBaseUrl = resolveArtifactPublicBaseUrl(
         httpConfig,
         loopback,
-        ctx.requestInfo?.url,
+        ctx.requestInfo,
+        options.getBoundAuthority?.(),
         artifactsBasePath,
       );
       return createServer({
@@ -483,7 +903,8 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
     },
     {
       maxRequestBodySize: httpConfig.maxBodyBytes,
-      logger: logger.toSdkLogger(),
+      ...(maxSubscriptions !== undefined ? { maxSubscriptions } : {}),
+      logger: contextualSdkLogger,
       onerror: (error) => {
         const reqCtx = requestContextStorage.getStore();
         const activeLogger = reqCtx?.logger ?? logger;
@@ -499,7 +920,9 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
     },
   );
 
-  const handleFetch = async (request: Request): Promise<Response> => {
+  const handleFetch = async (
+    request: Request,
+  ): Promise<{ response: Response; allowedCorsOrigin?: string }> => {
     const startedAt = performance.now();
     const requestId = resolveRequestId(request.headers);
     const requestApiKey = extractClientApiKey(request.headers, {
@@ -563,13 +986,19 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
 
     metrics?.incHttpInFlight(route);
     let outcomeRecorded = false;
+    let deferInFlightRelease = false;
+    let allowedCorsOrigin: string | undefined;
+
     try {
-      if (effectiveAllowedHosts) {
+      const isHealthRoute = httpConfig.path !== '/health' && pathname === '/health';
+      const isHealthProbe = isHealthRoute && (method === 'GET' || method === 'HEAD');
+
+      if (effectiveAllowedHosts && !isHealthProbe) {
         const hostRejection = hostHeaderValidationResponse(request, effectiveAllowedHosts);
         if (hostRejection) {
           outcomeRecorded = true;
           logRejection('host', hostRejection.status);
-          return hostRejection;
+          return { response: hostRejection };
         }
       }
 
@@ -578,11 +1007,50 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
         if (originRejection) {
           outcomeRecorded = true;
           logRejection('origin', originRejection.status);
-          return originRejection;
+          return { response: originRejection };
         }
       }
 
-      if (httpConfig.path !== '/health' && pathname === '/health') {
+      // Origin has been validated; record allowed CORS origin for preflight & response headers.
+      allowedCorsOrigin = extractValidatedCorsOrigin(request);
+
+      const isMetricsRoute = httpConfig.metricsEnabled && pathname === httpConfig.metricsPath;
+      const isArtifactsCollection = artifactStore !== undefined && pathname === artifactsBasePath;
+      const isArtifactItem =
+        artifactStore !== undefined && pathname.startsWith(`${artifactsBasePath}/`);
+      const isMcpRoute = pathname === httpConfig.path;
+
+      // Handle CORS preflight OPTIONS after Host/Origin validation and before auth checks.
+      if (method === 'OPTIONS') {
+        if (
+          !isMcpRoute &&
+          !isArtifactsCollection &&
+          !isArtifactItem &&
+          !isHealthRoute &&
+          !isMetricsRoute
+        ) {
+          const response = jsonResponse({ error: 'Not Found' }, 404);
+          outcomeRecorded = true;
+          logRejection('not_found', response.status);
+          return { response, allowedCorsOrigin };
+        }
+
+        const preflightHeaders = new Headers({
+          'access-control-allow-methods': CORS_ALLOW_METHODS,
+          'access-control-allow-headers': CORS_ALLOW_HEADERS,
+          'access-control-max-age': CORS_MAX_AGE_SECONDS,
+          vary: 'Origin',
+        });
+        if (allowedCorsOrigin) {
+          preflightHeaders.set('access-control-allow-origin', allowedCorsOrigin);
+        }
+        const response = new Response(null, { status: 204, headers: preflightHeaders });
+        outcomeRecorded = true;
+        logCompletion(response.status, true);
+        return { response, allowedCorsOrigin };
+      }
+
+      if (isHealthRoute) {
         if (method === 'GET') {
           const response = jsonResponse(
             {
@@ -595,7 +1063,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
           );
           outcomeRecorded = true;
           logCompletion(response.status, true);
-          return response;
+          return { response, allowedCorsOrigin };
         }
         if (method === 'HEAD') {
           const response = new Response(null, {
@@ -604,19 +1072,19 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
           });
           outcomeRecorded = true;
           logCompletion(response.status, true);
-          return response;
+          return { response, allowedCorsOrigin };
         }
         const response = jsonResponse({ error: 'Method Not Allowed' }, 405, { Allow: 'GET, HEAD' });
         outcomeRecorded = true;
         logRejection('method_not_allowed', response.status);
-        return response;
+        return { response, allowedCorsOrigin };
       }
 
-      if (httpConfig.metricsEnabled && pathname === httpConfig.metricsPath) {
-        if (httpConfig.metricsAuthToken !== undefined) {
+      if (isMetricsRoute) {
+        if (effectiveMetricsAuthToken !== undefined) {
           const authorized = verifyStaticBearerToken(
             request.headers.get('authorization'),
-            httpConfig.metricsAuthToken,
+            effectiveMetricsAuthToken,
           );
           if (!authorized) {
             const response = jsonResponse({ error: 'Unauthorized' }, 401, {
@@ -624,7 +1092,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
             });
             outcomeRecorded = true;
             logRejection('metrics_auth', response.status);
-            return response;
+            return { response, allowedCorsOrigin };
           }
         }
 
@@ -639,7 +1107,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
           });
           outcomeRecorded = true;
           logCompletion(response.status, true);
-          return response;
+          return { response, allowedCorsOrigin };
         }
         if (method === 'HEAD') {
           const response = new Response(null, {
@@ -651,17 +1119,13 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
           });
           outcomeRecorded = true;
           logCompletion(response.status, true);
-          return response;
+          return { response, allowedCorsOrigin };
         }
         const response = jsonResponse({ error: 'Method Not Allowed' }, 405, { Allow: 'GET, HEAD' });
         outcomeRecorded = true;
         logRejection('method_not_allowed', response.status);
-        return response;
+        return { response, allowedCorsOrigin };
       }
-
-      const isArtifactsCollection = artifactStore !== undefined && pathname === artifactsBasePath;
-      const isArtifactItem =
-        artifactStore !== undefined && pathname.startsWith(`${artifactsBasePath}/`);
 
       if (isArtifactsCollection || isArtifactItem) {
         if (httpConfig.authToken !== undefined) {
@@ -675,7 +1139,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
             });
             outcomeRecorded = true;
             logRejection('auth', response.status);
-            return response;
+            return { response, allowedCorsOrigin };
           }
         }
 
@@ -687,7 +1151,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
           );
           outcomeRecorded = true;
           logRejection('auth', response.status);
-          return response;
+          return { response, allowedCorsOrigin };
         }
 
         const ownerKeyHash = hashOwnerApiKey(requestApiKey);
@@ -697,7 +1161,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
             const response = jsonResponse({ error: 'Method Not Allowed' }, 405, { Allow: 'POST' });
             outcomeRecorded = true;
             logRejection('method_not_allowed', response.status);
-            return response;
+            return { response, allowedCorsOrigin };
           }
 
           if (
@@ -711,12 +1175,19 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
             );
             outcomeRecorded = true;
             logRejection('concurrency', response.status);
-            return response;
+            return { response, allowedCorsOrigin };
           }
 
           activeMcpRequests += 1;
+          const uploadReservation = createUploadReservation();
           try {
-            const uploaded = await parseArtifactUpload(request, artifactStore.getMaxItemBytes());
+            const uploaded = await parseArtifactUpload(
+              request,
+              artifactStore.getMaxItemBytes(),
+              httpConfig.bodyTimeoutMs,
+              maxBodyDeadlineMs,
+              uploadReservation,
+            );
             const meta = artifactStore.put({
               data: uploaded.data,
               filename: uploaded.filename,
@@ -727,7 +1198,8 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
             const publicBase = resolveArtifactPublicBaseUrl(
               httpConfig,
               loopback,
-              request.url,
+              request,
+              options.getBoundAuthority?.(),
               artifactsBasePath,
             );
             const downloadUrl = publicBase ? `${publicBase}/${meta.artifact_id}` : undefined;
@@ -741,23 +1213,40 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
             );
             outcomeRecorded = true;
             logCompletion(response.status, false);
-            return response;
+            return { response, allowedCorsOrigin };
           } catch (error) {
+            if (error instanceof BodyTimeoutError || timedOutRequests.has(request)) {
+              const response = jsonResponse(
+                { error: error instanceof Error ? error.message : 'Request body timed out' },
+                408,
+                { Connection: 'close' },
+              );
+              outcomeRecorded = true;
+              logRejection('body_timeout', response.status);
+              return { response, allowedCorsOrigin };
+            }
+            if (error instanceof UploadConcurrencyLimitError) {
+              const response = jsonResponse({ error: error.message }, 503, { 'Retry-After': '1' });
+              outcomeRecorded = true;
+              logRejection('concurrency', response.status);
+              return { response, allowedCorsOrigin };
+            }
             if (error instanceof ValidationError) {
               const isTooLarge = /exceeds maximum allowed/i.test(error.message);
               const response = jsonResponse({ error: error.message }, isTooLarge ? 413 : 400);
               outcomeRecorded = true;
               logCompletion(response.status, false);
-              return response;
+              return { response, allowedCorsOrigin };
             }
             if (error instanceof Error && /empty|0 bytes/i.test(error.message)) {
               const response = jsonResponse({ error: error.message }, 400);
               outcomeRecorded = true;
               logCompletion(response.status, false);
-              return response;
+              return { response, allowedCorsOrigin };
             }
             throw error;
           } finally {
+            uploadReservation.releaseAll();
             activeMcpRequests -= 1;
           }
         }
@@ -768,7 +1257,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
           const response = jsonResponse({ error: 'Not Found' }, 404);
           outcomeRecorded = true;
           logRejection('not_found', response.status);
-          return response;
+          return { response, allowedCorsOrigin };
         }
         let artifactId: string;
         try {
@@ -777,7 +1266,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
           const response = jsonResponse({ error: 'Not Found' }, 404);
           outcomeRecorded = true;
           logRejection('not_found', response.status);
-          return response;
+          return { response, allowedCorsOrigin };
         }
 
         if (method === 'GET' || method === 'HEAD') {
@@ -786,7 +1275,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
             const response = jsonResponse({ error: 'Artifact not found or expired' }, 404);
             outcomeRecorded = true;
             logCompletion(response.status, false);
-            return response;
+            return { response, allowedCorsOrigin };
           }
           const headers: Record<string, string> = {
             'content-type': entry.mimeType,
@@ -804,7 +1293,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
           const response = new Response(bodyView, { status: 200, headers });
           outcomeRecorded = true;
           logCompletion(response.status, false);
-          return response;
+          return { response, allowedCorsOrigin };
         }
 
         if (method === 'DELETE') {
@@ -813,12 +1302,12 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
             const response = jsonResponse({ error: 'Artifact not found or expired' }, 404);
             outcomeRecorded = true;
             logCompletion(response.status, false);
-            return response;
+            return { response, allowedCorsOrigin };
           }
           const response = jsonResponse({ artifact_id: artifactId, deleted: true }, 200);
           outcomeRecorded = true;
           logCompletion(response.status, false);
-          return response;
+          return { response, allowedCorsOrigin };
         }
 
         const response = jsonResponse({ error: 'Method Not Allowed' }, 405, {
@@ -826,14 +1315,14 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
         });
         outcomeRecorded = true;
         logRejection('method_not_allowed', response.status);
-        return response;
+        return { response, allowedCorsOrigin };
       }
 
-      if (pathname !== httpConfig.path) {
+      if (!isMcpRoute) {
         const response = jsonResponse({ error: 'Not Found' }, 404);
         outcomeRecorded = true;
         logRejection('not_found', response.status);
-        return response;
+        return { response, allowedCorsOrigin };
       }
 
       if (httpConfig.authToken !== undefined) {
@@ -853,14 +1342,13 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
           );
           outcomeRecorded = true;
           logRejection('auth', response.status);
-          return response;
+          return { response, allowedCorsOrigin };
         }
       }
 
-      if (
-        httpConfig.maxConcurrentRequests > 0 &&
-        activeMcpRequests >= httpConfig.maxConcurrentRequests
-      ) {
+      let trackedAsSseListener = method === 'GET';
+      const activeCount = trackedAsSseListener ? activeSseListeners : activeMcpRequests;
+      if (httpConfig.maxConcurrentRequests > 0 && activeCount >= httpConfig.maxConcurrentRequests) {
         const response = jsonResponse(
           {
             jsonrpc: '2.0',
@@ -875,45 +1363,124 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
         );
         outcomeRecorded = true;
         logRejection('concurrency', response.status);
-        return response;
+        return { response, allowedCorsOrigin };
       }
 
       let slotReleased = false;
-      const releaseSlot = (): void => {
-        if (!slotReleased) {
-          slotReleased = true;
+      const releaseSlot = (deferredStatus?: number): void => {
+        if (slotReleased) {
+          return;
+        }
+        slotReleased = true;
+        if (trackedAsSseListener) {
+          activeSseListeners -= 1;
+        } else {
           activeMcpRequests -= 1;
         }
+        if (deferInFlightRelease) {
+          if (deferredStatus !== undefined && !outcomeRecorded) {
+            outcomeRecorded = true;
+            logCompletion(deferredStatus, false);
+          }
+          metrics?.decHttpInFlight(route);
+        }
       };
-      activeMcpRequests += 1;
+
+      if (trackedAsSseListener) {
+        activeSseListeners += 1;
+      } else {
+        activeMcpRequests += 1;
+      }
+
+      const isDeclaredListen =
+        method === 'POST' && request.headers.get('mcp-method')?.trim() === 'subscriptions/listen';
+
       try {
         const rawResponse = await requestContextStorage.run(reqCtx, () => mcpHandler.fetch(request));
-        outcomeRecorded = true;
-        logCompletion(rawResponse.status, false);
-        if (!rawResponse.body) {
+
+        if (timedOutRequests.has(request) && rawResponse.status >= 400) {
+          await rawResponse.body?.cancel().catch(() => {});
           releaseSlot();
-          return rawResponse;
+          const response = jsonResponse(
+            {
+              jsonrpc: '2.0',
+              error: {
+                code: -32000,
+                message: `Request body read timed out after ${httpConfig.bodyTimeoutMs}ms.`,
+              },
+              id: null,
+            },
+            408,
+            { Connection: 'close' },
+          );
+          outcomeRecorded = true;
+          logRejection('body_timeout', response.status);
+          return { response, allowedCorsOrigin };
         }
+
+        const responseContentType = rawResponse.headers.get('content-type')?.toLowerCase() ?? '';
+        const isEventStream = responseContentType.includes('text/event-stream');
+
+        if (!rawResponse.body || !isEventStream) {
+          outcomeRecorded = true;
+          logCompletion(rawResponse.status, false);
+          releaseSlot();
+          return { response: rawResponse, allowedCorsOrigin };
+        }
+
+        // Move confirmed modern 2026-07-28 POST subscriptions/listen SSE streams into activeSseListeners
+        // so long-lived subscription streams cannot starve activeMcpRequests RPC slots (tools/call, initialize, artifacts).
+        if (!trackedAsSseListener && isDeclaredListen) {
+          if (
+            httpConfig.maxConcurrentRequests > 0 &&
+            activeSseListeners >= httpConfig.maxConcurrentRequests
+          ) {
+            await rawResponse.body.cancel().catch(() => {});
+            releaseSlot();
+            const response = jsonResponse(
+              {
+                jsonrpc: '2.0',
+                error: {
+                  code: -32000,
+                  message: 'Server busy: too many concurrent requests',
+                },
+                id: null,
+              },
+              503,
+              { 'Retry-After': '1' },
+            );
+            outcomeRecorded = true;
+            logRejection('concurrency', response.status);
+            return { response, allowedCorsOrigin };
+          }
+          activeMcpRequests -= 1;
+          activeSseListeners += 1;
+          trackedAsSseListener = true;
+        }
+
+        // For SSE streams, hold the slot, in-flight gauge, and duration timer until the stream finishes or cancels.
+        deferInFlightRelease = true;
+        const responseStatus = rawResponse.status;
         const reader = rawResponse.body.getReader();
         const trackedBody = new ReadableStream<Uint8Array>({
           async pull(controller) {
             try {
               const { done, value } = await reader.read();
               if (done) {
-                releaseSlot();
+                releaseSlot(responseStatus);
                 reader.releaseLock();
                 controller.close();
                 return;
               }
               controller.enqueue(value);
             } catch (err) {
-              releaseSlot();
+              releaseSlot(responseStatus);
               reader.releaseLock();
               controller.error(err);
             }
           },
           async cancel(reason) {
-            releaseSlot();
+            releaseSlot(responseStatus);
             try {
               await reader.cancel(reason);
             } finally {
@@ -921,12 +1488,33 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
             }
           },
         });
-        return new Response(trackedBody, {
-          status: rawResponse.status,
-          statusText: rawResponse.statusText,
-          headers: rawResponse.headers,
-        });
+        return {
+          response: new Response(trackedBody, {
+            status: rawResponse.status,
+            statusText: rawResponse.statusText,
+            headers: rawResponse.headers,
+          }),
+          allowedCorsOrigin,
+        };
       } catch (error) {
+        if (error instanceof BodyTimeoutError || timedOutRequests.has(request)) {
+          releaseSlot();
+          const response = jsonResponse(
+            {
+              jsonrpc: '2.0',
+              error: {
+                code: -32000,
+                message: `Request body read timed out after ${httpConfig.bodyTimeoutMs}ms.`,
+              },
+              id: null,
+            },
+            408,
+            { Connection: 'close' },
+          );
+          outcomeRecorded = true;
+          logRejection('body_timeout', response.status);
+          return { response, allowedCorsOrigin };
+        }
         releaseSlot();
         throw error;
       }
@@ -936,12 +1524,16 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
       }
       throw error;
     } finally {
-      metrics?.decHttpInFlight(route);
+      if (!deferInFlightRelease) {
+        metrics?.decHttpInFlight(route);
+      }
     }
   };
 
-  const fetch = async (request: Request): Promise<Response> =>
-    withSecurityHeaders(await handleFetch(request));
+  const fetch = async (request: Request): Promise<Response> => {
+    const { response, allowedCorsOrigin } = await handleFetch(request);
+    return withSecurityAndCorsHeaders(response, allowedCorsOrigin);
+  };
 
   return {
     fetch,
@@ -969,7 +1561,16 @@ function buildWebRequest(
   req: IncomingMessage,
   fallbackAuthority: string,
   signal: AbortSignal,
-): Request {
+  bodyTimeoutMs: number,
+  maxBodyDeadlineMs: number,
+): { request: Request; clearBodyTimer: () => void } {
+  const rawPath = req.url ?? '/';
+  if (!rawPath.startsWith('/') || rawPath.startsWith('//') || /[\\\x00-\x1f\x7f]/.test(rawPath)) {
+    throw new BadRequestError(
+      'Invalid request target: must be an origin-form path starting with a single "/".',
+    );
+  }
+
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
     if (value === undefined) {
@@ -984,17 +1585,17 @@ function buildWebRequest(
     }
   }
 
-  const rawPath = req.url ?? '/';
-  const rawHost = req.headers.host;
-  let url: string;
+  const validatedHost = parseValidatedHostAuthority(req.headers.host ?? null);
+  const authority = validatedHost ?? fallbackAuthority;
+  const expectedBase = new URL(`http://${authority}`);
+  let parsedUrl: URL;
   try {
-    url = new URL(rawPath, `http://${rawHost ?? fallbackAuthority}`).toString();
+    parsedUrl = new URL(rawPath, expectedBase);
   } catch {
-    try {
-      url = new URL(rawPath, `http://${fallbackAuthority}`).toString();
-    } catch {
-      url = `http://${fallbackAuthority}/`;
-    }
+    throw new BadRequestError('Invalid request target URL.');
+  }
+  if (parsedUrl.origin !== expectedBase.origin) {
+    throw new BadRequestError('Invalid request target: cross-origin request URI is not allowed.');
   }
 
   const method = (req.method ?? 'GET').toUpperCase();
@@ -1004,12 +1605,158 @@ function buildWebRequest(
     signal,
   };
 
-  if (method !== 'GET' && method !== 'HEAD') {
-    init.body = Readable.toWeb(req) as unknown as ReadableStream<Uint8Array>;
+  const hasBody = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+  let idleBodyTimer: ReturnType<typeof setTimeout> | undefined;
+  let deadlineBodyTimer: ReturnType<typeof setTimeout> | undefined;
+  let clearBodyTimer = (): void => {};
+  let resetIdleBodyTimer = (): void => {};
+  let onBodyTimeout: ((err: BodyTimeoutError) => void) | undefined;
+
+  if (hasBody) {
+    const sourceStream = Readable.toWeb(req) as unknown as ReadableStream<Uint8Array>;
+    const reader = sourceStream.getReader();
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let streamSettled = false;
+    let readPending = false;
+
+    init.body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+      },
+      async pull(controller) {
+        try {
+          readPending = true;
+          const result = await reader.read();
+          readPending = false;
+          const { done, value } = result;
+          if (streamSettled) {
+            try {
+              reader.releaseLock();
+            } catch {
+              // Ignore if already released
+            }
+            return;
+          }
+          if (done) {
+            streamSettled = true;
+            clearBodyTimer();
+            reader.releaseLock();
+            controller.close();
+            return;
+          }
+          if (value && value.byteLength > 0) {
+            resetIdleBodyTimer();
+          }
+          controller.enqueue(value);
+        } catch (err) {
+          readPending = false;
+          if (!streamSettled) {
+            streamSettled = true;
+            clearBodyTimer();
+            try {
+              reader.releaseLock();
+            } catch {
+              // Ignore if already released
+            }
+            controller.error(err);
+          } else {
+            try {
+              reader.releaseLock();
+            } catch {
+              // Ignore if already released
+            }
+          }
+        }
+      },
+      cancel() {
+        streamSettled = true;
+        clearBodyTimer();
+        // Release reader lock only when no read() is pending to avoid ERR_INVALID_STATE.
+        // Do not destroy the underlying HTTP socket here so 408/413 responses can still be written.
+        if (!readPending) {
+          try {
+            reader.releaseLock();
+          } catch {
+            // Ignore if already released
+          }
+        }
+      },
+    });
     init.duplex = 'half';
+
+    onBodyTimeout = (err: BodyTimeoutError): void => {
+      if (streamSettled) {
+        return;
+      }
+      streamSettled = true;
+      try {
+        streamController?.error(err);
+      } catch {
+        // Controller may already be closed
+      }
+      // Only release lock immediately if no reader.read() call is pending (otherwise releaseLock throws
+      // ERR_INVALID_STATE); pending reads are torn down when the 408 response finishes flushing.
+      if (!readPending) {
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore if already released
+        }
+      }
+    };
   }
 
-  return new Request(url, init);
+  const webRequest = new Request(parsedUrl.toString(), init);
+
+  const fullClearBodyTimer = (): void => {
+    if (idleBodyTimer !== undefined) {
+      clearTimeout(idleBodyTimer);
+      idleBodyTimer = undefined;
+    }
+    if (deadlineBodyTimer !== undefined) {
+      clearTimeout(deadlineBodyTimer);
+      deadlineBodyTimer = undefined;
+    }
+    req.off('end', fullClearBodyTimer);
+    req.off('close', fullClearBodyTimer);
+    req.off('error', fullClearBodyTimer);
+  };
+  clearBodyTimer = fullClearBodyTimer;
+
+  const fireTimeout = (timeoutMs: number): void => {
+    fullClearBodyTimer();
+    if (!req.complete && !req.destroyed) {
+      timedOutRequests.add(webRequest);
+      onBodyTimeout?.(new BodyTimeoutError(timeoutMs));
+    }
+  };
+
+  resetIdleBodyTimer = (): void => {
+    if (idleBodyTimer !== undefined) {
+      clearTimeout(idleBodyTimer);
+    }
+    if (!req.complete && !req.destroyed) {
+      idleBodyTimer = setTimeout(() => {
+        idleBodyTimer = undefined;
+        fireTimeout(bodyTimeoutMs);
+      }, bodyTimeoutMs);
+      idleBodyTimer.unref?.();
+    }
+  };
+
+  if (hasBody && !req.complete) {
+    resetIdleBodyTimer();
+    deadlineBodyTimer = setTimeout(() => {
+      deadlineBodyTimer = undefined;
+      fireTimeout(maxBodyDeadlineMs);
+    }, maxBodyDeadlineMs);
+    deadlineBodyTimer.unref?.();
+    req.once('end', fullClearBodyTimer);
+    req.once('close', fullClearBodyTimer);
+    req.once('error', fullClearBodyTimer);
+  }
+
+  return { request: webRequest, clearBodyTimer: fullClearBodyTimer };
 }
 
 async function waitForDrainOrClose(res: ServerResponse): Promise<boolean> {
@@ -1034,65 +1781,72 @@ async function waitForDrainOrClose(res: ServerResponse): Promise<boolean> {
 }
 
 async function writeWebResponse(req: IncomingMessage, res: ServerResponse, response: Response): Promise<void> {
-  if (res.writableEnded || res.destroyed) {
-    if (response.body) {
-      await response.body.cancel().catch(() => {});
-    }
-    return;
-  }
-
-  res.statusCode = response.status;
-  if (response.statusText) {
-    res.statusMessage = response.statusText;
-  }
-
-  const setCookies = response.headers.getSetCookie?.() ?? [];
-  if (setCookies.length > 0) {
-    res.setHeader('set-cookie', setCookies);
-  }
-  response.headers.forEach((value, key) => {
-    if (key.toLowerCase() === 'set-cookie') {
+  try {
+    if (res.writableEnded || res.destroyed) {
+      if (response.body && !response.body.locked) {
+        await response.body.cancel().catch(() => {});
+      }
       return;
     }
-    res.setHeader(key, value);
-  });
 
-  if (response.body === null || (req.method ?? '').toUpperCase() === 'HEAD') {
-    if (response.body) {
-      await response.body.cancel().catch(() => {});
+    res.statusCode = response.status;
+    if (response.statusText) {
+      res.statusMessage = response.statusText;
     }
-    res.end();
-    return;
-  }
 
-  res.flushHeaders();
-  const reader = response.body.getReader();
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
+    const setCookies = response.headers.getSetCookie?.() ?? [];
+    if (setCookies.length > 0) {
+      res.setHeader('set-cookie', setCookies);
+    }
+    response.headers.forEach((value, key) => {
+      if (key.toLowerCase() === 'set-cookie') {
+        return;
       }
-      if (res.destroyed || res.writableEnded) {
-        await reader.cancel().catch(() => {});
-        break;
+      res.setHeader(key, value);
+    });
+
+    if (response.body === null || (req.method ?? '').toUpperCase() === 'HEAD') {
+      if (response.body && !response.body.locked) {
+        await response.body.cancel().catch(() => {});
       }
-      if (value && value.byteLength > 0) {
-        const canContinue = res.write(value);
-        if (!canContinue) {
-          const drained = await waitForDrainOrClose(res);
-          if (!drained) {
-            await reader.cancel().catch(() => {});
-            break;
+      res.end();
+      return;
+    }
+
+    res.flushHeaders();
+    const reader = response.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        if (res.destroyed || res.writableEnded) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        if (value && value.byteLength > 0) {
+          const canContinue = res.write(value);
+          if (!canContinue) {
+            const drained = await waitForDrainOrClose(res);
+            if (!drained) {
+              await reader.cancel().catch(() => {});
+              break;
+            }
           }
         }
       }
+    } finally {
+      reader.releaseLock();
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
     }
-  } finally {
-    reader.releaseLock();
-    if (!res.writableEnded && !res.destroyed) {
-      res.end();
+  } catch (error) {
+    if (response.body && !response.body.locked) {
+      await response.body.cancel().catch(() => {});
     }
+    throw error;
   }
 }
 
@@ -1120,9 +1874,19 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
     baseConfig.ttsTimeoutMs,
     baseConfig.asrTimeoutMs,
   );
-  const handler = createHttpFetchHandler({ ...options, config: baseConfig, httpConfig, logger, skills });
+  const maxBodyDeadlineMs = Math.max(httpConfig.bodyTimeoutMs * 10, maxUpstreamTimeoutMs);
 
   let fallbackAuthority = `${formatHostForAuthority(httpConfig.host)}:${httpConfig.port}`;
+  const handler = createHttpFetchHandler({
+    ...options,
+    config: baseConfig,
+    httpConfig,
+    logger,
+    skills,
+    getBoundAuthority: () => fallbackAuthority,
+  });
+
+  let isShuttingDown = false;
 
   const server = http.createServer((req, res) => {
     const abortController = new AbortController();
@@ -1135,11 +1899,42 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
 
     void (async () => {
       let webRequest: Request | undefined;
+      let clearBodyTimer: (() => void) | undefined;
       try {
-        webRequest = buildWebRequest(req, fallbackAuthority, abortController.signal);
+        const built = buildWebRequest(
+          req,
+          fallbackAuthority,
+          abortController.signal,
+          httpConfig.bodyTimeoutMs,
+          maxBodyDeadlineMs,
+        );
+        webRequest = built.request;
+        clearBodyTimer = built.clearBodyTimer;
         const webResponse = await handler.fetch(webRequest);
+        if (isShuttingDown && !res.headersSent) {
+          res.setHeader('connection', 'close');
+        }
         await writeWebResponse(req, res, webResponse);
       } catch (error) {
+        if (error instanceof BadRequestError) {
+          handler.metrics?.incHttpRejection('bad_request');
+          logger.warn('http.request.rejected', {
+            reason: 'bad_request',
+            method: (req.method ?? 'GET').toUpperCase(),
+            path: req.url ?? '/',
+            status: 400,
+          });
+          if (!res.headersSent && !res.destroyed) {
+            res.statusCode = 400;
+            res.setHeader('content-type', 'application/json; charset=utf-8');
+            res.setHeader('x-content-type-options', 'nosniff');
+            res.setHeader('cache-control', 'no-store');
+            res.end(JSON.stringify({ error: error.message }));
+          } else if (!res.writableEnded && !res.destroyed) {
+            res.end();
+          }
+          return;
+        }
         const rawErr = error instanceof Error ? error : new Error(String(error));
         const clientKey = webRequest
           ? extractClientApiKey(webRequest.headers, {
@@ -1177,15 +1972,34 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
           res.end();
         }
       } finally {
+        clearBodyTimer?.();
         res.off('close', onResponseClose);
+        if (webRequest && timedOutRequests.has(webRequest)) {
+          if (res.writableFinished) {
+            if (!req.destroyed) {
+              req.destroy();
+            }
+          } else if (!res.destroyed) {
+            res.once('finish', () => {
+              if (!req.destroyed) {
+                req.destroy();
+              }
+            });
+          }
+        }
+        if (isShuttingDown) {
+          server.closeIdleConnections?.();
+        }
       }
     })();
   });
 
-  server.headersTimeout = DEFAULT_HTTP_HEADERS_TIMEOUT_MS;
+  server.headersTimeout = httpConfig.headersTimeoutMs;
+  server.keepAliveTimeout = Math.min(65_000, Math.max(1_000, httpConfig.headersTimeoutMs - 1_000));
   server.requestTimeout = maxUpstreamTimeoutMs + 30_000;
   server.maxHeadersCount = 100;
 
+  const listenHost = stripIpv6Brackets(httpConfig.host);
   await new Promise<void>((resolve, reject) => {
     const onError = (error: Error): void => {
       server.off('listening', onListening);
@@ -1197,7 +2011,7 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
     };
     server.once('error', onError);
     server.once('listening', onListening);
-    server.listen(httpConfig.port, httpConfig.host);
+    server.listen(httpConfig.port, listenHost);
   });
 
   const address = server.address();
@@ -1213,23 +2027,52 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
     ? formatHttpUrl(httpConfig.host, boundPort, httpConfig.metricsPath)
     : undefined;
 
-  let closed = false;
-  const close = async (): Promise<void> => {
-    if (closed) {
-      return;
+  const shutdownGraceMs = options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
+  let closePromise: Promise<void> | undefined;
+  const close = (): Promise<void> => {
+    if (closePromise) {
+      return closePromise;
     }
-    closed = true;
-    await handler.close();
-    await new Promise<void>((resolve, reject) => {
-      server.close((err) => {
-        if (err) {
-          reject(err);
-          return;
-        }
-        resolve();
-      });
-      server.closeAllConnections?.();
-    });
+    isShuttingDown = true;
+    closePromise = (async () => {
+      let serverCloseError: unknown;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const finish = (err?: Error): void => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            clearTimeout(graceTimer);
+            if (err) {
+              reject(err);
+            } else {
+              resolve();
+            }
+          };
+
+          const graceTimer = setTimeout(() => {
+            server.closeAllConnections?.();
+            finish();
+          }, shutdownGraceMs);
+          graceTimer.unref?.();
+
+          server.close((err) => {
+            finish(err);
+          });
+          server.closeIdleConnections?.();
+        });
+      } catch (error) {
+        serverCloseError = error;
+      } finally {
+        await handler.close();
+      }
+      if (serverCloseError) {
+        throw serverCloseError;
+      }
+    })();
+    return closePromise;
   };
 
   return {

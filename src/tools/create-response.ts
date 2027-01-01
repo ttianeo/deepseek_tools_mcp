@@ -17,19 +17,12 @@ import {
 
 const responseInputItemSchema = z.looseObject({
   type: z
-    .enum([
-      'message',
-      'function_call',
-      'function_call_output',
-      'custom_tool_call',
-      'custom_tool_call_output',
-      'reasoning',
-      'web_search_call',
-      'tool_search_call',
-      'tool_search_output',
-    ])
+    .string()
+    .min(1)
     .optional()
-    .describe('Input item type. May be omitted for message items when role is set.'),
+    .describe(
+      'Input item type (e.g. message, function_call, function_call_output, custom_tool_call, custom_tool_call_output, reasoning, web_search_call, tool_search_call, tool_search_output, or any server-returned item type). May be omitted for message items when role is set.',
+    ),
   role: z
     .enum(['user', 'assistant', 'system', 'developer'])
     .optional()
@@ -283,12 +276,12 @@ export const createResponseOutputSchema = z.looseObject({
   object: z.string(),
   created_at: z.number(),
   status: z.string(),
-  error: z.looseObject({}).nullable().optional(),
-  incomplete_details: z.looseObject({}).nullable().optional(),
+  error: z.looseObject({}).nullish(),
+  incomplete_details: z.looseObject({}).nullish(),
   model: z.string(),
   output: z.array(z.looseObject({})),
-  title: z.string().optional(),
-  usage: z.looseObject({}).nullable().optional(),
+  title: z.string().nullish(),
+  usage: z.looseObject({}).nullish(),
 });
 
 export type CreateResponseInput = z.infer<typeof createResponseInputSchema>;
@@ -417,13 +410,15 @@ export function registerCreateResponseTool(server: McpServer, client: DeepSeekCl
         openWorldHint: true,
       },
     },
-    async (input) => {
+    async (input, ctx) => {
       try {
+        const signal = ctx?.mcpReq?.signal;
         const body = buildResponsePayload(input);
         const result = await client.requestJson<ResponseApiResponse>('/responses', {
           method: 'POST',
           body,
           timeoutMs: client.getConfig().inferenceTimeoutMs,
+          signal,
         });
         return formatJsonResult(result);
       } catch (error) {

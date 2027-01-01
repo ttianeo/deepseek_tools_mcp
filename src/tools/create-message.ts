@@ -54,7 +54,7 @@ const anthropicToolSchema = z.looseObject({
   type: z
     .string()
     .optional()
-    .describe('Omit for client-defined tools. Set for server tools (e.g. deepseek_web_search, deepseek_read_url, web_search_20250305).'),
+    .describe('Omit or set to "custom" for client-defined tools. Set for server tools (e.g. deepseek_web_search, deepseek_read_url, web_search_20250305).'),
   name: z.string().min(1).optional().describe('Tool name (unique across tools).'),
   description: z.string().optional().describe('Tool description.'),
   input_schema: z.record(z.string(), z.unknown()).optional().describe('JSON Schema for client tool inputs.'),
@@ -67,7 +67,21 @@ const anthropicToolChoiceSchema = z.looseObject({
   disable_parallel_tool_use: z.boolean().optional().describe('Accepted for compatibility; ignored by DeepSeek.'),
 });
 
+function isDefaultThinkingModel(model: string): boolean {
+  const normalized = model.trim().toLowerCase();
+  return (
+    normalized === 'deepseek-reasoner' ||
+    normalized.startsWith('deepseek-reasoner-') ||
+    normalized === 'deepseek-v4' ||
+    normalized.startsWith('deepseek-v4-') ||
+    normalized.startsWith('deepseek-v4.') ||
+    normalized === 'deepseek-flash' ||
+    normalized.startsWith('deepseek-flash-')
+  );
+}
+
 function isMessageThinkingEnabled(
+  model: string,
   thinking: { type: 'enabled' | 'disabled' | 'adaptive' } | null | undefined,
   effort: string | null | undefined,
 ): boolean {
@@ -77,7 +91,10 @@ function isMessageThinkingEnabled(
   if (thinking?.type === 'disabled') {
     return false;
   }
-  return effort !== 'none';
+  if (effort !== undefined && effort !== null) {
+    return effort !== 'none';
+  }
+  return isDefaultThinkingModel(model);
 }
 
 export const createMessageInputSchema = z
@@ -144,7 +161,7 @@ export const createMessageInputSchema = z
       .array(anthropicToolSchema)
       .nullable()
       .optional()
-      .describe('Client-defined tools (omit type) and server tools (deepseek_web_search, deepseek_read_url, web_search_*).'),
+      .describe('Client-defined tools (omit type or set type: "custom") and server tools (deepseek_web_search, deepseek_read_url, web_search_*).'),
     tool_choice: anthropicToolChoiceSchema
       .nullable()
       .optional()
@@ -238,7 +255,7 @@ export const createMessageInputSchema = z
           }
           seenNames.add(tool.name);
         }
-        if (tool.type !== undefined) {
+        if (tool.type !== undefined && tool.type !== 'custom') {
           if (DEEPSEEK_WEB_TOOLS.has(tool.type)) {
             hasDeepSeekWebTool = true;
           } else {
@@ -276,7 +293,11 @@ export const createMessageInputSchema = z
     }
 
     if (input.tool_choice !== undefined && input.tool_choice !== null) {
-      const thinkingActive = isMessageThinkingEnabled(input.thinking, input.output_config?.effort);
+      const thinkingActive = isMessageThinkingEnabled(
+        input.model,
+        input.thinking,
+        input.output_config?.effort,
+      );
       if (input.tool_choice.type === 'tool') {
         if (!input.tool_choice.name) {
           ctx.addIssue({
@@ -319,11 +340,11 @@ export const createMessageOutputSchema = z.looseObject({
   role: z.string(),
   model: z.string(),
   content: z.array(z.looseObject({})),
-  stop_reason: z.string().nullable(),
-  stop_sequence: z.string().nullable().optional(),
-  stop_details: z.looseObject({}).nullable().optional(),
-  title: z.string().optional(),
-  usage: z.looseObject({}).optional(),
+  stop_reason: z.string().nullish(),
+  stop_sequence: z.string().nullish(),
+  stop_details: z.looseObject({}).nullish(),
+  title: z.string().nullish(),
+  usage: z.looseObject({}).nullish(),
 });
 
 export type CreateMessageInput = z.infer<typeof createMessageInputSchema>;
@@ -453,8 +474,9 @@ export function registerCreateMessageTool(server: McpServer, client: DeepSeekCli
         openWorldHint: true,
       },
     },
-    async (input) => {
+    async (input, ctx) => {
       try {
+        const signal = ctx?.mcpReq?.signal;
         const { body, headers } = buildMessagePayload(input);
         const result = await client.requestJson<AnthropicMessageResponse>(
           '/anthropic/v1/messages',
@@ -463,6 +485,7 @@ export function registerCreateMessageTool(server: McpServer, client: DeepSeekCli
             body,
             headers,
             timeoutMs: client.getConfig().inferenceTimeoutMs,
+            signal,
           },
         );
         return formatJsonResult(result);

@@ -5,12 +5,20 @@ import dns from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
-import path from 'node:path';
 import { ValidationError, sanitizeFilename, validateHttpUrl } from './validation.js';
 
 const MAX_REDIRECTS = 5;
 const HEADER_SNIFF_BYTES = 12;
+const CHUNKED_EARLY_VALIDATION_MAX_THRESHOLD_BYTES = 32 * 1024 * 1024; // 32 MiB
 const DEFAULT_REMOTE_FETCH_TIMEOUT_MS = 30_000;
+export const DEFAULT_ALLOWED_REMOTE_PORTS: readonly number[] = [80, 443];
+export const DEFAULT_MAX_TOTAL_IN_FLIGHT_BYTES = 256 * 1024 * 1024; // 256 MiB
+
+let globalInFlightBytes = 0;
+
+export function getRemoteFetchInFlightBytes(): number {
+  return globalInFlightBytes;
+}
 
 export interface ResolvedAddress {
   address: string;
@@ -27,6 +35,9 @@ export interface FetchRemoteFileOptions {
   filenameOverride?: string;
   validateSize?: (byteLength: number, readHeader: () => Promise<Uint8Array>) => Promise<void>;
   resolveHost?: HostResolver;
+  signal?: AbortSignal;
+  allowedPorts?: readonly number[];
+  maxTotalInFlightBytes?: number;
 }
 
 export interface RemoteFileResult {
@@ -37,6 +48,16 @@ export interface RemoteFileResult {
 }
 
 export type RemoteFileFetcher = (options: FetchRemoteFileOptions) => Promise<RemoteFileResult>;
+
+function createAbortError(label: string, signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error) {
+    return reason;
+  }
+  const err = new Error(`Failed to download ${label} from file_url: request aborted.`);
+  err.name = 'AbortError';
+  return err;
+}
 
 function parseIpv4Bytes(ip: string): [number, number, number, number] | null {
   const parts = ip.split('.');
@@ -66,6 +87,7 @@ function isPrivateOrReservedIpv4Bytes(a: number, b: number, c: number, _d: numbe
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
   if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
   if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 (6to4 relay anycast)
   if (a === 192 && b === 168) return true; // 192.168.0.0/16
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
   if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2)
@@ -165,27 +187,26 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
     }
 
     // ::/96 (unspecified ::, loopback ::1, and deprecated IPv4-compatible IPv6)
-    let allZeroPrefix12 = true;
-    for (let i = 0; i < 12; i += 1) {
+    let allZeroPrefix8 = true;
+    for (let i = 0; i < 8; i += 1) {
       if (bytes[i] !== 0) {
-        allZeroPrefix12 = false;
+        allZeroPrefix8 = false;
         break;
       }
     }
-    if (allZeroPrefix12) {
-      return true;
-    }
-
-    // ::ffff:0:0/96 (IPv4-mapped IPv6) and ::ffff:0:0:0/96 (IPv4-translated)
-    let mappedPrefixZero = true;
-    for (let i = 0; i < 10; i += 1) {
-      if (bytes[i] !== 0) {
-        mappedPrefixZero = false;
-        break;
+    if (allZeroPrefix8) {
+      // ::/96
+      if (bytes[8] === 0 && bytes[9] === 0 && bytes[10] === 0 && bytes[11] === 0) {
+        return true;
       }
-    }
-    if (mappedPrefixZero && bytes[10] === 0xff && bytes[11] === 0xff) {
-      return isPrivateOrReservedIpv4Bytes(bytes[12]!, bytes[13]!, bytes[14]!, bytes[15]!);
+      // ::ffff:0:0/96 (IPv4-mapped IPv6)
+      if (bytes[8] === 0 && bytes[9] === 0 && bytes[10] === 0xff && bytes[11] === 0xff) {
+        return isPrivateOrReservedIpv4Bytes(bytes[12]!, bytes[13]!, bytes[14]!, bytes[15]!);
+      }
+      // ::ffff:0:0:0/96 (IPv4-translated IPv6, RFC 2765)
+      if (bytes[8] === 0xff && bytes[9] === 0xff && bytes[10] === 0 && bytes[11] === 0) {
+        return true;
+      }
     }
 
     // 64:ff9b::/96 and 64:ff9b:1::/48 (NAT64)
@@ -198,9 +219,19 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
       return true;
     }
 
-    // 2001::/32 (Teredo) and 2001:db8::/32 (documentation)
+    // 2001::/32 (Teredo), 2001:2::/48 (benchmarking), 2001:10::/28 (ORCHID),
+    // 2001:20::/28 (ORCHIDv2), and 2001:db8::/32 (documentation)
     if (bytes[0] === 0x20 && bytes[1] === 0x01) {
       if (bytes[2] === 0x00 && bytes[3] === 0x00) {
+        return true;
+      }
+      if (bytes[2] === 0x00 && bytes[3] === 0x02 && bytes[4] === 0x00 && bytes[5] === 0x00) {
+        return true;
+      }
+      if (bytes[2] === 0x00 && (bytes[3]! & 0xf0) === 0x10) {
+        return true;
+      }
+      if (bytes[2] === 0x00 && (bytes[3]! & 0xf0) === 0x20) {
         return true;
       }
       if (bytes[2] === 0x0d && bytes[3] === 0xb8) {
@@ -210,6 +241,11 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
 
     // 2002::/16 (6to4 tunneling)
     if (bytes[0] === 0x20 && bytes[1] === 0x02) {
+      return true;
+    }
+
+    // 3fff::/20 (documentation, RFC 9637)
+    if (bytes[0] === 0x3f && bytes[1] === 0xff && (bytes[2]! & 0xf0) === 0x00) {
       return true;
     }
 
@@ -260,7 +296,12 @@ const MIME_TO_EXTENSION: Record<string, string> = {
   'application/epub+zip': '.epub',
 };
 
-function extractFilenameFromContentDisposition(headerValue: string | undefined): string | undefined {
+function crossPlatformBaseName(raw: string): string {
+  const segments = raw.split(/[\\/]/);
+  return segments[segments.length - 1] ?? '';
+}
+
+export function extractFilenameFromContentDisposition(headerValue: string | undefined): string | undefined {
   if (!headerValue) {
     return undefined;
   }
@@ -268,7 +309,7 @@ function extractFilenameFromContentDisposition(headerValue: string | undefined):
   if (extMatch?.[1]) {
     try {
       const decoded = decodeURIComponent(extMatch[1].trim().replace(/^"|"$/g, ''));
-      const base = path.basename(decoded);
+      const base = crossPlatformBaseName(decoded);
       if (base && base !== '.' && base !== '..') {
         return base;
       }
@@ -278,7 +319,7 @@ function extractFilenameFromContentDisposition(headerValue: string | undefined):
   }
   const basicMatch = /filename\s*=\s*"?([^";\r\n]+)"?/i.exec(headerValue);
   if (basicMatch?.[1]) {
-    const base = path.basename(basicMatch[1].trim());
+    const base = crossPlatformBaseName(basicMatch[1].trim());
     if (base && base !== '.' && base !== '..') {
       return base;
     }
@@ -318,7 +359,7 @@ function deriveFilenameFromUrlAndHeaders(
 }
 
 async function defaultResolveHost(hostname: string): Promise<ResolvedAddress[]> {
-  const cleanHost = hostname.replace(/^\[|\]$/g, '');
+  const cleanHost = hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   const literalFamily = net.isIP(cleanHost);
   if (literalFamily === 4 || literalFamily === 6) {
     return [{ address: cleanHost, family: literalFamily }];
@@ -329,59 +370,151 @@ async function defaultResolveHost(hostname: string): Promise<ResolvedAddress[]> 
     .map((r) => ({ address: r.address, family: r.family }));
 }
 
+async function raceWithAbortAndTimeout<T>(
+  promise: Promise<T>,
+  remainingMs: number,
+  totalTimeoutMs: number,
+  label: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    throw createAbortError(label, signal);
+  }
+  if (remainingMs <= 0) {
+    throw new ValidationError(
+      `Failed to download ${label} from file_url: request timed out after ${totalTimeoutMs}ms.`,
+    );
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(
+          new ValidationError(
+            `Failed to download ${label} from file_url: request timed out after ${totalTimeoutMs}ms.`,
+          ),
+        );
+      }, remainingMs);
+      timer.unref?.();
+
+      if (signal) {
+        onAbort = () => reject(createAbortError(label, signal));
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      promise.then(resolve, reject);
+    });
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    if (signal && onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+}
+
 async function resolveAndVerifyPublicAddress(
   hostname: string,
   label: string,
   resolveHost: HostResolver,
-): Promise<ResolvedAddress> {
-  const cleanHost = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  remainingMs: number,
+  totalTimeoutMs: number,
+  signal?: AbortSignal,
+): Promise<ResolvedAddress[]> {
+  if (signal?.aborted) {
+    throw createAbortError(label, signal);
+  }
+
+  const cleanHost = hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+  const genericUnreachableError = (): ValidationError =>
+    new ValidationError(
+      `Invalid ${label}: host "${hostname}" is not publicly reachable and is blocked for SSRF protection.`,
+    );
+
   if (
+    cleanHost.length === 0 ||
     cleanHost === 'localhost' ||
     cleanHost.endsWith('.localhost') ||
     cleanHost.endsWith('.local') ||
     cleanHost.endsWith('.internal')
   ) {
-    throw new ValidationError(
-      `Invalid ${label}: host "${hostname}" is not publicly reachable and is blocked for SSRF protection.`,
-    );
+    throw genericUnreachableError();
+  }
+
+  // Validate IP literals directly before invoking resolveHost so a custom resolver
+  // can never override a private/reserved IP literal.
+  const literalFamily = net.isIP(cleanHost);
+  if (literalFamily === 4 || literalFamily === 6) {
+    if (isPrivateOrReservedIp(cleanHost)) {
+      throw genericUnreachableError();
+    }
+    return [{ address: cleanHost, family: literalFamily }];
   }
 
   let addresses: ResolvedAddress[];
   try {
-    addresses = await resolveHost(cleanHost);
-  } catch (error) {
-    throw new ValidationError(
-      `Invalid ${label}: failed to resolve host "${hostname}": ${(error as Error).message}`,
+    addresses = await raceWithAbortAndTimeout(
+      resolveHost(cleanHost),
+      remainingMs,
+      totalTimeoutMs,
+      label,
+      signal,
     );
+  } catch (error) {
+    if (signal?.aborted) {
+      throw createAbortError(label, signal);
+    }
+    if (error instanceof ValidationError) {
+      throw error;
+    }
+    // Use the exact same generic error message as private-IP blocks to avoid an internal DNS oracle.
+    throw genericUnreachableError();
   }
 
   if (addresses.length === 0) {
-    throw new ValidationError(`Invalid ${label}: host "${hostname}" resolved to no IP addresses.`);
+    throw genericUnreachableError();
   }
 
+  const seen = new Set<string>();
+  const verified: ResolvedAddress[] = [];
   for (const addr of addresses) {
     if (isPrivateOrReservedIp(addr.address)) {
-      throw new ValidationError(
-        `Invalid ${label}: host "${hostname}" resolved to a private or reserved IP address and is blocked for SSRF protection.`,
-      );
+      throw genericUnreachableError();
+    }
+    const key = `${addr.family}:${addr.address}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      verified.push({ address: addr.address, family: addr.family });
     }
   }
 
-  return addresses[0]!;
+  return verified;
 }
 
 /**
  * Download a remote HTTP/HTTPS file with strict SSRF protection:
- * - Validates http/https scheme, no credentials, max URL length.
+ * - Validates http/https scheme, allowed ports, no credentials, max URL length.
  * - Resolves DNS and blocks all private, loopback, link-local, metadata, and reserved IPs.
- * - Pins the verified IP via a custom socket lookup callback to prevent DNS-rebinding TOCTOU
- *   while preserving Host headers and TLS SNI certificate verification.
+ * - Pins all verified public IPs via a custom socket lookup callback with Happy Eyeballs
+ *   (autoSelectFamily) while isolating from NODE_USE_ENV_PROXY proxy bypass.
  * - Manually follows up to 5 redirects, re-verifying every hop.
- * - Enforces timeout, Content-Length pre-check, streaming byte limit, and optional header validation.
+ * - Enforces hard wall-clock deadline, AbortSignal cancellation, global in-flight byte budget,
+ *   Content-Length pre-check, early header validation, streaming byte limit, and truncation detection.
  */
 export async function fetchRemoteFile(options: FetchRemoteFileOptions): Promise<RemoteFileResult> {
+  if (options.signal?.aborted) {
+    throw createAbortError(options.label, options.signal);
+  }
+
   const resolveHost = options.resolveHost ?? defaultResolveHost;
   const timeoutMs = options.timeoutMs ?? DEFAULT_REMOTE_FETCH_TIMEOUT_MS;
+  const allowedPorts = options.allowedPorts ?? DEFAULT_ALLOWED_REMOTE_PORTS;
+  const maxTotalInFlightBytes =
+    options.maxTotalInFlightBytes ?? DEFAULT_MAX_TOTAL_IN_FLIGHT_BYTES;
   const deadline = Date.now() + timeoutMs;
 
   if (options.filenameOverride !== undefined) {
@@ -391,6 +524,38 @@ export async function fetchRemoteFile(options: FetchRemoteFileOptions): Promise<
   let currentUrl = validateHttpUrl(options.url, 'file_url');
 
   for (let redirectCount = 0; redirectCount <= MAX_REDIRECTS; redirectCount += 1) {
+    if (options.signal?.aborted) {
+      throw createAbortError(options.label, options.signal);
+    }
+
+    const remainingBeforeDns = deadline - Date.now();
+    if (remainingBeforeDns <= 0) {
+      throw new ValidationError(
+        `Failed to download ${options.label} from file_url: request timed out after ${timeoutMs}ms.`,
+      );
+    }
+
+    const parsed = new URL(currentUrl);
+    const effectivePort = parsed.port
+      ? Number.parseInt(parsed.port, 10)
+      : parsed.protocol === 'https:'
+        ? 443
+        : 80;
+    if (!allowedPorts.includes(effectivePort)) {
+      throw new ValidationError(
+        `Invalid file_url: destination port ${effectivePort} is not allowed for SSRF protection (allowed ports: ${allowedPorts.join(', ')}).`,
+      );
+    }
+
+    const verified = await resolveAndVerifyPublicAddress(
+      parsed.hostname,
+      'file_url',
+      resolveHost,
+      remainingBeforeDns,
+      timeoutMs,
+      options.signal,
+    );
+
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) {
       throw new ValidationError(
@@ -398,16 +563,17 @@ export async function fetchRemoteFile(options: FetchRemoteFileOptions): Promise<
       );
     }
 
-    const parsed = new URL(currentUrl);
-    const verified = await resolveAndVerifyPublicAddress(parsed.hostname, 'file_url', resolveHost);
-
-    const hopResult = await performPinnedGet({
+    const hopResult = await _remoteFetchInternals.performPinnedGet({
       url: parsed,
       verified,
       timeoutMs: remainingMs,
+      totalTimeoutMs: timeoutMs,
+      deadline,
       maxBytes: options.maxBytes,
+      maxTotalInFlightBytes,
       label: options.label,
       validateSize: options.validateSize,
+      signal: options.signal,
     });
 
     if (hopResult.kind === 'redirect') {
@@ -420,7 +586,9 @@ export async function fetchRemoteFile(options: FetchRemoteFileOptions): Promise<
       try {
         nextUrl = new URL(hopResult.location, currentUrl).toString();
       } catch {
-        throw new ValidationError(`Invalid file_url: redirect location "${hopResult.location}" is not a valid URL.`);
+        throw new ValidationError(
+          `Invalid file_url: redirect location "${hopResult.location}" is not a valid URL.`,
+        );
       }
       currentUrl = validateHttpUrl(nextUrl, 'file_url');
       continue;
@@ -446,34 +614,108 @@ export async function fetchRemoteFile(options: FetchRemoteFileOptions): Promise<
   throw new ValidationError(`Invalid file_url: exceeded maximum redirect limit (${MAX_REDIRECTS}).`);
 }
 
-type PinnedGetResult =
+export type PinnedGetResult =
   | { kind: 'redirect'; location: string }
   | { kind: 'ok'; data: Buffer; contentType?: string; contentDisposition?: string };
 
-function performPinnedGet(params: {
+export interface PinnedGetParams {
   url: URL;
-  verified: ResolvedAddress;
+  verified: readonly ResolvedAddress[];
   timeoutMs: number;
+  totalTimeoutMs?: number;
+  deadline?: number;
   maxBytes: number;
+  maxTotalInFlightBytes?: number;
   label: string;
   validateSize?: (byteLength: number, readHeader: () => Promise<Uint8Array>) => Promise<void>;
-}): Promise<PinnedGetResult> {
+  signal?: AbortSignal;
+}
+
+export function performPinnedGet(params: PinnedGetParams): Promise<PinnedGetResult> {
   return new Promise<PinnedGetResult>((resolve, reject) => {
+    const totalTimeoutMs = params.totalTimeoutMs ?? params.timeoutMs;
+    const deadline = params.deadline ?? Date.now() + params.timeoutMs;
+    const maxTotalInFlightBytes =
+      params.maxTotalInFlightBytes ?? DEFAULT_MAX_TOTAL_IN_FLIGHT_BYTES;
+
+    if (params.signal?.aborted) {
+      reject(createAbortError(params.label, params.signal));
+      return;
+    }
+    if (params.verified.length === 0) {
+      reject(new ValidationError(`Invalid ${params.label}: no verified IP addresses provided.`));
+      return;
+    }
+
+    const initialRemainingMs = deadline - Date.now();
+    if (initialRemainingMs <= 0) {
+      reject(
+        new ValidationError(
+          `Failed to download ${params.label} from file_url: request timed out after ${totalTimeoutMs}ms.`,
+        ),
+      );
+      return;
+    }
+
     const isHttps = params.url.protocol === 'https:';
     const transport = isHttps ? https : http;
+    // Dedicated non-pooled agent bypasses NODE_USE_ENV_PROXY=1 on both Node 22 and Node 24.
+    // `proxyEnv: {}` is untyped in @types/node@22 (added in Node 22.21+/24+) and kept as
+    // defense-in-depth so HTTP_PROXY/HTTPS_PROXY can never route around our pinned DNS lookup.
+    const agentOptions = { keepAlive: false, proxyEnv: {} } as http.AgentOptions;
+    const agent = isHttps ? new https.Agent(agentOptions) : new http.Agent(agentOptions);
+
     let settled = false;
+    let reservedInFlightBytes = 0;
+    let activeRes: http.IncomingMessage | undefined;
+    let wallClockTimer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+
+    const releaseBudget = (): void => {
+      if (reservedInFlightBytes > 0) {
+        globalInFlightBytes = Math.max(0, globalInFlightBytes - reservedInFlightBytes);
+        reservedInFlightBytes = 0;
+      }
+    };
+
+    const cleanup = (): void => {
+      if (wallClockTimer !== undefined) {
+        clearTimeout(wallClockTimer);
+        wallClockTimer = undefined;
+      }
+      if (params.signal && onAbort) {
+        params.signal.removeEventListener('abort', onAbort);
+        onAbort = undefined;
+      }
+      releaseBudget();
+      agent.destroy();
+    };
 
     const finishResolve = (value: PinnedGetResult): void => {
       if (!settled) {
         settled = true;
+        cleanup();
         resolve(value);
       }
     };
     const finishReject = (err: Error): void => {
       if (!settled) {
         settled = true;
+        cleanup();
         reject(err);
       }
+    };
+
+    const reserveBytes = (additionalBytes: number): boolean => {
+      if (additionalBytes <= 0) {
+        return true;
+      }
+      if (globalInFlightBytes + additionalBytes > maxTotalInFlightBytes) {
+        return false;
+      }
+      globalInFlightBytes += additionalBytes;
+      reservedInFlightBytes += additionalBytes;
+      return true;
     };
 
     const pinnedLookup: http.ClientRequestArgs['lookup'] = (
@@ -485,146 +727,306 @@ function performPinnedGet(params: {
       const wantsAll =
         typeof lookupOptions === 'object' && lookupOptions !== null && lookupOptions.all === true;
       if (wantsAll) {
-        (cb as (err: NodeJS.ErrnoException | null, addresses: ResolvedAddress[]) => void)(null, [
-          { address: params.verified.address, family: params.verified.family },
-        ]);
+        (cb as (err: NodeJS.ErrnoException | null, addresses: ResolvedAddress[]) => void)(
+          null,
+          params.verified.map((addr) => ({ address: addr.address, family: addr.family })),
+        );
       } else {
+        const first = params.verified[0]!;
         (cb as (err: NodeJS.ErrnoException | null, address: string, family: number) => void)(
           null,
-          params.verified.address,
-          params.verified.family,
+          first.address,
+          first.family,
         );
       }
     };
 
-    const req = transport.request(
-      {
-        protocol: params.url.protocol,
-        hostname: params.url.hostname,
-        port: params.url.port || (isHttps ? 443 : 80),
-        path: `${params.url.pathname}${params.url.search}`,
-        method: 'GET',
-        headers: {
-          Accept: '*/*',
-          'User-Agent': 'deepseek-tools-mcp/remote-file-fetcher',
-        },
-        lookup: pinnedLookup,
-        ...(isHttps ? { servername: params.url.hostname.replace(/^\[|\]$/g, '') } : {}),
+    const cleanHost = params.url.hostname.replace(/^\[|\]$/g, '');
+    const servername = isHttps && net.isIP(cleanHost) === 0 ? cleanHost : undefined;
+
+    const reqOptions = {
+      protocol: params.url.protocol,
+      hostname: params.url.hostname,
+      port: params.url.port || (isHttps ? 443 : 80),
+      path: `${params.url.pathname}${params.url.search}`,
+      method: 'GET',
+      agent,
+      autoSelectFamily: true,
+      headers: {
+        Accept: '*/*',
+        'Accept-Encoding': 'identity',
+        'User-Agent': 'deepseek-tools-mcp/remote-file-fetcher',
       },
-      (res) => {
-        const status = res.statusCode ?? 0;
+      lookup: pinnedLookup,
+      ...(servername !== undefined ? { servername } : {}),
+    } as https.RequestOptions;
 
-        if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {
-          const location = res.headers.location;
-          res.resume();
-          if (!location) {
-            finishReject(
-              new ValidationError(`Failed to download ${params.label} from file_url: redirect response missing Location header.`),
-            );
-            return;
-          }
-          finishResolve({ kind: 'redirect', location });
-          return;
-        }
+    const req = transport.request(reqOptions, (res) => {
+      activeRes = res;
+      const status = res.statusCode ?? 0;
 
-        if (status < 200 || status >= 300) {
-          res.resume();
+      if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {
+        const location = res.headers.location;
+        if (!location) {
           finishReject(
             new ValidationError(
-              `Failed to download ${params.label} from file_url: remote server returned HTTP ${status}.`,
+              `Failed to download ${params.label} from file_url: redirect response missing Location header.`,
             ),
           );
-          return;
+        } else {
+          finishResolve({ kind: 'redirect', location });
         }
+        res.destroy();
+        req.destroy();
+        return;
+      }
 
-        const rawContentLength = res.headers['content-length'];
-        const contentLengthStr = Array.isArray(rawContentLength) ? rawContentLength[0] : rawContentLength;
-        if (contentLengthStr && /^\d+$/.test(contentLengthStr.trim())) {
-          const declaredBytes = Number.parseInt(contentLengthStr.trim(), 10);
-          if (Number.isSafeInteger(declaredBytes) && declaredBytes > params.maxBytes) {
-            res.destroy();
-            req.destroy();
+      if (status < 200 || status >= 300) {
+        finishReject(
+          new ValidationError(
+            `Failed to download ${params.label} from file_url: remote server returned HTTP ${status}.`,
+          ),
+        );
+        res.destroy();
+        req.destroy();
+        return;
+      }
+
+      let declaredBytes: number | undefined;
+      const rawContentLength = res.headers['content-length'];
+      const contentLengthStr = Array.isArray(rawContentLength) ? rawContentLength[0] : rawContentLength;
+      if (contentLengthStr && /^\d+$/.test(contentLengthStr.trim())) {
+        const parsedLength = Number.parseInt(contentLengthStr.trim(), 10);
+        if (Number.isSafeInteger(parsedLength)) {
+          declaredBytes = parsedLength;
+          if (declaredBytes > params.maxBytes) {
             finishReject(
               new ValidationError(
                 `Invalid ${params.label}: remote file declared size (${declaredBytes} bytes) exceeds maximum allowed (${params.maxBytes} bytes).`,
               ),
             );
+            res.destroy();
+            req.destroy();
+            return;
+          }
+          if (!reserveBytes(declaredBytes)) {
+            finishReject(
+              new ValidationError(
+                `Failed to download ${params.label} from file_url: concurrent remote downloads exceed global in-flight memory budget (${maxTotalInFlightBytes} bytes).`,
+              ),
+            );
+            res.destroy();
+            req.destroy();
+            return;
+          }
+        }
+      }
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let sniffedHeader: Uint8Array | undefined;
+      let earlyValidationDoneForDeclared = false;
+      let chunkedEarlyValidationDone = false;
+      let earlyValidationInFlight: Promise<void> | undefined;
+      const chunkedValidationThreshold = Math.min(
+        CHUNKED_EARLY_VALIDATION_MAX_THRESHOLD_BYTES,
+        Math.max(HEADER_SNIFF_BYTES, Math.floor(params.maxBytes / 2)),
+      );
+
+      const extractHeader = (): Uint8Array => {
+        if (sniffedHeader) {
+          return sniffedHeader;
+        }
+        const headerBuf = Buffer.allocUnsafe(Math.min(totalBytes, HEADER_SNIFF_BYTES));
+        let offset = 0;
+        for (const c of chunks) {
+          if (offset >= headerBuf.byteLength) {
+            break;
+          }
+          const copyLen = Math.min(c.byteLength, headerBuf.byteLength - offset);
+          c.copy(headerBuf, offset, 0, copyLen);
+          offset += copyLen;
+        }
+        const result = new Uint8Array(headerBuf.buffer, headerBuf.byteOffset, offset);
+        if (offset >= HEADER_SNIFF_BYTES) {
+          sniffedHeader = result;
+        }
+        return result;
+      };
+
+      const runEarlyValidation = (byteCount: number): void => {
+        if (!params.validateSize || settled || earlyValidationInFlight) {
+          return;
+        }
+        const header = extractHeader();
+        res.pause();
+        const check = Promise.resolve(params.validateSize(byteCount, async () => header))
+          .then(() => {
+            earlyValidationInFlight = undefined;
+            if (!settled) {
+              res.resume();
+            }
+          })
+          .catch((err: unknown) => {
+            earlyValidationInFlight = undefined;
+            finishReject(err instanceof Error ? err : new Error(String(err)));
+            res.destroy();
+            req.destroy();
+          });
+        earlyValidationInFlight = check;
+      };
+
+      res.on('data', (chunk: Buffer | string) => {
+        if (settled) {
+          return;
+        }
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (buf.byteLength === 0) {
+          return;
+        }
+
+        const nextTotal = totalBytes + buf.byteLength;
+        if (nextTotal > params.maxBytes) {
+          finishReject(
+            new ValidationError(
+              `Invalid ${params.label}: remote file size exceeds maximum allowed (${params.maxBytes} bytes).`,
+            ),
+          );
+          res.destroy();
+          req.destroy();
+          return;
+        }
+
+        if (nextTotal > reservedInFlightBytes) {
+          const delta = nextTotal - reservedInFlightBytes;
+          if (!reserveBytes(delta)) {
+            finishReject(
+              new ValidationError(
+                `Failed to download ${params.label} from file_url: concurrent remote downloads exceed global in-flight memory budget (${maxTotalInFlightBytes} bytes).`,
+              ),
+            );
+            res.destroy();
+            req.destroy();
             return;
           }
         }
 
-        const chunks: Buffer[] = [];
-        let totalBytes = 0;
+        totalBytes = nextTotal;
+        chunks.push(buf);
 
-        res.on('data', (chunk: Buffer | string) => {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          if (buf.byteLength === 0) {
-            return;
+        if (params.validateSize && totalBytes >= HEADER_SNIFF_BYTES) {
+          if (declaredBytes !== undefined) {
+            if (!earlyValidationDoneForDeclared) {
+              earlyValidationDoneForDeclared = true;
+              runEarlyValidation(Math.max(declaredBytes, totalBytes));
+            }
+          } else if (!chunkedEarlyValidationDone && totalBytes >= chunkedValidationThreshold) {
+            chunkedEarlyValidationDone = true;
+            runEarlyValidation(totalBytes);
           }
-          totalBytes += buf.byteLength;
-          if (totalBytes > params.maxBytes) {
-            res.destroy();
-            req.destroy();
-            finishReject(
-              new ValidationError(
-                `Invalid ${params.label}: remote file size exceeds maximum allowed (${params.maxBytes} bytes).`,
-              ),
-            );
-            return;
-          }
-          chunks.push(buf);
-        });
+        }
+      });
 
-        res.on('end', () => {
+      res.on('aborted', () => {
+        finishReject(
+          new ValidationError(
+            `Failed to download ${params.label} from file_url: remote response was truncated before completion.`,
+          ),
+        );
+      });
+
+      res.on('close', () => {
+        if (!settled && !res.complete) {
+          finishReject(
+            new ValidationError(
+              `Failed to download ${params.label} from file_url: connection closed prematurely before response completed.`,
+            ),
+          );
+        }
+      });
+
+      res.on('end', () => {
+        if (settled) {
+          return;
+        }
+        if (!res.complete) {
+          finishReject(
+            new ValidationError(
+              `Failed to download ${params.label} from file_url: remote response ended prematurely (truncated).`,
+            ),
+          );
+          return;
+        }
+        if (totalBytes === 0) {
+          finishReject(
+            new ValidationError(`Invalid ${params.label}: remote file at file_url is empty (0 bytes).`),
+          );
+          return;
+        }
+
+        const data = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes);
+        const contentTypeHeader = res.headers['content-type'];
+        const contentType = Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : contentTypeHeader;
+        const contentDispHeader = res.headers['content-disposition'];
+        const contentDisposition = Array.isArray(contentDispHeader)
+          ? contentDispHeader[0]
+          : contentDispHeader;
+
+        const finalize = async (): Promise<void> => {
+          if (earlyValidationInFlight) {
+            await earlyValidationInFlight;
+          }
           if (settled) {
             return;
           }
-          if (totalBytes === 0) {
-            finishReject(
-              new ValidationError(`Invalid ${params.label}: remote file at file_url is empty (0 bytes).`),
-            );
-            return;
-          }
-          const data = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes);
-          const contentTypeHeader = res.headers['content-type'];
-          const contentType = Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : contentTypeHeader;
-          const contentDispHeader = res.headers['content-disposition'];
-          const contentDisposition = Array.isArray(contentDispHeader)
-            ? contentDispHeader[0]
-            : contentDispHeader;
-
           if (params.validateSize) {
-            void params
-              .validateSize(data.byteLength, async () =>
-                new Uint8Array(data.buffer, data.byteOffset, Math.min(data.byteLength, HEADER_SNIFF_BYTES)),
-              )
-              .then(() => {
-                finishResolve({ kind: 'ok', data, contentType, contentDisposition });
-              })
-              .catch((err: unknown) => {
-                finishReject(err instanceof Error ? err : new Error(String(err)));
-              });
-            return;
+            await params.validateSize(data.byteLength, async () =>
+              new Uint8Array(data.buffer, data.byteOffset, Math.min(data.byteLength, HEADER_SNIFF_BYTES)),
+            );
           }
-
           finishResolve({ kind: 'ok', data, contentType, contentDisposition });
-        });
+        };
 
-        res.on('error', (err) => {
-          finishReject(
-            new ValidationError(`Failed to download ${params.label} from file_url: ${err.message}`),
-          );
+        void finalize().catch((err: unknown) => {
+          finishReject(err instanceof Error ? err : new Error(String(err)));
         });
-      },
-    );
+      });
 
-    req.setTimeout(params.timeoutMs, () => {
-      req.destroy();
+      res.on('error', (err) => {
+        finishReject(
+          new ValidationError(`Failed to download ${params.label} from file_url: ${err.message}`),
+        );
+      });
+    });
+
+    wallClockTimer = setTimeout(() => {
       finishReject(
         new ValidationError(
-          `Failed to download ${params.label} from file_url: request timed out after ${params.timeoutMs}ms.`,
+          `Failed to download ${params.label} from file_url: request timed out after ${totalTimeoutMs}ms.`,
         ),
       );
+      activeRes?.destroy();
+      req.destroy();
+    }, initialRemainingMs);
+    wallClockTimer.unref?.();
+
+    if (params.signal) {
+      onAbort = () => {
+        finishReject(createAbortError(params.label, params.signal));
+        activeRes?.destroy();
+        req.destroy();
+      };
+      params.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    req.setTimeout(initialRemainingMs, () => {
+      finishReject(
+        new ValidationError(
+          `Failed to download ${params.label} from file_url: request timed out after ${totalTimeoutMs}ms.`,
+        ),
+      );
+      activeRes?.destroy();
+      req.destroy();
     });
 
     req.on('error', (err) => {
@@ -636,3 +1038,7 @@ function performPinnedGet(params: {
     req.end();
   });
 }
+
+export const _remoteFetchInternals = {
+  performPinnedGet,
+};

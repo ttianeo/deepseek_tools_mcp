@@ -5,11 +5,16 @@ import { SkillCatalog } from '@modelcontextprotocol/server/ext/skills';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { DeepSeekClient } from './client.js';
 import {
+  DEFAULT_ASR_TIMEOUT_MS,
+  DEFAULT_FILES_TIMEOUT_MS,
+  DEFAULT_HTTP_ALLOW_INSECURE_NON_LOOPBACK,
   DEFAULT_HTTP_ALLOW_REMOTE_FILE_URLS,
   DEFAULT_HTTP_ARTIFACT_MAX_ITEM_BYTES,
   DEFAULT_HTTP_ARTIFACT_MAX_TOTAL_BYTES,
   DEFAULT_HTTP_ARTIFACT_TTL_SECONDS,
   DEFAULT_HTTP_ARTIFACTS_ENABLED,
+  DEFAULT_HTTP_BODY_TIMEOUT_MS,
+  DEFAULT_HTTP_HEADERS_TIMEOUT_MS,
   DEFAULT_HTTP_HOST,
   DEFAULT_HTTP_LOG_FORMAT,
   DEFAULT_HTTP_LOG_LEVEL,
@@ -20,6 +25,12 @@ import {
   DEFAULT_HTTP_METRICS_PATH,
   DEFAULT_HTTP_PATH,
   DEFAULT_HTTP_PORT,
+  DEFAULT_INFERENCE_TIMEOUT_MS,
+  DEFAULT_OCR_TIMEOUT_MS,
+  DEFAULT_TIMEOUT_MS,
+  DEFAULT_TTS_MAX_BYTES,
+  DEFAULT_TTS_MAX_INLINE_BYTES,
+  DEFAULT_TTS_TIMEOUT_MS,
   isLoopbackHost,
   loadConfig,
   loadHttpConfig,
@@ -60,12 +71,16 @@ HTTP environment variables:
   MCP_HTTP_ALLOWED_HOSTS         Comma-separated allowed Host header hostnames
   MCP_HTTP_ALLOWED_ORIGINS       Comma-separated allowed Origin header hostnames
   MCP_HTTP_AUTH_TOKEN            Optional static Bearer token for MCP endpoint access
+  MCP_HTTP_ALLOW_INSECURE_NON_LOOPBACK  Allow non-loopback bind without MCP_HTTP_AUTH_TOKEN ("true"|"false"|"1"|"0"; default: ${DEFAULT_HTTP_ALLOW_INSECURE_NON_LOOPBACK})
   MCP_HTTP_MAX_BODY_BYTES        Max POST body size in bytes (default: ${DEFAULT_HTTP_MAX_BODY_BYTES})
+  MCP_HTTP_HEADERS_TIMEOUT_MS    HTTP headers timeout in ms (default: ${DEFAULT_HTTP_HEADERS_TIMEOUT_MS})
+  MCP_HTTP_BODY_TIMEOUT_MS       HTTP request body inactivity timeout in ms (default: ${DEFAULT_HTTP_BODY_TIMEOUT_MS})
   MCP_HTTP_MAX_TTS_BYTES         Max in-memory TTS audio response bytes (default: ${DEFAULT_HTTP_MAX_TTS_BYTES})
   MCP_HTTP_MAX_CONCURRENT_REQUESTS  Max concurrent MCP requests (0 to disable; default: ${DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS})
   MCP_HTTP_ARTIFACTS_ENABLED     Enable in-memory artifact upload/download routes ("true"|"false"|"1"|"0"; default: ${DEFAULT_HTTP_ARTIFACTS_ENABLED})
   MCP_HTTP_ARTIFACT_TTL_SECONDS  In-memory artifact lifetime in seconds (default: ${DEFAULT_HTTP_ARTIFACT_TTL_SECONDS})
   MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES  Max total RAM across all in-memory artifacts (default: ${DEFAULT_HTTP_ARTIFACT_MAX_TOTAL_BYTES})
+  MCP_HTTP_ARTIFACT_MAX_OWNER_BYTES  Optional per-owner RAM quota in bytes (default: min(maxTotalBytes, max(maxItemBytes, floor(maxTotalBytes / 2))))
   MCP_HTTP_ARTIFACT_MAX_ITEM_BYTES   Max single artifact size in bytes (default: ${DEFAULT_HTTP_ARTIFACT_MAX_ITEM_BYTES})
   MCP_HTTP_ALLOW_REMOTE_FILE_URLS    Allow SSRF-protected file_url downloads in HTTP mode ("true"|"false"|"1"|"0"; default: ${DEFAULT_HTTP_ALLOW_REMOTE_FILE_URLS})
   MCP_HTTP_LOG_LEVEL             Console log level (debug|info|warn|error|silent; default: ${DEFAULT_HTTP_LOG_LEVEL})
@@ -74,6 +89,18 @@ HTTP environment variables:
   MCP_HTTP_METRICS_PATH          Prometheus metrics endpoint path (default: ${DEFAULT_HTTP_METRICS_PATH})
   MCP_HTTP_METRICS_AUTH_TOKEN    Optional static Bearer token dedicated to the Prometheus metrics endpoint
 
+DeepSeek API & stdio environment variables:
+  DEEPSEEK_TIMEOUT_MS            Timeout in ms for standard API calls (default: ${DEFAULT_TIMEOUT_MS})
+  DEEPSEEK_INFERENCE_TIMEOUT_MS  Timeout in ms for inference calls (default: ${DEFAULT_INFERENCE_TIMEOUT_MS})
+  DEEPSEEK_FILES_TIMEOUT_MS      Timeout in ms for Files API uploads/parsing (default: ${DEFAULT_FILES_TIMEOUT_MS})
+  DEEPSEEK_OCR_TIMEOUT_MS        Timeout in ms for OCR calls (default: ${DEFAULT_OCR_TIMEOUT_MS})
+  DEEPSEEK_TTS_TIMEOUT_MS        Timeout in ms for TTS streaming calls (default: ${DEFAULT_TTS_TIMEOUT_MS})
+  DEEPSEEK_ASR_TIMEOUT_MS        Timeout in ms for ASR calls (default: ${DEFAULT_ASR_TIMEOUT_MS})
+  DEEPSEEK_ALLOWED_LOCAL_DIRS    Optional path-delimiter separated allowlist restricting local file paths in stdio mode
+  DEEPSEEK_TTS_OUTPUT_DIR        Default TTS output directory in stdio mode (UID-scoped on POSIX)
+  DEEPSEEK_TTS_MAX_BYTES         Max TTS audio bytes written to disk in stdio mode (default: ${DEFAULT_TTS_MAX_BYTES})
+  DEEPSEEK_TTS_MAX_INLINE_BYTES  Max inline Base64 TTS audio bytes when return_audio="auto" in stdio mode (default: ${DEFAULT_TTS_MAX_INLINE_BYTES})
+
 Note: In Streamable HTTP mode, DEEPSEEK_API_KEY is never used as a preset key,
 local file path parameters (file_path, image_path, output_path) are disabled,
 and deepseek_tts forwards audio in memory without writing to disk.
@@ -81,6 +108,15 @@ Clients must supply their DeepSeek API key per request via "Authorization: Beare
 or "X-DeepSeek-API-Key" ("X-DeepSeek-API-Key" is required when MCP_HTTP_AUTH_TOKEN is set).
 `;
   process.stdout.write(usage);
+}
+
+function isPlaintextNonLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname);
+  } catch {
+    return false;
+  }
 }
 
 async function main(): Promise<void> {
@@ -94,9 +130,42 @@ async function main(): Promise<void> {
   const transport = loadTransportMode(process.env, cli);
 
   if (transport === 'stdio') {
+    if (isPlaintextNonLoopbackUrl(config.baseUrl)) {
+      console.error(
+        `Warning: DEEPSEEK_BASE_URL ("${config.baseUrl}") uses unencrypted http:// on a non-loopback host; API keys may be sent in plaintext.`,
+      );
+    }
     const client = new DeepSeekClient(config);
     const skills = await loadBuiltinSkills();
-    void serveStdio(() => createServer({ config, client, skills }));
+    const handle = serveStdio(() => createServer({ config, client, skills }), {
+      onerror: (error) => {
+        const message = redactSecrets(error.message, [config.apiKey]);
+        console.error(`deepseek-tools-mcp stdio error: ${message}`);
+      },
+    });
+    let shuttingDown = false;
+    const shutdownStdio = (signal: string): void => {
+      if (shuttingDown) {
+        return;
+      }
+      shuttingDown = true;
+      void handle
+        .close()
+        .then(() => {
+          process.exit(0);
+        })
+        .catch((error: unknown) => {
+          const rawMessage = error instanceof Error ? error.message : String(error);
+          const message = redactSecrets(rawMessage, [config.apiKey]);
+          console.error(`Error during stdio shutdown (${signal}): ${message}`);
+          process.exit(1);
+        });
+    };
+    process.once('SIGINT', () => shutdownStdio('SIGINT'));
+    process.once('SIGTERM', () => shutdownStdio('SIGTERM'));
+    if (process.platform === 'win32') {
+      process.once('SIGBREAK', () => shutdownStdio('SIGBREAK'));
+    }
     console.error('deepseek-tools-mcp server running on stdio');
     return;
   }
@@ -139,13 +208,26 @@ async function main(): Promise<void> {
       'DEEPSEEK_API_KEY is ignored in Streamable HTTP mode; clients must provide their own DeepSeek API key per request.',
     );
   }
+  if (isPlaintextNonLoopbackUrl(config.baseUrl)) {
+    logger.warn(
+      'server.config.warning',
+      { reason: 'insecure_upstream_base_url', base_url: config.baseUrl },
+      `DEEPSEEK_BASE_URL ("${config.baseUrl}") uses unencrypted http:// on a non-loopback host; client API keys may be sent in plaintext.`,
+    );
+  }
   if (!isLoopbackHost(httpConfig.host)) {
     const missingGuards: string[] = [];
     if (!httpConfig.allowedHosts) {
       missingGuards.push('MCP_HTTP_ALLOWED_HOSTS');
     }
+    if (!httpConfig.allowedOrigins) {
+      missingGuards.push('MCP_HTTP_ALLOWED_ORIGINS');
+    }
     if (!httpConfig.authToken) {
       missingGuards.push('MCP_HTTP_AUTH_TOKEN');
+    }
+    if (httpConfig.metricsEnabled && !httpConfig.metricsAuthToken) {
+      missingGuards.push('MCP_HTTP_METRICS_AUTH_TOKEN');
     }
     if (missingGuards.length > 0) {
       logger.warn(
@@ -155,8 +237,8 @@ async function main(): Promise<void> {
           host: httpConfig.host,
           missing_guards: missingGuards.join(','),
         },
-        `Listening on non-loopback host "${httpConfig.host}" without ${missingGuards.join(' or ')}. ` +
-          'Configure allowlists/authentication or place the server behind a trusted reverse proxy.',
+        `Listening on non-loopback host "${httpConfig.host}" without ${missingGuards.join(', ')}. ` +
+          'MCP_HTTP_AUTH_TOKEN is required for non-loopback deployments unless MCP_HTTP_ALLOW_INSECURE_NON_LOOPBACK=true is set (Host/Origin allowlists alone do not authenticate callers).',
       );
     }
   }
@@ -182,6 +264,9 @@ async function main(): Promise<void> {
 
   process.once('SIGINT', () => shutdown('SIGINT'));
   process.once('SIGTERM', () => shutdown('SIGTERM'));
+  if (process.platform === 'win32') {
+    process.once('SIGBREAK', () => shutdown('SIGBREAK'));
+  }
 }
 
 void main().catch((error: unknown) => {

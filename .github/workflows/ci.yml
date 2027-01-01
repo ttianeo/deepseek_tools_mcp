@@ -15,20 +15,27 @@ concurrency:
 
 jobs:
   verify:
-    name: Typecheck, build, and test
-    runs-on: ubuntu-latest
+    name: Verify (${{ matrix.os }}, Node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node-version: [22, 24]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: ${{ matrix.node-version }}
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Typecheck
         run: npm run typecheck
@@ -38,3 +45,37 @@ jobs:
 
       - name: Test
         run: npm test
+
+      - name: Package tarball smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm pack --dry-run
+          SMOKE_DIR=".tmp-pack-smoke"
+          rm -rf "${SMOKE_DIR}"
+          mkdir -p "${SMOKE_DIR}"
+          trap 'rm -rf "${SMOKE_DIR}"' EXIT
+          TARBALL="$(npm pack --pack-destination "${SMOKE_DIR}" | tr -d '\r' | tail -n 1)"
+          tar -xzf "${SMOKE_DIR}/${TARBALL}" -C "${SMOKE_DIR}"
+          test -f "${SMOKE_DIR}/package/dist/index.js"
+          test -f "${SMOKE_DIR}/package/skills/deepseek-web-research/SKILL.md"
+          test -f "${SMOKE_DIR}/package/skills/deepseek-document-ocr/SKILL.md"
+          test -f "${SMOKE_DIR}/package/skills/deepseek-audio-workflow/SKILL.md"
+          test -f "${SMOKE_DIR}/package/skills/deepseek-inference-routing/SKILL.md"
+          test -f "${SMOKE_DIR}/package/README.md"
+          test -f "${SMOKE_DIR}/package/LICENSE"
+          node --input-type=module -e "
+            import assert from 'node:assert/strict';
+            import fs from 'node:fs';
+            import path from 'node:path';
+            import { pathToFileURL } from 'node:url';
+            const pkgDir = path.resolve(process.argv[1]);
+            const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+            for (const required of ['dist', 'skills', 'README.md', 'LICENSE']) {
+              assert.ok(Array.isArray(pkg.files) && pkg.files.includes(required), 'package.json files missing ' + required);
+            }
+            const { loadBuiltinSkills, EXPECTED_BUILTIN_SKILL_NAMES } = await import(pathToFileURL(path.join(pkgDir, 'dist', 'skills.js')).href);
+            const catalog = await loadBuiltinSkills();
+            assert.deepEqual(catalog.entries.map((s) => s.frontmatter.name), [...EXPECTED_BUILTIN_SKILL_NAMES]);
+          " "${SMOKE_DIR}/package"
+          node "${SMOKE_DIR}/package/dist/index.js" --help | grep -q "Usage: deepseek-tools-mcp"

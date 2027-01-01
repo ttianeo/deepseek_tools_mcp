@@ -32,8 +32,8 @@ Use `deepseek_tts` to synthesize natural speech (HTTP streaming endpoint `POST /
 ### Output & `return_audio` Policy (`stdio` vs. Streamable HTTP)
 
 - **`stdio` mode (local filesystem enabled):**
-  - Audio streams to a temporary sibling file and is **atomically renamed** into place on completion; empty or interrupted streams fail cleanly and delete the temp file.
-  - If `output_path` is omitted, a unique file is created under `DEEPSEEK_TTS_OUTPUT_DIR` (default `<os.tmpdir()>/deepseek-tools-mcp-tts`).
+  - Audio streams to a temporary sibling file and is **atomically renamed** into place on completion; empty or interrupted streams fail cleanly and delete the temp file. Response size is bounded by `DEEPSEEK_TTS_MAX_BYTES` (default **64 MiB**).
+  - If `output_path` is omitted, a unique file is created under `DEEPSEEK_TTS_OUTPUT_DIR` (default `<os.tmpdir()>/deepseek-tools-mcp-tts`, per-user isolated on POSIX). When `output_path` is provided, existing files are protected by default (`overwrite: false`); pass `overwrite: true` to replace an existing file. If `DEEPSEEK_ALLOWED_LOCAL_DIRS` is configured, `output_path` must resolve inside an allowed directory.
   - `return_audio` options:
     - `"auto"` (default): includes an inline Base64 MCP `audio` block only when `byte_length <= DEEPSEEK_TTS_MAX_INLINE_BYTES` (default **1 MiB**); otherwise sets `audio_included: false` with a `note` pointing to `output_path`.
     - `"never"`: returns file path and metadata only—recommended for long narrations, batch chunking, or keeping context small.

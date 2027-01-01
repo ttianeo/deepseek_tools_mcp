@@ -188,6 +188,41 @@ describe('ConsoleLogger', () => {
     });
   });
 
+  it('serializes shared non-circular DAG references without false [Circular] and protects message from fields.message', () => {
+    const { lines, stream } = createMemoryStream();
+    const logger = createConsoleLogger({
+      level: 'info',
+      format: 'json',
+      stream,
+      secrets: ['sk-dag-secret'],
+    });
+
+    const sharedLeaf = { token: 'sk-dag-secret', count: 3 };
+    const sharedArray = ['a', sharedLeaf];
+
+    logger.info(
+      'dag.test',
+      {
+        first: sharedLeaf,
+        second: sharedLeaf,
+        list: [sharedLeaf, sharedArray, sharedArray],
+        message: 'spoofed-field-message',
+      },
+      'real-envelope-message',
+    );
+
+    expect(lines).toHaveLength(1);
+    const parsed = JSON.parse(lines[0]!) as Record<string, unknown>;
+    expect(parsed.message).toBe('real-envelope-message');
+    expect(parsed.first).toEqual({ token: '[REDACTED]', count: 3 });
+    expect(parsed.second).toEqual({ token: '[REDACTED]', count: 3 });
+    expect(parsed.list).toEqual([
+      { token: '[REDACTED]', count: 3 },
+      ['a', { token: '[REDACTED]', count: 3 }],
+      ['a', { token: '[REDACTED]', count: 3 }],
+    ]);
+  });
+
   it('supports child() and withExtraSecrets() without mutating parent logger', () => {
     const { lines, stream } = createMemoryStream();
     const parent = createConsoleLogger({

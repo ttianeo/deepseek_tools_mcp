@@ -18,10 +18,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -42,7 +44,7 @@ jobs:
           fi
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Typecheck
         run: npm run typecheck
@@ -53,8 +55,11 @@ jobs:
       - name: Test
         run: npm test
 
+      - name: Dry-run package check
+        run: npm pack --dry-run
+
   release:
-    name: Build, push GHCR image, and publish GitHub Release
+    name: Build, smoke test, push GHCR image, and publish GitHub Release
     needs: verify
     runs-on: ubuntu-latest
     permissions:
@@ -62,7 +67,9 @@ jobs:
       packages: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Compute lowercase GHCR image name
         id: image
@@ -75,13 +82,77 @@ jobs:
           echo "name=${IMAGE_NAME}" >> "${GITHUB_OUTPUT}"
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build local image for container smoke test
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: ./Dockerfile
+          load: true
+          push: false
+          tags: deepseek-tools-mcp:smoke
+          cache-from: type=gha
+
+      - name: Smoke test container image (/health and /mcp)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CONTAINER_NAME="deepseek-tools-mcp-smoke"
+          cleanup() {
+            local exit_code=$?
+            if [ "${exit_code}" -ne 0 ]; then
+              docker logs "${CONTAINER_NAME}" || true
+            fi
+            docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run -d \
+            --name "${CONTAINER_NAME}" \
+            --read-only \
+            -p 127.0.0.1:13000:3000 \
+            -e MCP_HTTP_AUTH_TOKEN=smoke-test-token \
+            -e MCP_HTTP_ALLOWED_HOSTS=127.0.0.1 \
+            deepseek-tools-mcp:smoke
+
+          UID_NUM="$(docker exec "${CONTAINER_NAME}" id -u)"
+          if [ "${UID_NUM}" = "0" ]; then
+            echo "::error::Container must not run as root (uid=0)"
+            exit 1
+          fi
+          if docker exec "${CONTAINER_NAME}" sh -c 'touch /app/dist/.write-test 2>/dev/null'; then
+            echo "::error::/app/dist must not be writable by runtime user"
+            exit 1
+          fi
+
+          HEALTH_OK="false"
+          for _ in $(seq 1 30); do
+            if curl -fsS -H "Host: 127.0.0.1" http://127.0.0.1:13000/health >/dev/null 2>&1; then
+              HEALTH_OK="true"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "${HEALTH_OK}" != "true" ]; then
+            echo "::error::Container /health probe failed"
+            exit 1
+          fi
+
+          MCP_RESPONSE="$(curl -fsS -X POST http://127.0.0.1:13000/mcp \
+            -H "Host: 127.0.0.1" \
+            -H "Authorization: Bearer smoke-test-token" \
+            -H "X-DeepSeek-API-Key: sk-smoke-test" \
+            -H "Content-Type: application/json" \
+            -H "Accept: application/json, text/event-stream" \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1.0.0"}}}')"
+          echo "${MCP_RESPONSE}" | grep -q "deepseek-tools-mcp"
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -89,7 +160,7 @@ jobs:
 
       - name: Extract Docker metadata (tags, labels)
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ steps.image.outputs.name }}
           flavor: |
@@ -101,12 +172,14 @@ jobs:
 
       - name: Build and push multi-arch container image
         id: build_push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
+          provenance: mode=max
+          sbom: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
@@ -171,10 +244,10 @@ jobs:
             echo "### Run (Streamable HTTP Service Mode)"
             echo ""
             echo '```bash'
-            echo "docker run -p 3000:3000 ${VERSION_TAG}"
+            echo "docker run -p 127.0.0.1:3000:3000 -e MCP_HTTP_AUTH_TOKEN=replace-with-strong-token -e MCP_HTTP_ALLOWED_HOSTS=127.0.0.1,localhost ${VERSION_TAG}"
             echo '```'
             echo ""
-            echo "- MCP endpoint: \`http://127.0.0.1:3000/mcp\` (clients supply their DeepSeek API key via \`Authorization: Bearer <DEEPSEEK_API_KEY>\` or \`X-DeepSeek-API-Key\`)"
+            echo "- MCP endpoint: \`http://127.0.0.1:3000/mcp\` (clients supply their DeepSeek API key via \`X-DeepSeek-API-Key\` when \`MCP_HTTP_AUTH_TOKEN\` is set, or via \`Authorization: Bearer <DEEPSEEK_API_KEY>\`)"
             echo "- Health check: \`GET http://127.0.0.1:3000/health\`"
             echo "- Prometheus metrics: \`GET http://127.0.0.1:3000/metrics\`"
           } >> "${NOTES_FILE}"

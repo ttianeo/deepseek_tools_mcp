@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-import type { McpServer } from '@modelcontextprotocol/server';
+import type { McpServer, ServerContext } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import type { ArtifactStore } from '../artifacts.js';
 import type { DeepSeekClient } from '../client.js';
-import { DEFAULT_HTTP_MAX_BODY_BYTES, MAX_ASR_FILE_BYTES } from '../config.js';
+import {
+  DEFAULT_HTTP_MAX_BODY_BYTES,
+  MAX_ASR_FILE_BYTES,
+  MAX_FILENAME_BYTES,
+} from '../config.js';
 import type { AsrResponse } from '../types.js';
-import { resolveBinaryInput } from '../utils/files.js';
+import { resolveBinaryBlobInput } from '../utils/files.js';
 import type { RemoteFileFetcher } from '../utils/remote-fetch.js';
 import { formatErrorResult, formatJsonResult } from '../utils/results.js';
+import { sanitizeFilename } from '../utils/validation.js';
 
 function formatApproxInlineBudget(maxBodyBytes: number): string {
   const approxRawBytes = Math.max(1, Math.floor((maxBodyBytes * 3) / 4));
@@ -21,42 +26,62 @@ function formatApproxInlineBudget(maxBodyBytes: number): string {
   return `~${kib} KiB`;
 }
 
-export const asrInputSchema = z
-  .object({
+export interface AsrLocalSchemaOptions {
+  allowRemoteFileUrls?: boolean;
+}
+
+export function buildAsrLocalInputSchema(options: AsrLocalSchemaOptions = {}) {
+  const allowRemoteFileUrls = options.allowRemoteFileUrls ?? true;
+  const allowedText = allowRemoteFileUrls
+    ? 'file_path, file_base64, or file_url'
+    : 'file_path or file_base64';
+
+  const shape: Record<string, z.ZodType> = {
     file_path: z
       .string()
       .optional()
       .describe(
-        'Local path to the audio file (16-bit PCM WAV or Ogg Opus; max 8 MiB, max 120 seconds). Provide exactly one of file_path, file_base64, or file_url.',
+        `Local path to the audio file (16-bit PCM WAV or Ogg Opus; max 8 MiB, max 120 seconds). Provide exactly one of ${allowedText}.`,
       ),
     file_base64: z
       .string()
       .optional()
       .describe('Standard Base64 audio contents without a "data:" prefix (decoded max 8 MiB). Requires filename.'),
-    file_url: z
+  };
+
+  if (allowRemoteFileUrls) {
+    shape.file_url = z
       .string()
       .max(8_192)
       .optional()
       .describe(
         'Public HTTP/HTTPS URL to fetch server-side (SSRF-protected, no credentials, max 8,192 chars) for ASR up to 8 MiB without Base64 overhead.',
-      ),
-    filename: z
-      .string()
-      .optional()
-      .describe(
-        'Filename sent with the multipart upload. Required when using file_base64; optional override when using file_path or file_url.',
-      ),
-  })
-  .superRefine((input, ctx) => {
+      );
+  }
+
+  shape.filename = z
+    .string()
+    .optional()
+    .describe(
+      `Filename sent with the multipart upload. Required when using file_base64; optional override when using ${allowRemoteFileUrls ? 'file_path or file_url' : 'file_path'}.`,
+    );
+
+  return z.object(shape).superRefine((raw, ctx) => {
+    const input = raw as {
+      file_path?: string;
+      file_base64?: string;
+      file_url?: string;
+      filename?: string;
+    };
     const sources = [
       input.file_path !== undefined,
       input.file_base64 !== undefined,
-      input.file_url !== undefined,
+      allowRemoteFileUrls && input.file_url !== undefined,
     ].filter(Boolean).length;
     if (sources !== 1) {
       ctx.addIssue({
         code: 'custom',
-        message: 'Provide exactly one of file_path, file_base64, or file_url.',
+        message: `Provide exactly one of ${allowedText}.`,
       });
     }
     if (input.file_base64 !== undefined && (!input.filename || input.filename.trim() === '')) {
@@ -67,11 +92,14 @@ export const asrInputSchema = z
       });
     }
   });
+}
+
+export const asrInputSchema = buildAsrLocalInputSchema();
 
 export const asrOutputSchema = z.looseObject({
   request_id: z.string(),
   text: z.string(),
-  duration_ms: z.number(),
+  duration_ms: z.number().nullish(),
 });
 
 export interface AsrRemoteSchemaOptions {
@@ -199,7 +227,7 @@ export function registerAsrTool(
   const artifactBasePath = options.artifactBasePath ?? '/mcp/artifacts';
 
   const inputSchema = allowLocalFiles
-    ? asrInputSchema
+    ? buildAsrLocalInputSchema({ allowRemoteFileUrls })
     : buildAsrRemoteInputSchema({
         allowRemoteFileUrls,
         allowArtifacts,
@@ -215,8 +243,12 @@ export function registerAsrTool(
     .filter((part): part is string => part !== null)
     .join(', ');
 
+  const localSourcesNote = allowRemoteFileUrls
+    ? 'a local file_path, public file_url, or pure Base64 file_base64 (with filename)'
+    : 'a local file_path or pure Base64 file_base64 (with filename)';
+
   const description = allowLocalFiles
-    ? 'Transcribe an audio file into text using the DeepSeek ASR API. Accepts a local file_path, public file_url, or pure Base64 file_base64 (with filename). Supported formats: 16-bit PCM WAV (8/16/22.05/24/32/44.1/48 kHz) or Ogg Opus, mono or stereo (left channel recognized for stereo). Limits: 8 MiB, 120 seconds, 50 concurrent requests per account. Language is detected automatically.'
+    ? `Transcribe an audio file into text using the DeepSeek ASR API. Accepts ${localSourcesNote}. Supported formats: 16-bit PCM WAV (8/16/22.05/24/32/44.1/48 kHz) or Ogg Opus, mono or stereo (left channel recognized for stereo). Limits: 8 MiB, 120 seconds, 50 concurrent requests per account. Language is detected automatically.`
     : `Transcribe an audio file into text using the DeepSeek ASR API. Local file_path is disabled in HTTP mode; provide ${remoteTransferNote}. Supported formats: 16-bit PCM WAV (8/16/22.05/24/32/44.1/48 kHz) or Ogg Opus, mono or stereo (left channel recognized for stereo). Upstream limits: 8 MiB, 120 seconds, 50 concurrent requests per account. Language is detected automatically.`;
 
   server.registerTool(
@@ -232,10 +264,15 @@ export function registerAsrTool(
         openWorldHint: true,
       },
     },
-    async (rawInput: unknown) => {
+    async (rawInput: unknown, ctx?: ServerContext) => {
       const input = rawInput as AsrToolArgs;
       try {
-        const binary = await resolveBinaryInput({
+        const signal = ctx?.mcpReq?.signal;
+        // Require a DeepSeek API key before fetching remote file_url or reading local files.
+        client.requireApiKey();
+
+        const config = client.getConfig();
+        const binary = await resolveBinaryBlobInput({
           filePath: allowLocalFiles ? input.file_path : undefined,
           fileBase64: input.file_base64,
           fileUrl: allowRemoteFileUrls ? input.file_url : undefined,
@@ -243,21 +280,26 @@ export function registerAsrTool(
           filename: input.filename,
           allowLocalFiles,
           allowRemoteFileUrls,
+          allowedLocalDirs: config.allowedLocalDirs,
+          signal,
           remoteFileFetcher: options.remoteFileFetcher,
-          remoteFetchTimeoutMs: client.getConfig().timeoutMs,
+          remoteFetchTimeoutMs: config.timeoutMs,
           artifactStore: options.artifactStore,
           ownerKeyHash: options.artifactOwnerKeyHash,
           maxBytes: MAX_ASR_FILE_BYTES,
           label: 'ASR',
         });
 
+        const safeFilename = sanitizeFilename(binary.filename, MAX_FILENAME_BYTES);
+
         const formData = new FormData();
-        formData.append('file', new Blob([new Uint8Array(binary.data)]), binary.filename);
+        formData.append('file', binary.blob, safeFilename);
 
         const result = await client.requestMultipartJson<AsrResponse>(
           '/v1/tools/asr',
           formData,
-          client.getConfig().asrTimeoutMs,
+          config.asrTimeoutMs,
+          { signal },
         );
         return formatJsonResult(result);
       } catch (error) {

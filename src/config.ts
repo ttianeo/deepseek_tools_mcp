@@ -13,7 +13,11 @@ export const DEFAULT_ASR_TIMEOUT_MS = 180_000;
 export const DEFAULT_FILES_TIMEOUT_MS = 210_000;
 export const DEFAULT_INFERENCE_TIMEOUT_MS = 300_000;
 export const DEFAULT_TTS_MAX_INLINE_BYTES = 1_048_576; // 1 MiB
-export const DEFAULT_TTS_OUTPUT_DIR = path.join(os.tmpdir(), 'deepseek-tools-mcp-tts');
+export const DEFAULT_TTS_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
+export const DEFAULT_TTS_OUTPUT_DIR =
+  typeof process.getuid === 'function'
+    ? path.join(os.tmpdir(), `deepseek-tools-mcp-tts-${process.getuid()}`)
+    : path.join(os.tmpdir(), 'deepseek-tools-mcp-tts');
 export const DEFAULT_TRANSPORT: TransportMode = 'stdio';
 export const DEFAULT_HTTP_HOST = '127.0.0.1';
 export const DEFAULT_HTTP_PORT = 3000;
@@ -21,7 +25,11 @@ export const DEFAULT_HTTP_PATH = '/mcp';
 export const DEFAULT_HTTP_MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB
 export const DEFAULT_HTTP_MAX_TTS_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS = 100;
-export const DEFAULT_HTTP_HEADERS_TIMEOUT_MS = 15_000;
+export const DEFAULT_HTTP_HEADERS_TIMEOUT_MS = 66_000;
+export const DEFAULT_HTTP_BODY_TIMEOUT_MS = 30_000;
+export const DEFAULT_HTTP_ALLOW_INSECURE_NON_LOOPBACK = false;
+export const MAX_TIMEOUT_MS = 2_147_483_647; // Max 32-bit signed int (prevents Node.js TimeoutOverflowWarning)
+export const MAX_ARTIFACT_TTL_SECONDS = Math.floor(MAX_TIMEOUT_MS / 1000);
 export const DEFAULT_HTTP_LOG_LEVEL: LogLevel = 'info';
 export const DEFAULT_HTTP_LOG_FORMAT: LogFormat = 'text';
 export const DEFAULT_HTTP_METRICS_ENABLED = true;
@@ -60,7 +68,9 @@ export interface DeepSeekConfig {
   filesTimeoutMs: number;
   inferenceTimeoutMs: number;
   ttsOutputDir: string;
+  ttsMaxBytes: number;
   ttsMaxInlineBytes: number;
+  allowedLocalDirs?: string[];
 }
 
 function parseIntegerEnv(
@@ -68,19 +78,44 @@ function parseIntegerEnv(
   name: string,
   fallback: number,
   min: number,
+  max?: number,
 ): number {
   if (raw === undefined || raw.trim() === '') {
     return fallback;
   }
   const trimmed = raw.trim();
+  const rangeHint = max !== undefined ? `between ${min} and ${max}` : `>= ${min}`;
   if (!/^\d+$/.test(trimmed)) {
-    throw new Error(`Invalid environment variable ${name}: expected an integer >= ${min}, received "${raw}".`);
+    throw new Error(`Invalid environment variable ${name}: expected an integer ${rangeHint}, received "${raw}".`);
   }
   const parsed = Number.parseInt(trimmed, 10);
-  if (!Number.isSafeInteger(parsed) || parsed < min) {
-    throw new Error(`Invalid environment variable ${name}: expected an integer >= ${min}, received "${raw}".`);
+  if (!Number.isSafeInteger(parsed) || parsed < min || (max !== undefined && parsed > max)) {
+    throw new Error(`Invalid environment variable ${name}: expected an integer ${rangeHint}, received "${raw}".`);
   }
   return parsed;
+}
+
+function parseOptionalIntegerEnv(
+  raw: string | undefined,
+  name: string,
+  min: number,
+  max?: number,
+): number | undefined {
+  if (raw === undefined || raw.trim() === '') {
+    return undefined;
+  }
+  return parseIntegerEnv(raw, name, min, min, max);
+}
+
+function parsePathDelimitedList(raw: string | undefined): string[] | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const items = raw
+    .split(path.delimiter)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  return items.length > 0 ? items : undefined;
 }
 
 function normalizeBaseUrl(raw: string | undefined): string {
@@ -97,6 +132,12 @@ function normalizeBaseUrl(raw: string | undefined): string {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Invalid environment variable DEEPSEEK_BASE_URL: must use http or https protocol.`);
   }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new Error(`Invalid environment variable DEEPSEEK_BASE_URL: must not include embedded credentials.`);
+  }
+  if (parsed.search !== '' || parsed.hash !== '') {
+    throw new Error(`Invalid environment variable DEEPSEEK_BASE_URL: must not include query string or fragment.`);
+  }
   return value.replace(/\/+$/, '');
 }
 
@@ -112,29 +153,62 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): DeepSeekConfig
   return {
     apiKey: apiKey && apiKey.length > 0 ? apiKey : undefined,
     baseUrl: normalizeBaseUrl(env.DEEPSEEK_BASE_URL),
-    timeoutMs: parseIntegerEnv(env.DEEPSEEK_TIMEOUT_MS, 'DEEPSEEK_TIMEOUT_MS', DEFAULT_TIMEOUT_MS, 1),
-    ocrTimeoutMs: parseIntegerEnv(env.DEEPSEEK_OCR_TIMEOUT_MS, 'DEEPSEEK_OCR_TIMEOUT_MS', DEFAULT_OCR_TIMEOUT_MS, 1),
-    ttsTimeoutMs: parseIntegerEnv(env.DEEPSEEK_TTS_TIMEOUT_MS, 'DEEPSEEK_TTS_TIMEOUT_MS', DEFAULT_TTS_TIMEOUT_MS, 1),
-    asrTimeoutMs: parseIntegerEnv(env.DEEPSEEK_ASR_TIMEOUT_MS, 'DEEPSEEK_ASR_TIMEOUT_MS', DEFAULT_ASR_TIMEOUT_MS, 1),
+    timeoutMs: parseIntegerEnv(
+      env.DEEPSEEK_TIMEOUT_MS,
+      'DEEPSEEK_TIMEOUT_MS',
+      DEFAULT_TIMEOUT_MS,
+      1,
+      MAX_TIMEOUT_MS,
+    ),
+    ocrTimeoutMs: parseIntegerEnv(
+      env.DEEPSEEK_OCR_TIMEOUT_MS,
+      'DEEPSEEK_OCR_TIMEOUT_MS',
+      DEFAULT_OCR_TIMEOUT_MS,
+      1,
+      MAX_TIMEOUT_MS,
+    ),
+    ttsTimeoutMs: parseIntegerEnv(
+      env.DEEPSEEK_TTS_TIMEOUT_MS,
+      'DEEPSEEK_TTS_TIMEOUT_MS',
+      DEFAULT_TTS_TIMEOUT_MS,
+      1,
+      MAX_TIMEOUT_MS,
+    ),
+    asrTimeoutMs: parseIntegerEnv(
+      env.DEEPSEEK_ASR_TIMEOUT_MS,
+      'DEEPSEEK_ASR_TIMEOUT_MS',
+      DEFAULT_ASR_TIMEOUT_MS,
+      1,
+      MAX_TIMEOUT_MS,
+    ),
     filesTimeoutMs: parseIntegerEnv(
       env.DEEPSEEK_FILES_TIMEOUT_MS,
       'DEEPSEEK_FILES_TIMEOUT_MS',
       DEFAULT_FILES_TIMEOUT_MS,
       1,
+      MAX_TIMEOUT_MS,
     ),
     inferenceTimeoutMs: parseIntegerEnv(
       env.DEEPSEEK_INFERENCE_TIMEOUT_MS,
       'DEEPSEEK_INFERENCE_TIMEOUT_MS',
       DEFAULT_INFERENCE_TIMEOUT_MS,
       1,
+      MAX_TIMEOUT_MS,
     ),
     ttsOutputDir,
+    ttsMaxBytes: parseIntegerEnv(
+      env.DEEPSEEK_TTS_MAX_BYTES,
+      'DEEPSEEK_TTS_MAX_BYTES',
+      DEFAULT_TTS_MAX_BYTES,
+      1,
+    ),
     ttsMaxInlineBytes: parseIntegerEnv(
       env.DEEPSEEK_TTS_MAX_INLINE_BYTES,
       'DEEPSEEK_TTS_MAX_INLINE_BYTES',
       DEFAULT_TTS_MAX_INLINE_BYTES,
       0,
     ),
+    allowedLocalDirs: parsePathDelimitedList(env.DEEPSEEK_ALLOWED_LOCAL_DIRS),
   };
 }
 
@@ -148,12 +222,16 @@ export interface HttpServerConfig {
   allowedHosts?: string[];
   allowedOrigins?: string[];
   authToken?: string;
+  allowInsecureNonLoopback: boolean;
   maxBodyBytes: number;
+  headersTimeoutMs: number;
+  bodyTimeoutMs: number;
   maxTtsBytes: number;
   maxConcurrentRequests: number;
   artifactsEnabled: boolean;
   artifactTtlSeconds: number;
   artifactMaxTotalBytes: number;
+  artifactMaxOwnerBytes?: number;
   artifactMaxItemBytes: number;
   allowRemoteFileUrls: boolean;
   logLevel: LogLevel;
@@ -162,6 +240,8 @@ export interface HttpServerConfig {
   metricsPath: string;
   metricsAuthToken?: string;
 }
+
+export type HttpConfig = HttpServerConfig;
 
 export interface CliOptions {
   transport?: TransportMode;
@@ -294,7 +374,17 @@ export function isLoopbackHost(host: string): boolean {
   if (normalized === 'localhost' || normalized === '::1' || normalized === '0:0:0:0:0:0:0:1') {
     return true;
   }
-  return /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(normalized);
+  if (/^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(normalized)) {
+    return true;
+  }
+  if (normalized.includes(':')) {
+    try {
+      return new URL(`http://[${normalized}]`).hostname === '[::1]';
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export function parseCliArgs(argv: readonly string[]): CliOptions {
@@ -502,6 +592,12 @@ export function loadHttpConfig(
     }
   }
 
+  const allowInsecureNonLoopback = parseBooleanEnv(
+    env.MCP_HTTP_ALLOW_INSECURE_NON_LOOPBACK,
+    'MCP_HTTP_ALLOW_INSECURE_NON_LOOPBACK',
+    DEFAULT_HTTP_ALLOW_INSECURE_NON_LOOPBACK,
+  );
+
   return {
     host,
     port,
@@ -510,11 +606,26 @@ export function loadHttpConfig(
     allowedHosts: parseCommaSeparatedList(env.MCP_HTTP_ALLOWED_HOSTS),
     allowedOrigins: parseCommaSeparatedList(env.MCP_HTTP_ALLOWED_ORIGINS),
     authToken: authToken && authToken.length > 0 ? authToken : undefined,
+    allowInsecureNonLoopback,
     maxBodyBytes: parseIntegerEnv(
       env.MCP_HTTP_MAX_BODY_BYTES,
       'MCP_HTTP_MAX_BODY_BYTES',
       DEFAULT_HTTP_MAX_BODY_BYTES,
       1,
+    ),
+    headersTimeoutMs: parseIntegerEnv(
+      env.MCP_HTTP_HEADERS_TIMEOUT_MS,
+      'MCP_HTTP_HEADERS_TIMEOUT_MS',
+      DEFAULT_HTTP_HEADERS_TIMEOUT_MS,
+      1,
+      MAX_TIMEOUT_MS,
+    ),
+    bodyTimeoutMs: parseIntegerEnv(
+      env.MCP_HTTP_BODY_TIMEOUT_MS,
+      'MCP_HTTP_BODY_TIMEOUT_MS',
+      DEFAULT_HTTP_BODY_TIMEOUT_MS,
+      1,
+      MAX_TIMEOUT_MS,
     ),
     maxTtsBytes: parseIntegerEnv(
       env.MCP_HTTP_MAX_TTS_BYTES,
@@ -534,11 +645,17 @@ export function loadHttpConfig(
       'MCP_HTTP_ARTIFACT_TTL_SECONDS',
       DEFAULT_HTTP_ARTIFACT_TTL_SECONDS,
       1,
+      MAX_ARTIFACT_TTL_SECONDS,
     ),
     artifactMaxTotalBytes: parseIntegerEnv(
       env.MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES,
       'MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES',
       DEFAULT_HTTP_ARTIFACT_MAX_TOTAL_BYTES,
+      1,
+    ),
+    artifactMaxOwnerBytes: parseOptionalIntegerEnv(
+      env.MCP_HTTP_ARTIFACT_MAX_OWNER_BYTES,
+      'MCP_HTTP_ARTIFACT_MAX_OWNER_BYTES',
       1,
     ),
     artifactMaxItemBytes: parseIntegerEnv(

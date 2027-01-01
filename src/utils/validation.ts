@@ -2,6 +2,7 @@
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
 import {
+  MAX_FILENAME_BYTES,
   MAX_FUNCTION_NAME_LENGTH,
   MAX_STOP_SEQUENCES,
   MAX_STOP_SEQUENCE_BYTES,
@@ -47,10 +48,27 @@ export function validateHttpUrl(rawUrl: string, label = 'url'): string {
   return url;
 }
 
+const FILENAME_CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
+
 /**
- * Validate a bare filename (no directory traversal or path separators) for multipart uploads.
+ * Validate a bare filename (no directory traversal, path separators, control chars,
+ * or Windows drive colons) for multipart uploads and artifact storage.
  */
-export function sanitizeFilename(rawFilename: string, label = 'filename'): string {
+export function sanitizeFilename(
+  rawFilename: string,
+  labelOrMaxBytes: string | number = 'filename',
+  maxBytes: number = MAX_FILENAME_BYTES,
+): string {
+  const label = typeof labelOrMaxBytes === 'string' ? labelOrMaxBytes : 'filename';
+  const effectiveMaxBytes = typeof labelOrMaxBytes === 'number' ? labelOrMaxBytes : maxBytes;
+
+  if (rawFilename.includes('/') || rawFilename.includes('\\') || rawFilename.includes('\0')) {
+    throw new ValidationError(`Invalid ${label}: filename must not contain path separators or null bytes.`);
+  }
+  if (FILENAME_CONTROL_CHAR_REGEX.test(rawFilename)) {
+    throw new ValidationError(`Invalid ${label}: filename must not contain ASCII control characters.`);
+  }
+
   const trimmed = rawFilename.trim();
   if (trimmed.length === 0) {
     throw new ValidationError(`Invalid ${label}: filename must not be empty.`);
@@ -58,8 +76,14 @@ export function sanitizeFilename(rawFilename: string, label = 'filename'): strin
   if (trimmed === '.' || trimmed === '..') {
     throw new ValidationError(`Invalid ${label}: filename cannot be "." or "..".`);
   }
-  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('\0')) {
-    throw new ValidationError(`Invalid ${label}: filename must not contain path separators or null bytes.`);
+  if (trimmed.includes(':')) {
+    throw new ValidationError(`Invalid ${label}: filename must not contain ":" (drive-prefix or reserved separator).`);
+  }
+  const byteLength = Buffer.byteLength(trimmed, 'utf8');
+  if (byteLength > effectiveMaxBytes) {
+    throw new ValidationError(
+      `Invalid ${label}: filename UTF-8 byte length (${byteLength}) exceeds maximum of ${effectiveMaxBytes} bytes.`,
+    );
   }
   return trimmed;
 }

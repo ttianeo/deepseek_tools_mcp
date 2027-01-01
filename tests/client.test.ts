@@ -1,6 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
-import { DeepSeekApiError, DeepSeekClient, isRetryableHttpStatus } from '../src/client.js';
-import { loadConfig, type DeepSeekConfig } from '../src/config.js';
+import {
+  DeepSeekApiError,
+  DeepSeekClient,
+  isRetryableHttpStatus,
+  redactSecret,
+  type UpstreamApiCallEvent,
+} from '../src/client.js';
+import {
+  DEFAULT_TTS_MAX_BYTES,
+  MAX_TIMEOUT_MS,
+  loadConfig,
+  type DeepSeekConfig,
+} from '../src/config.js';
+import { formatErrorResult } from '../src/utils/results.js';
+import { ValidationError } from '../src/utils/validation.js';
+import path from 'node:path';
 
 function makeConfig(overrides: Partial<DeepSeekConfig> = {}): DeepSeekConfig {
   return {
@@ -13,6 +27,7 @@ function makeConfig(overrides: Partial<DeepSeekConfig> = {}): DeepSeekConfig {
     filesTimeoutMs: 5_000,
     inferenceTimeoutMs: 5_000,
     ttsOutputDir: '/tmp/deepseek-tts-test',
+    ttsMaxBytes: DEFAULT_TTS_MAX_BYTES,
     ttsMaxInlineBytes: 1_024,
     ...overrides,
   };
@@ -35,9 +50,39 @@ describe('loadConfig', () => {
 
   it('rejects invalid numeric or URL environment variables', () => {
     expect(() => loadConfig({ DEEPSEEK_TIMEOUT_MS: '0' })).toThrow(/DEEPSEEK_TIMEOUT_MS/);
+    expect(() => loadConfig({ DEEPSEEK_TIMEOUT_MS: String(MAX_TIMEOUT_MS + 1) })).toThrow(/DEEPSEEK_TIMEOUT_MS/);
     expect(() => loadConfig({ DEEPSEEK_INFERENCE_TIMEOUT_MS: '0' })).toThrow(/DEEPSEEK_INFERENCE_TIMEOUT_MS/);
+    expect(() => loadConfig({ DEEPSEEK_INFERENCE_TIMEOUT_MS: String(MAX_TIMEOUT_MS + 1) })).toThrow(
+      /DEEPSEEK_INFERENCE_TIMEOUT_MS/,
+    );
+    expect(() => loadConfig({ DEEPSEEK_TTS_MAX_BYTES: '0' })).toThrow(/DEEPSEEK_TTS_MAX_BYTES/);
     expect(() => loadConfig({ DEEPSEEK_TTS_MAX_INLINE_BYTES: '-1' })).toThrow(/DEEPSEEK_TTS_MAX_INLINE_BYTES/);
     expect(() => loadConfig({ DEEPSEEK_BASE_URL: 'ftp://example.com' })).toThrow(/DEEPSEEK_BASE_URL/);
+    expect(() => loadConfig({ DEEPSEEK_BASE_URL: 'https://user:pass@api.deepseek.com' })).toThrow(
+      /credentials/i,
+    );
+    expect(() => loadConfig({ DEEPSEEK_BASE_URL: 'https://api.deepseek.com?foo=bar' })).toThrow(
+      /query string or fragment/i,
+    );
+    expect(() => loadConfig({ DEEPSEEK_BASE_URL: 'https://api.deepseek.com#section' })).toThrow(
+      /query string or fragment/i,
+    );
+  });
+
+  it('parses DEEPSEEK_ALLOWED_LOCAL_DIRS and DEEPSEEK_TTS_MAX_BYTES', () => {
+    const defaults = loadConfig({});
+    expect(defaults.allowedLocalDirs).toBeUndefined();
+    expect(defaults.ttsMaxBytes).toBe(DEFAULT_TTS_MAX_BYTES);
+
+    const emptyDirs = loadConfig({ DEEPSEEK_ALLOWED_LOCAL_DIRS: `  ${path.delimiter}  ` });
+    expect(emptyDirs.allowedLocalDirs).toBeUndefined();
+
+    const custom = loadConfig({
+      DEEPSEEK_ALLOWED_LOCAL_DIRS: ` /tmp/a ${path.delimiter}${path.delimiter} /tmp/b `,
+      DEEPSEEK_TTS_MAX_BYTES: '1048576',
+    });
+    expect(custom.allowedLocalDirs).toEqual(['/tmp/a', '/tmp/b']);
+    expect(custom.ttsMaxBytes).toBe(1_048_576);
   });
 });
 
@@ -206,5 +251,185 @@ describe('DeepSeekClient', () => {
     const headers = fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>;
     expect(headers['anthropic-beta']).toBe('files-api-2025-04-14');
     expect(headers.Authorization).toBe('Bearer sk-test-secret-value');
+  });
+
+  it('exposes hasApiKey, requireApiKey, redactErrorText, redactSecret, and rawBody support', async () => {
+    expect(redactSecret('leak sk-abc and sk-abc', 'sk-abc')).toBe('leak [REDACTED] and [REDACTED]');
+    expect(redactSecret('unchanged', undefined)).toBe('unchanged');
+
+    const noKeyClient = new DeepSeekClient(makeConfig({ apiKey: undefined }));
+    expect(noKeyClient.hasApiKey()).toBe(false);
+    expect(() => noKeyClient.requireApiKey()).toThrow(/DEEPSEEK_API_KEY/);
+
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    );
+    const client = new DeepSeekClient(makeConfig(), fetchMock);
+    expect(client.hasApiKey()).toBe(true);
+    expect(client.requireApiKey()).toBe('sk-test-secret-value');
+    expect(client.redactErrorText('oops sk-test-secret-value')).toBe('oops [REDACTED]');
+
+    const rawBody = '{"preSerialized":true}';
+    await client.requestJson('/v1/tools/search', { method: 'POST', rawBody });
+    expect(fetchMock.mock.calls[0]?.[1]?.body).toBe(rawBody);
+    expect((fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>)['Content-Type']).toBe(
+      'application/json',
+    );
+  });
+
+  it('distinguishes caller AbortSignal cancellation from upstream timeout', async () => {
+    const events: UpstreamApiCallEvent[] = [];
+    const controller = new AbortController();
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation((_url, init) => {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('The operation was aborted.', 'AbortError'));
+        });
+      });
+    });
+
+    const client = new DeepSeekClient(makeConfig({ timeoutMs: 5_000 }), fetchMock, {
+      onApiCall: (event) => events.push(event),
+    });
+
+    const pending = client.requestJson('/models', { signal: controller.signal });
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({
+      retryable: false,
+      message: expect.stringContaining('aborted'),
+    });
+    expect(events[0]?.outcome).toBe('aborted');
+    expect(events[0]?.retryable).toBe(false);
+
+    // Pre-aborted signal never invokes fetch
+    const fetchMock2 = vi.fn<typeof fetch>();
+    const client2 = new DeepSeekClient(makeConfig(), fetchMock2);
+    await expect(client2.requestJson('/models', { signal: controller.signal })).rejects.toMatchObject({
+      retryable: false,
+    });
+    expect(fetchMock2).not.toHaveBeenCalled();
+  });
+
+  it('classifies undici UND_ERR_HEADERS_TIMEOUT and UND_ERR_BODY_TIMEOUT as retryable timeouts', async () => {
+    const events: UpstreamApiCallEvent[] = [];
+    const headersTimeoutErr = Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('Headers Timeout Error'), { code: 'UND_ERR_HEADERS_TIMEOUT' }),
+    });
+    const fetchMock = vi.fn<typeof fetch>().mockRejectedValue(headersTimeoutErr);
+
+    const client = new DeepSeekClient(makeConfig(), fetchMock, {
+      onApiCall: (event) => events.push(event),
+    });
+
+    await expect(client.requestJson('/chat/completions', { method: 'POST', body: {} })).rejects.toMatchObject({
+      retryable: true,
+      code: 'UND_ERR_HEADERS_TIMEOUT',
+      message: expect.stringContaining('UND_ERR_HEADERS_TIMEOUT'),
+    });
+    expect(events[0]).toMatchObject({
+      outcome: 'timeout',
+      retryable: true,
+      errorCode: 'UND_ERR_HEADERS_TIMEOUT',
+    });
+  });
+
+  it('catches response.text() read failures and throws redacted DeepSeekApiError', async () => {
+    const badResponse = {
+      ok: true,
+      status: 200,
+      text: () => Promise.reject(new Error('socket dropped with sk-test-secret-value')),
+    } as unknown as Response;
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(badResponse);
+    const events: UpstreamApiCallEvent[] = [];
+    const client = new DeepSeekClient(makeConfig(), fetchMock, {
+      onApiCall: (event) => events.push(event),
+    });
+
+    let caught: unknown;
+    try {
+      await client.requestJson('/models');
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(DeepSeekApiError);
+    expect((caught as DeepSeekApiError).retryable).toBe(true);
+    expect((caught as DeepSeekApiError).status).toBe(200);
+    expect((caught as DeepSeekApiError).message).toContain('[REDACTED]');
+    expect((caught as DeepSeekApiError).message).not.toContain('sk-test-secret-value');
+    expect(events[0]?.outcome).toBe('network_error');
+  });
+
+  it('emits onApiCall only after requestStreamWithConsumer settles and redacts mid-stream errors', async () => {
+    const events: UpstreamApiCallEvent[] = [];
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('audio-bytes', { status: 200 }))
+      .mockResolvedValueOnce(new Response('partial', { status: 200 }))
+      .mockResolvedValueOnce(new Response('oversized', { status: 200 }));
+
+    const client = new DeepSeekClient(makeConfig(), fetchMock, {
+      onApiCall: (event) => events.push(event),
+    });
+
+    let observedEventsDuringConsumer = -1;
+    const consumed = await client.requestStreamWithConsumer('/v1/tools/tts', { text: 'hi' }, 5_000, async (res) => {
+      observedEventsDuringConsumer = events.length;
+      return res.text();
+    });
+    expect(consumed).toBe('audio-bytes');
+    expect(observedEventsDuringConsumer).toBe(0);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ outcome: 'ok', status: 200, normalizedPath: '/v1/tools/tts' });
+
+    // Mid-stream network error is redacted and recorded as network_error
+    await expect(
+      client.requestStreamWithConsumer('/v1/tools/tts', { text: 'hi' }, 5_000, async () => {
+        throw new Error('stream failed echoing sk-test-secret-value');
+      }),
+    ).rejects.toMatchObject({
+      retryable: true,
+      message: expect.stringContaining('[REDACTED]'),
+    });
+    expect(events[1]?.outcome).toBe('network_error');
+
+    // ValidationError inside consumer preserves ValidationError and records upstream ok (HTTP 200)
+    await expect(
+      client.requestStreamWithConsumer('/v1/tools/tts', { text: 'hi' }, 5_000, async () => {
+        throw new ValidationError('TTS audio exceeds maximum allowed (64 bytes).');
+      }),
+    ).rejects.toBeInstanceOf(ValidationError);
+    expect(events[2]).toMatchObject({ outcome: 'ok', status: 200, retryable: false });
+  });
+});
+
+describe('formatErrorResult', () => {
+  it('formats TimeoutError, AbortError, and non-Error throws without leaking secrets', () => {
+    const secret = 'sk-super-secret-for-format-test';
+
+    const timeoutRes = formatErrorResult(
+      new DOMException(`timed out calling ${secret}`, 'TimeoutError'),
+      [secret],
+    );
+    expect(timeoutRes.isError).toBe(true);
+    expect(timeoutRes.content[0]?.text).toContain('Request timed out');
+    expect(timeoutRes.content[0]?.text).toContain('[REDACTED]');
+    expect(timeoutRes.content[0]?.text).not.toContain(secret);
+
+    const abortRes = formatErrorResult(
+      new DOMException(`aborted ${secret}`, 'AbortError'),
+      [secret],
+    );
+    expect(abortRes.content[0]?.text).toContain('Request was aborted');
+    expect(abortRes.content[0]?.text).not.toContain(secret);
+
+    const stringRes = formatErrorResult(`raw failure ${secret}`, [secret]);
+    expect(stringRes.content[0]?.text).toBe('raw failure [REDACTED]');
+
+    const objRes = formatErrorResult({ message: `obj error ${secret}` }, [secret]);
+    expect(objRes.content[0]?.text).toBe('obj error [REDACTED]');
+
+    const emptyObjRes = formatErrorResult({});
+    expect(emptyObjRes.content[0]?.text).toBe('Unexpected error.');
   });
 });

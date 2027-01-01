@@ -6,6 +6,11 @@ import { ValidationError, sanitizeFilename } from './utils/validation.js';
 
 export const ARTIFACT_ID_PREFIX = 'art_';
 const ARTIFACT_ID_PATTERN = /^art_[A-Za-z0-9_-]{16,128}$/;
+const MIME_ESSENCE_REGEX = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i;
+const MAX_MIME_LENGTH = 128;
+
+// Per-process random 32-byte key for keyed HMAC-SHA256 owner hashing.
+const PROCESS_OWNER_HMAC_KEY = crypto.randomBytes(32);
 
 export interface ArtifactEntry {
   readonly id: string;
@@ -29,6 +34,7 @@ export interface ArtifactMetadata {
 export interface ArtifactStoreOptions {
   maxTotalBytes: number;
   maxItemBytes: number;
+  maxOwnerBytes?: number;
   ttlMs: number;
   sweepIntervalMs?: number;
   now?: () => number;
@@ -42,11 +48,12 @@ export interface PutArtifactInput {
 }
 
 /**
- * Compute a one-way SHA-256 digest of a client API key so in-memory artifacts
- * are isolated per caller without ever retaining the raw secret in memory.
+ * Compute a keyed HMAC-SHA256 digest of a client API key using a per-process
+ * random 32-byte secret so in-memory artifacts are isolated per caller without
+ * retaining raw credentials or exposing unsalted hashes.
  */
 export function hashOwnerApiKey(apiKey: string): string {
-  return crypto.createHash('sha256').update(apiKey, 'utf8').digest('hex');
+  return crypto.createHmac('sha256', PROCESS_OWNER_HMAC_KEY).update(apiKey, 'utf8').digest('hex');
 }
 
 export function isValidArtifactId(id: string): boolean {
@@ -60,6 +67,14 @@ function constantTimeHexEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
 }
 
+function normalizeArtifactMimeType(rawMimeType: string): string {
+  const essence = rawMimeType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  if (essence.length > 0 && essence.length <= MAX_MIME_LENGTH && MIME_ESSENCE_REGEX.test(essence)) {
+    return essence;
+  }
+  return 'application/octet-stream';
+}
+
 /**
  * Bounded, zero-disk in-memory store for short-lived binary artifacts in
  * Streamable HTTP mode (TTS downloads, TTS -> ASR pipelines, and large binary
@@ -67,8 +82,10 @@ function constantTimeHexEqual(a: string, b: string): boolean {
  */
 export class ArtifactStore {
   private readonly entries = new Map<string, ArtifactEntry>();
+  private readonly ownerBytes = new Map<string, number>();
   private readonly maxTotalBytes: number;
   private readonly maxItemBytes: number;
+  private readonly maxOwnerBytes: number;
   private readonly ttlMs: number;
   private readonly now: () => number;
   private totalBytes = 0;
@@ -82,16 +99,30 @@ export class ArtifactStore {
     if (!Number.isSafeInteger(options.maxItemBytes) || options.maxItemBytes < 1) {
       throw new Error('ArtifactStore maxItemBytes must be a positive integer.');
     }
+    if (
+      options.maxOwnerBytes !== undefined &&
+      (!Number.isSafeInteger(options.maxOwnerBytes) || options.maxOwnerBytes < 1)
+    ) {
+      throw new Error('ArtifactStore maxOwnerBytes must be a positive integer.');
+    }
     if (!Number.isSafeInteger(options.ttlMs) || options.ttlMs < 1) {
       throw new Error('ArtifactStore ttlMs must be a positive integer.');
     }
 
     this.maxTotalBytes = options.maxTotalBytes;
     this.maxItemBytes = options.maxItemBytes;
+    this.maxOwnerBytes =
+      options.maxOwnerBytes !== undefined
+        ? Math.min(options.maxOwnerBytes, options.maxTotalBytes)
+        : Math.min(
+            this.maxTotalBytes,
+            Math.max(this.maxItemBytes, Math.floor(this.maxTotalBytes / 2)),
+          );
     this.ttlMs = options.ttlMs;
     this.now = options.now ?? (() => Date.now());
 
-    const sweepIntervalMs = options.sweepIntervalMs ?? Math.min(60_000, Math.max(1_000, Math.floor(options.ttlMs / 2)));
+    const sweepIntervalMs =
+      options.sweepIntervalMs ?? Math.min(60_000, Math.max(1_000, Math.floor(options.ttlMs / 2)));
     if (sweepIntervalMs > 0) {
       this.sweepTimer = setInterval(() => {
         this.purgeExpired();
@@ -101,15 +132,55 @@ export class ArtifactStore {
   }
 
   getMaxItemBytes(): number {
-    return Math.min(this.maxItemBytes, this.maxTotalBytes);
+    return Math.min(this.maxItemBytes, this.maxTotalBytes, this.maxOwnerBytes);
   }
 
   getMaxTotalBytes(): number {
     return this.maxTotalBytes;
   }
 
+  getMaxOwnerBytes(): number {
+    return this.maxOwnerBytes;
+  }
+
   getTtlMs(): number {
     return this.ttlMs;
+  }
+
+  private removeEntry(id: string, entry: ArtifactEntry): void {
+    this.entries.delete(id);
+    this.totalBytes = Math.max(0, this.totalBytes - entry.data.byteLength);
+    const prevOwnerBytes = this.ownerBytes.get(entry.ownerKeyHash) ?? 0;
+    const nextOwnerBytes = prevOwnerBytes - entry.data.byteLength;
+    if (nextOwnerBytes <= 0) {
+      this.ownerBytes.delete(entry.ownerKeyHash);
+    } else {
+      this.ownerBytes.set(entry.ownerKeyHash, nextOwnerBytes);
+    }
+  }
+
+  private evictOldestForOwner(ownerKeyHash: string): boolean {
+    for (const [id, entry] of this.entries) {
+      if (constantTimeHexEqual(entry.ownerKeyHash, ownerKeyHash)) {
+        this.removeEntry(id, entry);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private evictOldestGlobal(): boolean {
+    const oldestKey = this.entries.keys().next().value;
+    if (oldestKey === undefined) {
+      return false;
+    }
+    const oldest = this.entries.get(oldestKey);
+    if (oldest) {
+      this.removeEntry(oldestKey, oldest);
+    } else {
+      this.entries.delete(oldestKey);
+    }
+    return true;
   }
 
   purgeExpired(): number {
@@ -117,13 +188,9 @@ export class ArtifactStore {
     let removed = 0;
     for (const [id, entry] of this.entries) {
       if (entry.expiresAt <= current) {
-        this.entries.delete(id);
-        this.totalBytes -= entry.data.byteLength;
+        this.removeEntry(id, entry);
         removed += 1;
       }
-    }
-    if (this.totalBytes < 0) {
-      this.totalBytes = 0;
     }
     return removed;
   }
@@ -143,24 +210,28 @@ export class ArtifactStore {
     }
 
     const safeFilename = sanitizeFilename(input.filename, 'filename');
-    const mimeType = input.mimeType.trim() || 'application/octet-stream';
+    const mimeType = normalizeArtifactMimeType(input.mimeType);
 
     this.purgeExpired();
 
-    // Evict oldest entries (Map insertion order) until the new item fits.
-    while (this.totalBytes + input.data.byteLength > this.maxTotalBytes && this.entries.size > 0) {
-      const oldestKey = this.entries.keys().next().value;
-      if (oldestKey === undefined) {
+    // 1. Enforce per-owner byte cap by evicting the requesting owner's oldest entries first.
+    while (
+      (this.ownerBytes.get(input.ownerKeyHash) ?? 0) + input.data.byteLength > this.maxOwnerBytes
+    ) {
+      if (!this.evictOldestForOwner(input.ownerKeyHash)) {
         break;
       }
-      const oldest = this.entries.get(oldestKey);
-      this.entries.delete(oldestKey);
-      if (oldest) {
-        this.totalBytes -= oldest.data.byteLength;
-      }
     }
-    if (this.totalBytes < 0) {
-      this.totalBytes = 0;
+
+    // 2. Enforce global byte cap: prefer evicting the requesting owner's own oldest entries
+    // before falling back to globally oldest entries from other owners.
+    while (this.totalBytes + input.data.byteLength > this.maxTotalBytes && this.entries.size > 0) {
+      if (this.evictOldestForOwner(input.ownerKeyHash)) {
+        continue;
+      }
+      if (!this.evictOldestGlobal()) {
+        break;
+      }
     }
 
     const createdAtMs = this.now();
@@ -179,6 +250,10 @@ export class ArtifactStore {
 
     this.entries.set(id, entry);
     this.totalBytes += input.data.byteLength;
+    this.ownerBytes.set(
+      input.ownerKeyHash,
+      (this.ownerBytes.get(input.ownerKeyHash) ?? 0) + input.data.byteLength,
+    );
 
     return {
       artifact_id: id,
@@ -200,8 +275,7 @@ export class ArtifactStore {
       return undefined;
     }
     if (entry.expiresAt <= this.now()) {
-      this.entries.delete(trimmed);
-      this.totalBytes = Math.max(0, this.totalBytes - entry.data.byteLength);
+      this.removeEntry(trimmed, entry);
       return undefined;
     }
     if (!constantTimeHexEqual(entry.ownerKeyHash, ownerKeyHash)) {
@@ -215,8 +289,7 @@ export class ArtifactStore {
     if (!entry) {
       return false;
     }
-    this.entries.delete(entry.id);
-    this.totalBytes = Math.max(0, this.totalBytes - entry.data.byteLength);
+    this.removeEntry(entry.id, entry);
     return true;
   }
 
@@ -239,6 +312,7 @@ export class ArtifactStore {
       this.sweepTimer = undefined;
     }
     this.entries.clear();
+    this.ownerBytes.clear();
     this.totalBytes = 0;
   }
 }

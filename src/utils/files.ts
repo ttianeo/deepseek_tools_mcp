@@ -1,12 +1,32 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-import { randomUUID } from 'node:crypto';
-import { createWriteStream, openAsBlob } from 'node:fs';
-import { mkdir, readFile, rename, rm, stat } from 'node:fs/promises';
+import { randomBytes, randomUUID } from 'node:crypto';
+import {
+  constants as fsConstants,
+  createWriteStream,
+  lstatSync,
+  openAsBlob,
+  readlinkSync,
+  realpathSync,
+} from 'node:fs';
+import {
+  copyFile,
+  link,
+  lstat,
+  mkdir,
+  open,
+  readlink,
+  realpath,
+  rename,
+  rm,
+  stat,
+} from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
 import type { ArtifactStore } from '../artifacts.js';
 import type { TtsFormat } from '../types.js';
 import { fetchRemoteFile, type RemoteFileFetcher } from './remote-fetch.js';
@@ -14,6 +34,307 @@ import { ValidationError, sanitizeFilename } from './validation.js';
 
 const STANDARD_BASE64_REGEX = /^[A-Za-z0-9+/]*={0,2}$/;
 const IMAGE_MAGIC_HEADER_BYTES = 12;
+const PATH_CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
+const WINDOWS_INVALID_FILENAME_CHARS = /[<>:"|?*]/;
+const WINDOWS_RESERVED_DEVICE_NAME = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9]|LPT[1-9])(?:\..*)?$/i;
+const WINDOWS_DEVICE_NAMESPACE_REGEX = /^(?:\\\\[.?]\\|\/\/[.?]\/)/;
+const WINDOWS_UNC_PATH_REGEX = /^\\\\[^\\]/;
+const OPEN_READ_FLAGS =
+  fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+const WIN32_RENAME_RETRY_DELAYS_MS = [50, 100, 200] as const;
+const WIN32_RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const WIN32_RETRYABLE_LINK_CODES = new Set(['EBUSY', 'EACCES']);
+const LINK_FALLBACK_COPY_CODES = new Set([
+  'EXDEV',
+  'ENOTSUP',
+  'EOPNOTSUPP',
+  'EINVAL',
+  'EPERM',
+  'EMLINK',
+]);
+
+function createLocalAbortError(label: string, signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error) {
+    return reason;
+  }
+  const err = new Error(`Operation for ${label} was aborted.`);
+  err.name = 'AbortError';
+  return err;
+}
+
+interface NormalizeLocalFilePathOptions {
+  allowedLocalDirs?: readonly string[];
+  allowUncForAllowlistEntry?: boolean;
+}
+
+function isWindowsDeviceNamespacePath(p: string): boolean {
+  return WINDOWS_DEVICE_NAMESPACE_REGEX.test(p);
+}
+
+function isWindowsUncPath(p: string): boolean {
+  return WINDOWS_UNC_PATH_REGEX.test(p) && !isWindowsDeviceNamespacePath(p);
+}
+
+function isUncPathLexicallyAllowed(
+  uncPath: string,
+  allowedLocalDirs: readonly string[] | undefined,
+): boolean {
+  if (!allowedLocalDirs || allowedLocalDirs.length === 0) {
+    return false;
+  }
+  for (const dir of allowedLocalDirs) {
+    const trimmed = dir.trim();
+    if (trimmed.length === 0 || /^file:\/\//i.test(trimmed)) {
+      continue;
+    }
+    const resolvedDir = path.resolve(trimmed);
+    if (!isWindowsUncPath(resolvedDir)) {
+      continue;
+    }
+    if (isPathInsideDir(uncPath, resolvedDir)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolve a local path string (supporting `file://` URIs via `fileURLToPath`) into an absolute path.
+ * Rejects remote `file://` hosts on all platforms, and on Windows rejects device namespace paths
+ * and UNC paths unless lexically matched by `allowedLocalDirs`.
+ */
+function normalizeLocalFilePath(
+  rawPath: string,
+  label: string,
+  options?: NormalizeLocalFilePathOptions,
+): string {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) {
+    throw new ValidationError(`Invalid ${label}: file path must not be empty.`);
+  }
+
+  let resolved: string;
+  if (/^file:\/\//i.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch (error) {
+      throw new ValidationError(
+        `Invalid ${label}: malformed file:// URI "${trimmed}": ${(error as Error).message}`,
+      );
+    }
+    if (parsed.hostname !== '' && parsed.hostname.toLowerCase() !== 'localhost') {
+      throw new ValidationError(
+        `Invalid ${label}: remote file:// host "${parsed.hostname}" is not allowed.`,
+      );
+    }
+    try {
+      resolved = path.resolve(fileURLToPath(parsed));
+    } catch (error) {
+      throw new ValidationError(
+        `Invalid ${label}: malformed file:// URI "${trimmed}": ${(error as Error).message}`,
+      );
+    }
+  } else {
+    resolved = path.resolve(trimmed);
+  }
+
+  if (process.platform === 'win32') {
+    if (isWindowsDeviceNamespacePath(trimmed) || isWindowsDeviceNamespacePath(resolved)) {
+      throw new ValidationError(
+        `Invalid ${label}: Windows device namespace paths are not allowed.`,
+      );
+    }
+    if (
+      !options?.allowUncForAllowlistEntry &&
+      isWindowsUncPath(resolved) &&
+      !isUncPathLexicallyAllowed(resolved, options?.allowedLocalDirs)
+    ) {
+      throw new ValidationError(
+        `Invalid ${label}: Windows UNC paths are not allowed unless explicitly permitted in DEEPSEEK_ALLOWED_LOCAL_DIRS.`,
+      );
+    }
+  }
+
+  return resolved;
+}
+
+function isPathInsideDir(canonicalTarget: string, canonicalDir: string): boolean {
+  const normalizedTarget =
+    process.platform === 'win32' ? canonicalTarget.toLowerCase() : canonicalTarget;
+  const normalizedDir =
+    process.platform === 'win32' ? canonicalDir.toLowerCase() : canonicalDir;
+  const rel = path.relative(normalizedDir, normalizedTarget);
+  if (rel === '') {
+    return true;
+  }
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return false;
+  }
+  return true;
+}
+
+async function resolveCanonicalPathWithAncestor(resolvedPath: string): Promise<string> {
+  try {
+    return await realpath(resolvedPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      throw error;
+    }
+  }
+
+  // Handle a dangling symlink at resolvedPath itself by following its link target.
+  try {
+    const linkStats = await lstat(resolvedPath);
+    if (linkStats.isSymbolicLink()) {
+      const linkTarget = await readlink(resolvedPath);
+      const resolvedLinkTarget = path.resolve(path.dirname(resolvedPath), linkTarget);
+      if (resolvedLinkTarget !== resolvedPath) {
+        return await resolveCanonicalPathWithAncestor(resolvedLinkTarget);
+      }
+    }
+  } catch {
+    // Not a symlink; proceed with nearest existing ancestor.
+  }
+
+  const trailingSegments: string[] = [];
+  let cursor = resolvedPath;
+  while (true) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return resolvedPath;
+    }
+    trailingSegments.push(path.basename(cursor));
+    cursor = parent;
+    try {
+      const canonicalAncestor = await realpath(cursor);
+      return path.join(canonicalAncestor, ...trailingSegments.reverse());
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw error;
+      }
+    }
+  }
+}
+
+function resolveCanonicalPathWithAncestorSync(resolvedPath: string): string {
+  try {
+    return realpathSync(resolvedPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      throw error;
+    }
+  }
+
+  try {
+    const linkStats = lstatSync(resolvedPath);
+    if (linkStats.isSymbolicLink()) {
+      const linkTarget = readlinkSync(resolvedPath);
+      const resolvedLinkTarget = path.resolve(path.dirname(resolvedPath), linkTarget);
+      if (resolvedLinkTarget !== resolvedPath) {
+        return resolveCanonicalPathWithAncestorSync(resolvedLinkTarget);
+      }
+    }
+  } catch {
+    // Not a symlink; proceed with nearest existing ancestor.
+  }
+
+  const trailingSegments: string[] = [];
+  let cursor = resolvedPath;
+  while (true) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return resolvedPath;
+    }
+    trailingSegments.push(path.basename(cursor));
+    cursor = parent;
+    try {
+      const canonicalAncestor = realpathSync(cursor);
+      return path.join(canonicalAncestor, ...trailingSegments.reverse());
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw error;
+      }
+    }
+  }
+}
+
+async function assertPathWithinAllowedDirs(
+  resolvedPath: string,
+  allowedLocalDirs: readonly string[] | undefined,
+  label: string,
+): Promise<void> {
+  if (!allowedLocalDirs || allowedLocalDirs.length === 0) {
+    return;
+  }
+
+  const canonicalTarget = await resolveCanonicalPathWithAncestor(resolvedPath);
+  const canonicalAllowedDirs: string[] = [];
+  for (const dir of allowedLocalDirs) {
+    const trimmed = dir.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const resolvedDir = normalizeLocalFilePath(trimmed, 'allowedLocalDirs', {
+      allowUncForAllowlistEntry: true,
+    });
+    canonicalAllowedDirs.push(await resolveCanonicalPathWithAncestor(resolvedDir));
+  }
+
+  if (canonicalAllowedDirs.length === 0) {
+    return;
+  }
+
+  const allowed = canonicalAllowedDirs.some((allowedDir) =>
+    isPathInsideDir(canonicalTarget, allowedDir),
+  );
+  if (!allowed) {
+    throw new ValidationError(
+      `Invalid ${label}: path "${resolvedPath}" is outside the allowed local directories.`,
+    );
+  }
+}
+
+function assertPathWithinAllowedDirsSync(
+  resolvedPath: string,
+  allowedLocalDirs: readonly string[] | undefined,
+  label: string,
+): void {
+  if (!allowedLocalDirs || allowedLocalDirs.length === 0) {
+    return;
+  }
+
+  const canonicalTarget = resolveCanonicalPathWithAncestorSync(resolvedPath);
+  const canonicalAllowedDirs: string[] = [];
+  for (const dir of allowedLocalDirs) {
+    const trimmed = dir.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const resolvedDir = normalizeLocalFilePath(trimmed, 'allowedLocalDirs', {
+      allowUncForAllowlistEntry: true,
+    });
+    canonicalAllowedDirs.push(resolveCanonicalPathWithAncestorSync(resolvedDir));
+  }
+
+  if (canonicalAllowedDirs.length === 0) {
+    return;
+  }
+
+  const allowed = canonicalAllowedDirs.some((allowedDir) =>
+    isPathInsideDir(canonicalTarget, allowedDir),
+  );
+  if (!allowed) {
+    throw new ValidationError(
+      `Invalid ${label}: path "${resolvedPath}" is outside the allowed local directories.`,
+    );
+  }
+}
 
 /**
  * Detect whether raw leading bytes match a supported image format (JPEG, PNG, GIF, WebP).
@@ -67,7 +388,12 @@ export function isSupportedImageMagic(header: Uint8Array): boolean {
   return false;
 }
 
-function validateAndCleanBase64(
+/**
+ * Validate standard Base64 input (rejecting data: URIs, URL-safe alphabet, and oversized
+ * payloads) and return the whitespace-stripped Base64 string and expected decoded byte count
+ * without decoding the full buffer.
+ */
+export function validateAndCleanBase64(
   raw: string,
   maxBytes: number,
   label: string,
@@ -110,44 +436,85 @@ function peekBase64Header(cleaned: string, maxHeaderBytes: number): Uint8Array {
   return Buffer.from(prefix, 'base64').subarray(0, maxHeaderBytes);
 }
 
-async function statRegularFileWithLimit(
-  filePath: string,
-  maxBytes: number,
-  label: string,
-): Promise<{ size: number; filename: string; resolvedPath: string }> {
-  const trimmed = filePath.trim();
-  if (trimmed.length === 0) {
-    throw new ValidationError(`Invalid ${label}: file path must not be empty.`);
-  }
+export interface LocalFileAccessOptions {
+  allowedLocalDirs?: readonly string[];
+  signal?: AbortSignal;
+  validateSize?: (byteLength: number, readHeader: () => Promise<Uint8Array>) => Promise<void>;
+}
 
-  const resolvedPath = path.resolve(trimmed);
-  let stats;
+async function openRegularFileReadOnly(
+  resolvedPath: string,
+  label: string,
+): Promise<Awaited<ReturnType<typeof open>>> {
   try {
-    stats = await stat(resolvedPath);
+    return await open(resolvedPath, OPEN_READ_FLAGS);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') {
       throw new ValidationError(`Invalid ${label}: file not found at "${resolvedPath}".`);
     }
+    if (code === 'ELOOP') {
+      throw new ValidationError(`Invalid ${label}: "${resolvedPath}" must not be a symlink.`);
+    }
+    if (code === 'ENXIO' || code === 'EWOULDBLOCK' || code === 'EAGAIN') {
+      throw new ValidationError(`Invalid ${label}: "${resolvedPath}" is not a regular file.`);
+    }
+    if (code === 'EISDIR' || (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES'))) {
+      try {
+        const s = await stat(resolvedPath);
+        if (!s.isFile()) {
+          throw new ValidationError(`Invalid ${label}: "${resolvedPath}" is not a regular file.`);
+        }
+      } catch (statError) {
+        if (statError instanceof ValidationError) {
+          throw statError;
+        }
+      }
+    }
     throw new ValidationError(
       `Invalid ${label}: unable to access "${resolvedPath}": ${(error as Error).message}`,
     );
   }
+}
 
-  if (!stats.isFile()) {
-    throw new ValidationError(`Invalid ${label}: "${resolvedPath}" is not a regular file.`);
-  }
-  if (stats.size > maxBytes) {
-    throw new ValidationError(
-      `Invalid ${label}: file size (${stats.size} bytes) exceeds maximum allowed (${maxBytes} bytes).`,
-    );
+async function statRegularFileWithLimit(
+  filePath: string,
+  maxBytes: number,
+  label: string,
+  options?: LocalFileAccessOptions,
+): Promise<{ size: number; filename: string; resolvedPath: string }> {
+  if (options?.signal?.aborted) {
+    throw createLocalAbortError(label, options.signal);
   }
 
-  return {
-    size: stats.size,
-    filename: path.basename(resolvedPath),
-    resolvedPath,
-  };
+  const resolvedPath = normalizeLocalFilePath(filePath, label, {
+    allowedLocalDirs: options?.allowedLocalDirs,
+  });
+  await assertPathWithinAllowedDirs(resolvedPath, options?.allowedLocalDirs, label);
+
+  const handle = await openRegularFileReadOnly(resolvedPath, label);
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile()) {
+      throw new ValidationError(`Invalid ${label}: "${resolvedPath}" is not a regular file.`);
+    }
+    if (stats.size === 0) {
+      throw new ValidationError(`Invalid ${label}: file "${resolvedPath}" is empty (0 bytes).`);
+    }
+    if (stats.size > maxBytes) {
+      throw new ValidationError(
+        `Invalid ${label}: file size (${stats.size} bytes) exceeds maximum allowed (${maxBytes} bytes).`,
+      );
+    }
+
+    return {
+      size: stats.size,
+      filename: path.basename(resolvedPath),
+      resolvedPath,
+    };
+  } finally {
+    await handle.close();
+  }
 }
 
 /**
@@ -160,20 +527,100 @@ export function decodeBase64Strict(raw: string, maxBytes: number, label: string)
 }
 
 /**
- * Read a local regular file after verifying existence and checking its size against maxBytes.
+ * Read a local regular file using a single open file descriptor to prevent
+ * stat-then-read TOCTOU races, enforcing non-empty contents, strict bounded reads
+ * (maxBytes), optional allowedLocalDirs canonical containment, and file:// URIs.
  */
 export async function readLocalFileWithLimit(
   filePath: string,
   maxBytes: number,
   label: string,
+  options?: LocalFileAccessOptions,
 ): Promise<{ data: Buffer; filename: string; resolvedPath: string }> {
-  const info = await statRegularFileWithLimit(filePath, maxBytes, label);
-  const data = await readFile(info.resolvedPath);
-  return {
-    data,
-    filename: info.filename,
-    resolvedPath: info.resolvedPath,
-  };
+  if (options?.signal?.aborted) {
+    throw createLocalAbortError(label, options.signal);
+  }
+
+  const resolvedPath = normalizeLocalFilePath(filePath, label, {
+    allowedLocalDirs: options?.allowedLocalDirs,
+  });
+  await assertPathWithinAllowedDirs(resolvedPath, options?.allowedLocalDirs, label);
+
+  const handle = await openRegularFileReadOnly(resolvedPath, label);
+
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile()) {
+      throw new ValidationError(`Invalid ${label}: "${resolvedPath}" is not a regular file.`);
+    }
+    if (stats.size === 0) {
+      throw new ValidationError(`Invalid ${label}: file "${resolvedPath}" is empty (0 bytes).`);
+    }
+    if (stats.size > maxBytes) {
+      throw new ValidationError(
+        `Invalid ${label}: file size (${stats.size} bytes) exceeds maximum allowed (${maxBytes} bytes).`,
+      );
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+
+    if (options?.validateSize) {
+      let cachedHeader: Uint8Array | undefined;
+      const readHeader = async (): Promise<Uint8Array> => {
+        if (cachedHeader) {
+          return cachedHeader;
+        }
+        const headerCap = Math.min(IMAGE_MAGIC_HEADER_BYTES, stats.size);
+        const headerBuf = Buffer.allocUnsafe(headerCap);
+        const { bytesRead } = await handle.read(headerBuf, 0, headerCap, 0);
+        const sliced = bytesRead === headerBuf.byteLength ? headerBuf : headerBuf.subarray(0, bytesRead);
+        if (bytesRead > 0) {
+          chunks.push(sliced);
+          totalBytes = bytesRead;
+        }
+        cachedHeader = new Uint8Array(sliced.buffer, sliced.byteOffset, sliced.byteLength);
+        return cachedHeader;
+      };
+      await options.validateSize(stats.size, readHeader);
+    }
+
+    const limitPlusOne = maxBytes + 1;
+
+    while (totalBytes < limitPlusOne) {
+      if (options?.signal?.aborted) {
+        throw createLocalAbortError(label, options.signal);
+      }
+      const remaining = limitPlusOne - totalBytes;
+      const desired = Math.max(1, stats.size - totalBytes + 1);
+      const chunkSize = Math.min(65_536, remaining, desired);
+      const buf = Buffer.allocUnsafe(chunkSize);
+      const { bytesRead } = await handle.read(buf, 0, chunkSize, totalBytes);
+      if (bytesRead === 0) {
+        break;
+      }
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) {
+        throw new ValidationError(
+          `Invalid ${label}: file size exceeds maximum allowed (${maxBytes} bytes).`,
+        );
+      }
+      chunks.push(bytesRead === buf.byteLength ? buf : buf.subarray(0, bytesRead));
+    }
+
+    if (totalBytes === 0) {
+      throw new ValidationError(`Invalid ${label}: file "${resolvedPath}" is empty (0 bytes).`);
+    }
+
+    const data = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes);
+    return {
+      data,
+      filename: path.basename(resolvedPath),
+      resolvedPath,
+    };
+  } finally {
+    await handle.close();
+  }
 }
 
 export interface BinaryInputOptions {
@@ -186,6 +633,8 @@ export interface BinaryInputOptions {
   label: string;
   allowLocalFiles?: boolean;
   allowRemoteFileUrls?: boolean;
+  allowedLocalDirs?: readonly string[];
+  signal?: AbortSignal;
   remoteFileFetcher?: RemoteFileFetcher;
   remoteFetchTimeoutMs?: number;
   artifactStore?: ArtifactStore;
@@ -198,6 +647,14 @@ export interface BinaryBlobInputOptions extends BinaryInputOptions {
    * readHeader lazily returns up to the first 12 bytes of the input.
    */
   validateSize?: (byteLength: number, readHeader: () => Promise<Uint8Array>) => Promise<void>;
+}
+
+export type ResolveBinaryInputOptions = BinaryInputOptions;
+export type ResolveBinaryBlobInputOptions = BinaryBlobInputOptions;
+
+export interface ResolveTtsOutputPathOptions {
+  allowedLocalDirs?: readonly string[];
+  signal?: AbortSignal;
 }
 
 function resolveArtifactBuffer(
@@ -288,7 +745,10 @@ export async function resolveBinaryInput(
   const source = validateExclusiveBinarySource(options);
 
   if (source === 'path') {
-    const file = await readLocalFileWithLimit(options.filePath!, options.maxBytes, 'file_path');
+    const file = await readLocalFileWithLimit(options.filePath!, options.maxBytes, 'file_path', {
+      allowedLocalDirs: options.allowedLocalDirs,
+      signal: options.signal,
+    });
     const finalName = options.filename !== undefined ? sanitizeFilename(options.filename) : file.filename;
     return { data: file.data, filename: finalName };
   }
@@ -301,6 +761,7 @@ export async function resolveBinaryInput(
       label: options.label,
       timeoutMs: options.remoteFetchTimeoutMs,
       filenameOverride: options.filename,
+      signal: options.signal,
     });
     return { data: remote.data, filename: remote.filename };
   }
@@ -328,7 +789,27 @@ export async function resolveBinaryBlobInput(
   const source = validateExclusiveBinarySource(options);
 
   if (source === 'path') {
-    const info = await statRegularFileWithLimit(options.filePath!, options.maxBytes, 'file_path');
+    if (options.allowedLocalDirs && options.allowedLocalDirs.length > 0) {
+      // Read through a single O_NOFOLLOW | O_NONBLOCK file descriptor when allowedLocalDirs
+      // is configured to eliminate the stat -> openAsBlob TOCTOU window.
+      const file = await readLocalFileWithLimit(options.filePath!, options.maxBytes, 'file_path', {
+        allowedLocalDirs: options.allowedLocalDirs,
+        signal: options.signal,
+        validateSize: options.validateSize,
+      });
+      const finalName = options.filename !== undefined ? sanitizeFilename(options.filename) : file.filename;
+      const view = new Uint8Array(
+        file.data.buffer as ArrayBuffer,
+        file.data.byteOffset,
+        file.data.byteLength,
+      );
+      return { blob: new Blob([view]), filename: finalName };
+    }
+
+    const info = await statRegularFileWithLimit(options.filePath!, options.maxBytes, 'file_path', {
+      allowedLocalDirs: options.allowedLocalDirs,
+      signal: options.signal,
+    });
     const finalName = options.filename !== undefined ? sanitizeFilename(options.filename) : info.filename;
     const blob = await openAsBlob(info.resolvedPath);
     if (blob.size !== info.size) {
@@ -354,6 +835,7 @@ export async function resolveBinaryBlobInput(
       timeoutMs: options.remoteFetchTimeoutMs,
       filenameOverride: options.filename,
       validateSize: options.validateSize,
+      signal: options.signal,
     });
     const view = new Uint8Array(
       remote.data.buffer as ArrayBuffer,
@@ -398,19 +880,130 @@ export async function resolveBinaryBlobInput(
 }
 
 /**
- * Determine the target file path for synthesized TTS audio.
+ * Determine the target file path for synthesized TTS audio (supporting `file://` URIs
+ * and optional `allowedLocalDirs` containment checks).
  */
 export function resolveTtsOutputPath(
   outputPath: string | undefined,
   outputDir: string,
   format: TtsFormat,
+  options?: ResolveTtsOutputPathOptions,
 ): string {
-  if (outputPath !== undefined && outputPath.trim() !== '') {
-    return path.resolve(outputPath.trim());
+  if (options?.signal?.aborted) {
+    throw createLocalAbortError('output_path', options.signal);
   }
-  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const fileName = `tts-${timestamp}-${randomUUID().slice(0, 8)}.${format}`;
-  return path.resolve(outputDir, fileName);
+  let target: string;
+  if (outputPath !== undefined && outputPath.trim() !== '') {
+    target = normalizeLocalFilePath(outputPath, 'output_path', {
+      allowedLocalDirs: options?.allowedLocalDirs,
+    });
+  } else {
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const fileName = `tts-${timestamp}-${randomUUID().slice(0, 8)}.${format}`;
+    target = path.resolve(outputDir, fileName);
+  }
+
+  if (options?.allowedLocalDirs && options.allowedLocalDirs.length > 0) {
+    assertPathWithinAllowedDirsSync(target, options.allowedLocalDirs, 'output_path');
+  }
+  return target;
+}
+
+export interface ValidateTtsOutputPathOptions {
+  allowOverwrite?: boolean;
+  allowedLocalDirs?: readonly string[];
+}
+
+/**
+ * Pre-flight validation for a local TTS output path before calling the billed DeepSeek TTS API:
+ * - Rejects control characters on all OSes and invalid Windows filename chars / reserved device names on win32.
+ * - Verifies canonical containment inside `allowedLocalDirs` (when provided) via nearest existing ancestor `realpath`.
+ * - Rejects existing directories (or symlinks to directories), and rejects existing files when `allowOverwrite === false`.
+ */
+export async function validateTtsOutputPathPreFlight(
+  targetPath: string,
+  options?: ValidateTtsOutputPathOptions,
+): Promise<void> {
+  if (PATH_CONTROL_CHAR_REGEX.test(targetPath)) {
+    throw new ValidationError('Invalid output_path: path must not contain ASCII control characters.');
+  }
+
+  const resolvedPath = normalizeLocalFilePath(targetPath, 'output_path', {
+    allowedLocalDirs: options?.allowedLocalDirs,
+  });
+  if (PATH_CONTROL_CHAR_REGEX.test(resolvedPath)) {
+    throw new ValidationError('Invalid output_path: path must not contain ASCII control characters.');
+  }
+
+  const baseName = path.basename(resolvedPath);
+  if (!baseName || baseName === '.' || baseName === '..') {
+    throw new ValidationError(`Invalid output_path: "${resolvedPath}" does not specify a valid filename.`);
+  }
+
+  if (process.platform === 'win32') {
+    if (WINDOWS_INVALID_FILENAME_CHARS.test(baseName)) {
+      throw new ValidationError(
+        `Invalid output_path: filename "${baseName}" contains invalid Windows characters (<>:"|?*).`,
+      );
+    }
+    if (/[ .]$/.test(baseName)) {
+      throw new ValidationError(
+        `Invalid output_path: filename "${baseName}" must not end with a space or dot on Windows.`,
+      );
+    }
+    const normalizedWinName = baseName.trimEnd().replace(/\.+$/, '');
+    if (WINDOWS_RESERVED_DEVICE_NAME.test(normalizedWinName)) {
+      throw new ValidationError(
+        `Invalid output_path: filename "${baseName}" is a reserved Windows device name.`,
+      );
+    }
+  }
+
+  await assertPathWithinAllowedDirs(resolvedPath, options?.allowedLocalDirs, 'output_path');
+
+  let existingLstat;
+  try {
+    existingLstat = await lstat(resolvedPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      return;
+    }
+    if (code === 'ENOTDIR') {
+      throw new ValidationError(
+        `Invalid output_path: a parent component of "${resolvedPath}" is not a directory.`,
+      );
+    }
+    throw new ValidationError(
+      `Invalid output_path: unable to inspect "${resolvedPath}": ${(error as Error).message}`,
+    );
+  }
+
+  if (existingLstat.isDirectory()) {
+    throw new ValidationError(`Invalid output_path: "${resolvedPath}" is a directory.`);
+  }
+
+  if (existingLstat.isSymbolicLink()) {
+    try {
+      const targetStat = await stat(resolvedPath);
+      if (targetStat.isDirectory()) {
+        throw new ValidationError(
+          `Invalid output_path: "${resolvedPath}" is a symlink to a directory.`,
+        );
+      }
+    } catch (error) {
+      if (error instanceof ValidationError) {
+        throw error;
+      }
+      // Dangling symlink still counts as an existing entry when overwrite is disallowed.
+    }
+  }
+
+  if (options?.allowOverwrite === false) {
+    throw new ValidationError(
+      `Invalid output_path: file already exists at "${resolvedPath}" and overwrite is disabled.`,
+    );
+  }
 }
 
 /**
@@ -480,38 +1073,246 @@ export async function readStreamToBufferWithLimit(
   return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes);
 }
 
+export interface WriteStreamToFileAtomicOptions {
+  maxBytes?: number;
+  signal?: AbortSignal;
+  dirMode?: number;
+  fileMode?: number;
+  allowOverwrite?: boolean;
+  allowedLocalDirs?: readonly string[];
+}
+
+async function verifyParentDirSafeInTmp(parentDir: string): Promise<void> {
+  const tmpRaw = path.resolve(os.tmpdir());
+  let tmpCanonical: string;
+  try {
+    tmpCanonical = await realpath(tmpRaw);
+  } catch {
+    tmpCanonical = tmpRaw;
+  }
+
+  const resolvedParent = path.resolve(parentDir);
+
+  let matchedTmpRoot: string | undefined;
+  for (const candidateRoot of tmpRaw === tmpCanonical ? [tmpCanonical] : [tmpRaw, tmpCanonical]) {
+    const rel = path.relative(
+      process.platform === 'win32' ? candidateRoot.toLowerCase() : candidateRoot,
+      process.platform === 'win32' ? resolvedParent.toLowerCase() : resolvedParent,
+    );
+    if (rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
+      matchedTmpRoot = candidateRoot;
+      break;
+    }
+  }
+
+  if (!matchedTmpRoot) {
+    return;
+  }
+
+  const relPath = path.relative(matchedTmpRoot, resolvedParent);
+  const segments = relPath.split(path.sep).filter((seg) => seg.length > 0 && seg !== '.');
+
+  let current = matchedTmpRoot;
+  for (const segment of segments) {
+    current = path.join(current, segment);
+    let stats;
+    try {
+      stats = await lstat(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        break;
+      }
+      throw error;
+    }
+
+    if (stats.isSymbolicLink()) {
+      throw new ValidationError(
+        `Invalid output_path: output directory "${current}" inside temp directory must not be a symlink.`,
+      );
+    }
+    if (!stats.isDirectory()) {
+      throw new ValidationError(
+        `Invalid output_path: path component "${current}" inside temp directory is not a directory.`,
+      );
+    }
+    if (process.platform !== 'win32') {
+      if (typeof process.getuid === 'function' && stats.uid !== process.getuid()) {
+        throw new ValidationError(
+          `Invalid output_path: output directory "${current}" is owned by another user.`,
+        );
+      }
+      if ((stats.mode & 0o022) !== 0) {
+        throw new ValidationError(
+          `Invalid output_path: output directory "${current}" inside temp directory must not be group- or world-writable.`,
+        );
+      }
+    }
+  }
+}
+
+async function rmBestEffortWithWindowsRetry(tempPath: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rm(tempPath, { force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const delayMs = WIN32_RENAME_RETRY_DELAYS_MS[attempt];
+      if (
+        process.platform === 'win32' &&
+        code !== undefined &&
+        WIN32_RETRYABLE_RENAME_CODES.has(code) &&
+        delayMs !== undefined
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      // Best-effort cleanup: target is already durably in place.
+      return;
+    }
+  }
+}
+
+async function moveFileWithoutOverwrite(tempPath: string, resolvedTargetPath: string): Promise<void> {
+  const alreadyExistsError = () =>
+    new ValidationError(
+      `Invalid output_path: file already exists at "${resolvedTargetPath}" and overwrite is disabled.`,
+    );
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await link(tempPath, resolvedTargetPath);
+      await rmBestEffortWithWindowsRetry(tempPath);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') {
+        throw alreadyExistsError();
+      }
+      const delayMs = WIN32_RENAME_RETRY_DELAYS_MS[attempt];
+      if (
+        process.platform === 'win32' &&
+        code !== undefined &&
+        WIN32_RETRYABLE_LINK_CODES.has(code) &&
+        delayMs !== undefined
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      if (code !== undefined && LINK_FALLBACK_COPY_CODES.has(code)) {
+        break;
+      }
+      throw error;
+    }
+  }
+
+  try {
+    await copyFile(tempPath, resolvedTargetPath, fsConstants.COPYFILE_EXCL);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw alreadyExistsError();
+    }
+    throw error;
+  }
+  await rmBestEffortWithWindowsRetry(tempPath);
+}
+
+async function renameWithWindowsRetry(src: string, dest: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(src, dest);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const delayMs = WIN32_RENAME_RETRY_DELAYS_MS[attempt];
+      if (
+        process.platform === 'win32' &&
+        code !== undefined &&
+        WIN32_RETRYABLE_RENAME_CODES.has(code) &&
+        delayMs !== undefined
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
 /**
  * Stream an HTTP response body to a temporary sibling file and atomically rename
- * it into place once completed. Removes the temporary file if the stream fails
- * or yields zero bytes.
+ * it into place once completed. Removes the temporary file if the stream fails,
+ * exceeds maxBytes, is aborted, or yields zero bytes.
  */
 export async function writeStreamToFileAtomic(
   body: ReadableStream<Uint8Array> | null,
   targetPath: string,
+  options?: WriteStreamToFileAtomicOptions,
 ): Promise<number> {
   if (!body) {
     throw new Error('DeepSeek TTS returned an empty response body.');
   }
+  if (options?.signal?.aborted) {
+    await body.cancel().catch(() => {});
+    throw createLocalAbortError('output_path', options.signal);
+  }
 
-  const parentDir = path.dirname(targetPath);
-  await mkdir(parentDir, { recursive: true });
+  const resolvedTargetPath = normalizeLocalFilePath(targetPath, 'output_path', {
+    allowedLocalDirs: options?.allowedLocalDirs,
+  });
+  await validateTtsOutputPathPreFlight(resolvedTargetPath, {
+    allowOverwrite: options?.allowOverwrite,
+    allowedLocalDirs: options?.allowedLocalDirs,
+  });
 
-  const tempPath = path.join(parentDir, `.${path.basename(targetPath)}.${randomUUID()}.tmp`);
+  const parentDir = path.dirname(resolvedTargetPath);
+  const dirMode = options?.dirMode ?? 0o700;
+  const fileMode = options?.fileMode ?? 0o600;
+
+  await verifyParentDirSafeInTmp(parentDir);
+  await mkdir(parentDir, { recursive: true, mode: dirMode });
+  await verifyParentDirSafeInTmp(parentDir);
+
+  const tempPath = path.join(
+    parentDir,
+    `.${path.basename(resolvedTargetPath)}.${randomBytes(8).toString('hex')}.tmp`,
+  );
   let totalBytes = 0;
 
   try {
     const nodeStream = Readable.fromWeb(body as import('node:stream/web').ReadableStream<Uint8Array>);
-    nodeStream.on('data', (chunk: Buffer | Uint8Array) => {
-      totalBytes += chunk.byteLength;
+    const limiter = new Transform({
+      transform(chunk: Buffer | Uint8Array, _encoding, callback) {
+        totalBytes += chunk.byteLength;
+        if (options?.maxBytes !== undefined && totalBytes > options.maxBytes) {
+          callback(
+            new ValidationError(
+              `DeepSeek TTS audio response size exceeds maximum allowed (${options.maxBytes} bytes).`,
+            ),
+          );
+          return;
+        }
+        callback(null, chunk);
+      },
     });
 
-    await pipeline(nodeStream, createWriteStream(tempPath, { flags: 'wx' }));
+    const writeStream = createWriteStream(tempPath, { flags: 'wx', mode: fileMode });
+    if (options?.signal) {
+      await pipeline(nodeStream, limiter, writeStream, { signal: options.signal });
+    } else {
+      await pipeline(nodeStream, limiter, writeStream);
+    }
 
     if (totalBytes === 0) {
       throw new Error('DeepSeek TTS stream ended with 0 bytes.');
     }
 
-    await rename(tempPath, targetPath);
+    if (options?.allowOverwrite === false) {
+      await moveFileWithoutOverwrite(tempPath, resolvedTargetPath);
+      return totalBytes;
+    }
+
+    await renameWithWindowsRetry(tempPath, resolvedTargetPath);
     return totalBytes;
   } catch (error) {
     await rm(tempPath, { force: true }).catch(() => {

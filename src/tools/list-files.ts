@@ -34,8 +34,8 @@ export const listFilesInputSchema = z.object({
 export const listFilesOutputSchema = z.looseObject({
   object: z.string(),
   data: z.array(fileObjectSchema),
-  first_id: z.string().nullable().optional(),
-  last_id: z.string().nullable().optional(),
+  first_id: z.string().nullish(),
+  last_id: z.string().nullish(),
   has_more: z.boolean(),
 });
 
@@ -54,8 +54,9 @@ export function registerListFilesTool(server: McpServer, client: DeepSeekClient)
         openWorldHint: true,
       },
     },
-    async (input) => {
+    async (input, ctx) => {
       try {
+        const signal = ctx?.mcpReq?.signal;
         const params = new URLSearchParams();
         if (input.after !== undefined) {
           params.set('after', validateFileId(input.after));
@@ -68,6 +69,7 @@ export function registerListFilesTool(server: McpServer, client: DeepSeekClient)
 
         const result = await client.requestJson<FileListResponse>(`/files?${params.toString()}`, {
           method: 'GET',
+          signal,
         });
         return formatJsonResult(result);
       } catch (error) {

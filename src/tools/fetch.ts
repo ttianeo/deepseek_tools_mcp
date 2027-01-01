@@ -17,8 +17,8 @@ export const fetchInputSchema = z.object({
 });
 
 export const fetchOutputSchema = z.looseObject({
-  title: z.string(),
-  content: z.string(),
+  title: z.string().nullish(),
+  content: z.string().nullish(),
 });
 
 export function registerFetchTool(server: McpServer, client: DeepSeekClient): void {
@@ -36,12 +36,14 @@ export function registerFetchTool(server: McpServer, client: DeepSeekClient): vo
         openWorldHint: true,
       },
     },
-    async ({ url }) => {
+    async ({ url }, ctx) => {
       try {
+        const signal = ctx?.mcpReq?.signal;
         const validatedUrl = validateHttpUrl(url, 'url');
         const result = await client.requestJson<FetchResponse>('/v1/tools/fetch', {
           method: 'POST',
           body: { url: validatedUrl },
+          signal,
         });
         return formatJsonResult(result);
       } catch (error) {

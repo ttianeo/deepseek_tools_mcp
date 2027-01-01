@@ -7,22 +7,25 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Verify and publish to npm
+  verify:
+    name: Verify tag, build, test, and tarball
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
@@ -33,9 +36,11 @@ jobs:
           npm -v
 
       - name: Verify tag matches package.json version
+        shell: bash
         env:
           TAG_NAME: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           TAG_VERSION="${TAG_NAME#v}"
           PKG_VERSION="$(node -p "require('./package.json').version")"
           echo "Tag version: ${TAG_VERSION}"
@@ -46,7 +51,7 @@ jobs:
           fi
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Typecheck
         run: npm run typecheck
@@ -57,10 +62,56 @@ jobs:
       - name: Test
         run: npm test
 
+      - name: Package tarball smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm pack --dry-run
+          SMOKE_DIR=".tmp-pack-smoke"
+          rm -rf "${SMOKE_DIR}"
+          mkdir -p "${SMOKE_DIR}"
+          trap 'rm -rf "${SMOKE_DIR}"' EXIT
+          TARBALL="$(npm pack --pack-destination "${SMOKE_DIR}" | tr -d '\r' | tail -n 1)"
+          tar -xzf "${SMOKE_DIR}/${TARBALL}" -C "${SMOKE_DIR}"
+          test -f "${SMOKE_DIR}/package/dist/index.js"
+          test -f "${SMOKE_DIR}/package/skills/deepseek-web-research/SKILL.md"
+          test -f "${SMOKE_DIR}/package/README.md"
+          test -f "${SMOKE_DIR}/package/LICENSE"
+          node "${SMOKE_DIR}/package/dist/index.js" --help | grep -q "Usage: deepseek-tools-mcp"
+
+  publish:
+    name: Publish to npm
+    needs: verify
+    runs-on: ubuntu-latest
+    # Optional GitHub Environment gate: configure branch/tag protection or required reviewers on "npm-publish".
+    environment: npm-publish
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build
+        run: npm run build
+
       - name: Publish to npm (OIDC Trusted Publishing)
+        shell: bash
         env:
           TAG_NAME: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           if [[ "${TAG_NAME}" == *-* ]]; then
             npm publish --access public --tag next
           else

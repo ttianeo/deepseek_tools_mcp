@@ -36,10 +36,12 @@ export function registerGetBalanceTool(server: McpServer, client: DeepSeekClient
         openWorldHint: true,
       },
     },
-    async () => {
+    async (_input, ctx) => {
       try {
+        const signal = ctx?.mcpReq?.signal;
         const result = await client.requestJson<UserBalanceResponse>('/user/balance', {
           method: 'GET',
+          signal,
         });
         return formatJsonResult(result);
       } catch (error) {

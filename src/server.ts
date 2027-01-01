@@ -142,21 +142,48 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
   const onToolCall = options.onToolCall;
   const shouldWrapTools = onToolCallStart !== undefined || onToolCall !== undefined;
   const originalRegisterTool = server.registerTool.bind(server);
+  const originalSetRequestHandler = server.server.setRequestHandler.bind(server.server);
+  const registeredToolNames = new Set<string>();
 
   if (shouldWrapTools) {
     const wrappedRegisterTool = (name: string, toolConfig: unknown, cb: unknown): unknown => {
-      if (typeof cb !== 'function') {
-        return (originalRegisterTool as (...args: unknown[]) => unknown)(name, toolConfig, cb);
+      registeredToolNames.add(name);
+      return (originalRegisterTool as (...args: unknown[]) => unknown)(name, toolConfig, cb);
+    };
+
+    const wrappedSetRequestHandler = (schemaOrMethod: unknown, handler: unknown): unknown => {
+      if (schemaOrMethod !== 'tools/call' || typeof handler !== 'function') {
+        return (originalSetRequestHandler as (...args: unknown[]) => unknown)(
+          schemaOrMethod,
+          handler,
+        );
       }
-      const wrappedCb = async (...cbArgs: unknown[]): Promise<unknown> => {
+
+      const wrappedToolsCallHandler = async (request: unknown, ctx: unknown): Promise<unknown> => {
+        const params =
+          typeof request === 'object' && request !== null && 'params' in request
+            ? (request as { params?: unknown }).params
+            : undefined;
+        const rawName =
+          typeof params === 'object' && params !== null && 'name' in params
+            ? (params as { name?: unknown }).name
+            : undefined;
+        if (typeof rawName !== 'string' || !registeredToolNames.has(rawName)) {
+          return (handler as (req: unknown, context: unknown) => Promise<unknown>)(request, ctx);
+        }
+
+        const toolName = rawName;
         if (onToolCallStart) {
-          emitToolCallStartSafely(onToolCallStart, name);
+          emitToolCallStartSafely(onToolCallStart, toolName);
         }
         const startedAt = performance.now();
         let outcome: 'ok' | 'error' = 'ok';
         let errorMessage: string | undefined;
         try {
-          const result = await (cb as (...args: unknown[]) => unknown)(...cbArgs);
+          const result = await (handler as (req: unknown, context: unknown) => Promise<unknown>)(
+            request,
+            ctx,
+          );
           const isError =
             typeof result === 'object' &&
             result !== null &&
@@ -175,7 +202,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
           if (onToolCall) {
             const durationMs = performance.now() - startedAt;
             emitToolCallSafely(onToolCall, {
-              toolName: name,
+              toolName,
               durationMs,
               outcome,
               ...(errorMessage !== undefined ? { errorMessage } : {}),
@@ -183,10 +210,15 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
           }
         }
       };
-      return (originalRegisterTool as (...args: unknown[]) => unknown)(name, toolConfig, wrappedCb);
+
+      return (originalSetRequestHandler as (...args: unknown[]) => unknown)(
+        schemaOrMethod,
+        wrappedToolsCallHandler,
+      );
     };
 
     server.registerTool = wrappedRegisterTool as typeof server.registerTool;
+    server.server.setRequestHandler = wrappedSetRequestHandler as typeof server.server.setRequestHandler;
   }
 
   const allowLocalFiles = options.allowLocalFiles ?? true;
@@ -255,6 +287,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
   } finally {
     if (shouldWrapTools) {
       server.registerTool = originalRegisterTool;
+      server.server.setRequestHandler = originalSetRequestHandler;
     }
   }
 

@@ -10,6 +10,7 @@ export type UpstreamApiCallOutcome =
   | 'ok'
   | 'http_error'
   | 'timeout'
+  | 'aborted'
   | 'network_error'
   | 'invalid_json'
   | 'ocr_error'
@@ -144,11 +145,48 @@ function getStatusHint(status: number, rawMessage: string, invalidApiKeyHint: st
   }
 }
 
-function redactSecret(text: string, secret: string | undefined): string {
+export function redactSecret(text: string, secret: string | undefined): string {
   if (!secret || secret.length === 0) {
     return text;
   }
   return text.replaceAll(secret, '[REDACTED]');
+}
+
+type UndiciTimeoutCode = 'UND_ERR_HEADERS_TIMEOUT' | 'UND_ERR_BODY_TIMEOUT';
+
+function getUndiciTimeoutCode(error: unknown): UndiciTimeoutCode | undefined {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && typeof current === 'object' && current !== null; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (code === 'UND_ERR_HEADERS_TIMEOUT' || code === 'UND_ERR_BODY_TIMEOUT') {
+      return code;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+function isTimeoutOrAbortName(error: unknown): boolean {
+  return error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+}
+
+function createUndiciTimeoutError(code: UndiciTimeoutCode, status?: number): DeepSeekApiError {
+  if (code === 'UND_ERR_HEADERS_TIMEOUT') {
+    return new DeepSeekApiError({
+      message:
+        'DeepSeek API request timed out waiting for response headers (Node.js fetch headersTimeout limit exceeded, code: UND_ERR_HEADERS_TIMEOUT). Long-running requests exceeding 300s may hit the built-in Node.js fetch headers timeout.',
+      status,
+      code,
+      retryable: true,
+    });
+  }
+  return new DeepSeekApiError({
+    message:
+      'DeepSeek API request timed out while reading the response body (code: UND_ERR_BODY_TIMEOUT). You may wait and retry.',
+    status,
+    code,
+    retryable: true,
+  });
 }
 
 function extractErrorEnvelope(payload: unknown): DeepSeekErrorEnvelope['error'] | undefined {
@@ -196,7 +234,11 @@ export class DeepSeekClient {
     return this.config;
   }
 
-  private requireApiKey(): string {
+  public hasApiKey(): boolean {
+    return Boolean(this.config.apiKey && this.config.apiKey.length > 0);
+  }
+
+  public requireApiKey(): string {
     if (!this.config.apiKey) {
       throw new DeepSeekApiError({
         message: this.missingApiKeyMessage,
@@ -204,6 +246,10 @@ export class DeepSeekClient {
       });
     }
     return this.config.apiKey;
+  }
+
+  public redactErrorText(text: string): string {
+    return redactSecret(text, this.config.apiKey);
   }
 
   private buildUrl(pathname: string): string {
@@ -251,9 +297,11 @@ export class DeepSeekClient {
     options: {
       method?: 'GET' | 'POST' | 'DELETE';
       body?: unknown;
+      rawBody?: string;
       headers?: Record<string, string>;
       timeoutMs?: number;
       checkEmbeddedError?: 'ocr';
+      signal?: AbortSignal;
     } = {},
   ): Promise<T> {
     const method = options.method ?? 'GET';
@@ -269,11 +317,15 @@ export class DeepSeekClient {
     };
 
     let body: string | undefined;
-    if (options.body !== undefined) {
+    if (options.rawBody !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      body = options.rawBody;
+    } else if (options.body !== undefined) {
       headers['Content-Type'] = 'application/json';
       body = JSON.stringify(options.body);
     }
 
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const response = await this.performFetch(
       method,
       pathname,
@@ -283,6 +335,8 @@ export class DeepSeekClient {
       { method, headers, body },
       timeoutMs,
       apiKey,
+      timeoutSignal,
+      options.signal,
     );
 
     if (!response.ok) {
@@ -307,6 +361,9 @@ export class DeepSeekClient {
       startedAt,
       response,
       apiKey,
+      timeoutMs,
+      timeoutSignal,
+      options.signal,
       options.checkEmbeddedError,
     );
   }
@@ -319,7 +376,7 @@ export class DeepSeekClient {
     pathname: string,
     formData: FormData,
     timeoutMs: number,
-    options: { checkEmbeddedError?: 'ocr' } = {},
+    options: { checkEmbeddedError?: 'ocr'; signal?: AbortSignal } = {},
   ): Promise<T> {
     const method = 'POST';
     const startedAt = performance.now();
@@ -331,6 +388,7 @@ export class DeepSeekClient {
       Accept: 'application/json',
     };
 
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const response = await this.performFetch(
       method,
       pathname,
@@ -340,6 +398,8 @@ export class DeepSeekClient {
       { method, headers, body: formData },
       timeoutMs,
       apiKey,
+      timeoutSignal,
+      options.signal,
     );
 
     if (!response.ok) {
@@ -364,6 +424,9 @@ export class DeepSeekClient {
       startedAt,
       response,
       apiKey,
+      timeoutMs,
+      timeoutSignal,
+      options.signal,
       options.checkEmbeddedError,
     );
   }
@@ -371,7 +434,12 @@ export class DeepSeekClient {
   /**
    * Perform a JSON POST request and return the raw OK Response for streaming reads.
    */
-  async requestStream(pathname: string, body: unknown, timeoutMs: number): Promise<Response> {
+  async requestStream(
+    pathname: string,
+    body: unknown,
+    timeoutMs: number,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<Response> {
     const method = 'POST';
     const startedAt = performance.now();
     const normalizedPath = normalizeUpstreamPath(pathname);
@@ -382,6 +450,7 @@ export class DeepSeekClient {
       'Content-Type': 'application/json',
     };
 
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const response = await this.performFetch(
       method,
       pathname,
@@ -391,6 +460,8 @@ export class DeepSeekClient {
       { method, headers, body: JSON.stringify(body) },
       timeoutMs,
       apiKey,
+      timeoutSignal,
+      options.signal,
     );
 
     if (!response.ok) {
@@ -418,6 +489,188 @@ export class DeepSeekClient {
     });
 
     return response;
+  }
+
+  /**
+   * Perform a JSON POST request, consume the streaming OK Response inside `consumer`,
+   * and emit `onApiCall` only after `consumer` settles so metrics capture full stream
+   * duration and mid-stream failures accurately.
+   */
+  async requestStreamWithConsumer<T>(
+    pathname: string,
+    body: unknown,
+    timeoutMs: number,
+    consumer: (response: Response) => Promise<T>,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<T> {
+    const method = 'POST';
+    const startedAt = performance.now();
+    const normalizedPath = normalizeUpstreamPath(pathname);
+
+    const apiKey = this.requireApiKeyOrEmit(method, pathname, normalizedPath, startedAt);
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    };
+
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const response = await this.performFetch(
+      method,
+      pathname,
+      normalizedPath,
+      startedAt,
+      this.buildUrl(pathname),
+      { method, headers, body: JSON.stringify(body) },
+      timeoutMs,
+      apiKey,
+      timeoutSignal,
+      options.signal,
+    );
+
+    if (!response.ok) {
+      const apiError = await this.toHttpError(response, apiKey);
+      this.emitApiCall({
+        method,
+        pathname,
+        normalizedPath,
+        durationMs: performance.now() - startedAt,
+        status: apiError.status,
+        outcome: 'http_error',
+        retryable: apiError.retryable,
+        errorCode: apiError.code,
+      });
+      throw apiError;
+    }
+
+    try {
+      const result = await consumer(response);
+      this.emitApiCall({
+        method,
+        pathname,
+        normalizedPath,
+        durationMs: performance.now() - startedAt,
+        status: response.status,
+        outcome: 'ok',
+      });
+      return result;
+    } catch (error) {
+      if (response.body && !response.body.locked) {
+        await response.body.cancel().catch(() => {});
+      }
+
+      const durationMs = performance.now() - startedAt;
+
+      if (error instanceof DeepSeekApiError) {
+        const redactedMessage = redactSecret(error.message, apiKey);
+        const finalError =
+          redactedMessage !== error.message
+            ? new DeepSeekApiError({
+                message: redactedMessage,
+                status: error.status,
+                code: error.code,
+                type: error.type,
+                retryable: error.retryable,
+              })
+            : error;
+        this.emitApiCall({
+          method,
+          pathname,
+          normalizedPath,
+          durationMs,
+          status: finalError.status ?? response.status,
+          outcome: 'http_error',
+          retryable: finalError.retryable,
+          errorCode: finalError.code,
+        });
+        throw finalError;
+      }
+
+      const undiciCode = getUndiciTimeoutCode(error);
+      if (undiciCode) {
+        this.emitApiCall({
+          method,
+          pathname,
+          normalizedPath,
+          durationMs,
+          status: response.status,
+          outcome: 'timeout',
+          retryable: true,
+          errorCode: undiciCode,
+        });
+        throw createUndiciTimeoutError(undiciCode, response.status);
+      }
+
+      const isCallerAbort = Boolean(options.signal?.aborted) && !timeoutSignal.aborted;
+      const isTimeout = timeoutSignal.aborted || (!isCallerAbort && isTimeoutOrAbortName(error));
+
+      if (isCallerAbort) {
+        this.emitApiCall({
+          method,
+          pathname,
+          normalizedPath,
+          durationMs,
+          status: response.status,
+          outcome: 'aborted',
+          retryable: false,
+        });
+        throw new DeepSeekApiError({
+          message: 'DeepSeek API request was aborted.',
+          status: response.status,
+          retryable: false,
+        });
+      }
+
+      if (isTimeout) {
+        this.emitApiCall({
+          method,
+          pathname,
+          normalizedPath,
+          durationMs,
+          status: response.status,
+          outcome: 'timeout',
+          retryable: true,
+        });
+        throw new DeepSeekApiError({
+          message: `DeepSeek API request timed out after ${timeoutMs}ms while reading stream.`,
+          status: response.status,
+          retryable: true,
+        });
+      }
+
+      if (error instanceof Error && error.name === 'ValidationError') {
+        this.emitApiCall({
+          method,
+          pathname,
+          normalizedPath,
+          durationMs,
+          status: response.status,
+          outcome: 'ok',
+          retryable: false,
+        });
+        const redactedMessage = redactSecret(error.message, apiKey);
+        if (redactedMessage !== error.message) {
+          error.message = redactedMessage;
+        }
+        throw error;
+      }
+
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      const sanitizedMessage = redactSecret(rawMessage, apiKey);
+      this.emitApiCall({
+        method,
+        pathname,
+        normalizedPath,
+        durationMs,
+        status: response.status,
+        outcome: 'network_error',
+        retryable: true,
+      });
+      throw new DeepSeekApiError({
+        message: `DeepSeek API stream error: ${sanitizedMessage}`,
+        status: response.status,
+        retryable: true,
+      });
+    }
   }
 
   private requireApiKeyOrEmit(
@@ -450,14 +703,65 @@ export class DeepSeekClient {
     init: RequestInit,
     timeoutMs: number,
     apiKey: string,
+    timeoutSignal: AbortSignal,
+    callerSignal?: AbortSignal,
   ): Promise<Response> {
+    if (callerSignal?.aborted) {
+      this.emitApiCall({
+        method,
+        pathname,
+        normalizedPath,
+        durationMs: performance.now() - startedAt,
+        outcome: 'aborted',
+        retryable: false,
+      });
+      throw new DeepSeekApiError({
+        message: 'DeepSeek API request was aborted.',
+        retryable: false,
+      });
+    }
+
+    const combinedSignal = callerSignal
+      ? AbortSignal.any([timeoutSignal, callerSignal])
+      : timeoutSignal;
+
     try {
       return await this.fetchImpl(url, {
         ...init,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: combinedSignal,
       });
     } catch (error) {
-      if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      const undiciCode = getUndiciTimeoutCode(error);
+      if (undiciCode) {
+        this.emitApiCall({
+          method,
+          pathname,
+          normalizedPath,
+          durationMs: performance.now() - startedAt,
+          outcome: 'timeout',
+          retryable: true,
+          errorCode: undiciCode,
+        });
+        throw createUndiciTimeoutError(undiciCode);
+      }
+
+      const isCallerAbort = Boolean(callerSignal?.aborted) && !timeoutSignal.aborted;
+      if (isCallerAbort) {
+        this.emitApiCall({
+          method,
+          pathname,
+          normalizedPath,
+          durationMs: performance.now() - startedAt,
+          outcome: 'aborted',
+          retryable: false,
+        });
+        throw new DeepSeekApiError({
+          message: 'DeepSeek API request was aborted.',
+          retryable: false,
+        });
+      }
+
+      if (timeoutSignal.aborted || isTimeoutOrAbortName(error)) {
         this.emitApiCall({
           method,
           pathname,
@@ -471,6 +775,7 @@ export class DeepSeekClient {
           retryable: true,
         });
       }
+
       this.emitApiCall({
         method,
         pathname,
@@ -479,7 +784,7 @@ export class DeepSeekClient {
         outcome: 'network_error',
         retryable: true,
       });
-      const message = error instanceof Error ? redactSecret(error.message, apiKey) : String(error);
+      const message = error instanceof Error ? redactSecret(error.message, apiKey) : redactSecret(String(error), apiKey);
       throw new DeepSeekApiError({
         message: `DeepSeek API network error: ${message}`,
         retryable: true,
@@ -494,23 +799,72 @@ export class DeepSeekClient {
     startedAt: number,
     response: Response,
     apiKey: string,
+    timeoutMs: number,
+    timeoutSignal: AbortSignal,
+    callerSignal?: AbortSignal,
     checkEmbeddedError?: 'ocr',
   ): Promise<T> {
     let text: string;
     try {
       text = await response.text();
     } catch (error) {
-      const isTimeout = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+      const durationMs = performance.now() - startedAt;
+      const undiciCode = getUndiciTimeoutCode(error);
+      if (undiciCode) {
+        this.emitApiCall({
+          method,
+          pathname,
+          normalizedPath,
+          durationMs,
+          status: response.status,
+          outcome: 'timeout',
+          retryable: true,
+          errorCode: undiciCode,
+        });
+        throw createUndiciTimeoutError(undiciCode, response.status);
+      }
+
+      const isCallerAbort = Boolean(callerSignal?.aborted) && !timeoutSignal.aborted;
+      if (isCallerAbort) {
+        this.emitApiCall({
+          method,
+          pathname,
+          normalizedPath,
+          durationMs,
+          status: response.status,
+          outcome: 'aborted',
+          retryable: false,
+        });
+        throw new DeepSeekApiError({
+          message: 'DeepSeek API request was aborted while reading response body.',
+          status: response.status,
+          retryable: false,
+        });
+      }
+
+      const isTimeout = timeoutSignal.aborted || isTimeoutOrAbortName(error);
       this.emitApiCall({
         method,
         pathname,
         normalizedPath,
-        durationMs: performance.now() - startedAt,
+        durationMs,
         status: response.status,
         outcome: isTimeout ? 'timeout' : 'network_error',
         retryable: true,
       });
-      throw error;
+      if (isTimeout) {
+        throw new DeepSeekApiError({
+          message: `DeepSeek API request timed out after ${timeoutMs}ms while reading response body.`,
+          status: response.status,
+          retryable: true,
+        });
+      }
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      throw new DeepSeekApiError({
+        message: `DeepSeek API failed to read response body: ${redactSecret(rawMessage, apiKey)}`,
+        status: response.status,
+        retryable: true,
+      });
     }
 
     let parsed: unknown;

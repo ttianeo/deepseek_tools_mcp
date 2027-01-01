@@ -33,7 +33,7 @@ Use `deepseek_ocr` for direct page-by-page extraction and the Files API (`deepse
   - `file_url` — public HTTP/HTTPS URL fetched server-side with SSRF protection (reaches full 32/64/100 MiB limits without Base64 overhead).
   - `artifact_id` — ephemeral in-memory artifact staged via `POST <mcp-url>/artifacts` with your API key header (bypasses JSON/Base64 limits up to 100 MiB).
   - `file_base64` — **pure standard Base64** with **no** `data:<mime>;base64,` URI prefix, requiring `filename`. Practical inline size is bounded by `MCP_HTTP_MAX_BODY_BYTES` (~3 MiB raw under the 4 MiB default) and LLM tool-call token limits—prefer `file_url` or `artifact_id` for medium/large files.
-- `filename` must be a **bare filename** (no `/`, `\`, or NUL; not `.` or `..`; max **512 UTF-8 bytes** for `deepseek_create_file`). Required for `file_base64`; optional override for `file_path`, `file_url`, and `artifact_id`.
+- `filename` must be a **bare filename** (no `/`, `\`, `:`, ASCII control chars, or NUL; not `.` or `..`; max **512 UTF-8 bytes** for `deepseek_create_file`). Required for `file_base64`; optional override for `file_path`, `file_url`, and `artifact_id`.
 - `file_id` (used in `deepseek_retrieve_file`, `deepseek_delete_file`, and `deepseek_list_files.after`) must not contain whitespace, path separators, or URL delimiters (`?`, `#`).
 - Protocol details handled automatically by the server: `deepseek_create_file` always sends `purpose` before `file`; `deepseek_ocr` sends only `purpose` and `file`.
 

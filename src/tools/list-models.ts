@@ -16,18 +16,18 @@ export const listModelsOutputSchema = z.looseObject({
       id: z.string(),
       object: z.string(),
       owned_by: z.string(),
-      name: z.string().optional(),
-      context_window: z.number().optional(),
-      max_output_tokens: z.number().optional(),
-      input_modalities: z.array(z.string()).optional(),
-      output_modalities: z.array(z.string()).optional(),
+      name: z.string().nullish(),
+      context_window: z.number().nullish(),
+      max_output_tokens: z.number().nullish(),
+      input_modalities: z.array(z.string()).nullish(),
+      output_modalities: z.array(z.string()).nullish(),
       effort: z
         .looseObject({
-          supported_levels: z.array(z.string()),
-          default_level: z.string().optional(),
+          supported_levels: z.array(z.string()).nullish(),
+          default_level: z.string().nullish(),
         })
-        .optional(),
-      api_capabilities: z.record(z.string(), z.unknown()).optional(),
+        .nullish(),
+      api_capabilities: z.record(z.string(), z.unknown()).nullish(),
     }),
   ),
 });
@@ -47,10 +47,12 @@ export function registerListModelsTool(server: McpServer, client: DeepSeekClient
         openWorldHint: true,
       },
     },
-    async () => {
+    async (_input, ctx) => {
       try {
+        const signal = ctx?.mcpReq?.signal;
         const result = await client.requestJson<ModelsResponse>('/models', {
           method: 'GET',
+          signal,
         });
         return formatJsonResult(result);
       } catch (error) {
