@@ -8,6 +8,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_HTTP_ALLOW_REMOTE_FILE_URLS,
+  DEFAULT_HTTP_ARTIFACT_MAX_ITEM_BYTES,
+  DEFAULT_HTTP_ARTIFACT_MAX_TOTAL_BYTES,
+  DEFAULT_HTTP_ARTIFACT_TTL_SECONDS,
+  DEFAULT_HTTP_ARTIFACTS_ENABLED,
   DEFAULT_HTTP_HEADERS_TIMEOUT_MS,
   DEFAULT_HTTP_HOST,
   DEFAULT_HTTP_LOG_FORMAT,
@@ -121,14 +126,25 @@ describe('transport and HTTP config parsing', () => {
       metricsPath: '/prom/metrics',
     });
     expect(
-      parseCliArgs(['--log-level=silent', '--log-format', 'text', '--metrics', '--metrics-path=/telemetry']),
+      parseCliArgs([
+        '--log-level=silent',
+        '--log-format',
+        'text',
+        '--metrics',
+        '--metrics-path=/telemetry',
+        '--public-url=https://mcp.example.com/deepseek-tools/',
+        '--no-artifacts',
+      ]),
     ).toEqual({
       help: false,
       logLevel: 'silent',
       logFormat: 'text',
       metricsEnabled: true,
       metricsPath: '/telemetry',
+      publicUrl: 'https://mcp.example.com/deepseek-tools',
+      artifactsEnabled: false,
     });
+    expect(parseCliArgs(['--artifacts'])).toEqual({ help: false, artifactsEnabled: true });
   });
 
   it('rejects invalid CLI arguments', () => {
@@ -144,6 +160,10 @@ describe('transport and HTTP config parsing', () => {
     expect(() => parseCliArgs(['--log-format', 'yaml'])).toThrow(/Invalid --log-format/);
     expect(() => parseCliArgs(['--metrics-path'])).toThrow(/Missing value for --metrics-path/);
     expect(() => parseCliArgs(['--metrics-path', '/metrics?a=1'])).toThrow(/Invalid --metrics-path/);
+    expect(() => parseCliArgs(['--public-url', 'ftp://example.com'])).toThrow(/Invalid --public-url/);
+    expect(() => parseCliArgs(['--public-url', 'https://user:pass@example.com/mcp'])).toThrow(
+      /Invalid --public-url/,
+    );
   });
 
   it('loads transport and HTTP defaults from env with CLI overrides', () => {
@@ -156,12 +176,18 @@ describe('transport and HTTP config parsing', () => {
       host: DEFAULT_HTTP_HOST,
       port: DEFAULT_HTTP_PORT,
       path: DEFAULT_HTTP_PATH,
+      publicUrl: undefined,
       allowedHosts: undefined,
       allowedOrigins: undefined,
       authToken: undefined,
       maxBodyBytes: DEFAULT_HTTP_MAX_BODY_BYTES,
       maxTtsBytes: DEFAULT_HTTP_MAX_TTS_BYTES,
       maxConcurrentRequests: DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS,
+      artifactsEnabled: DEFAULT_HTTP_ARTIFACTS_ENABLED,
+      artifactTtlSeconds: DEFAULT_HTTP_ARTIFACT_TTL_SECONDS,
+      artifactMaxTotalBytes: DEFAULT_HTTP_ARTIFACT_MAX_TOTAL_BYTES,
+      artifactMaxItemBytes: DEFAULT_HTTP_ARTIFACT_MAX_ITEM_BYTES,
+      allowRemoteFileUrls: DEFAULT_HTTP_ALLOW_REMOTE_FILE_URLS,
       logLevel: DEFAULT_HTTP_LOG_LEVEL,
       logFormat: DEFAULT_HTTP_LOG_FORMAT,
       metricsEnabled: DEFAULT_HTTP_METRICS_ENABLED,
@@ -174,37 +200,53 @@ describe('transport and HTTP config parsing', () => {
         MCP_HTTP_HOST: '0.0.0.0',
         MCP_HTTP_PORT: '9000',
         MCP_HTTP_PATH: '/custom/mcp/',
+        MCP_HTTP_PUBLIC_URL: 'https://mcp.example.com/deepseek-tools/',
         MCP_HTTP_ALLOWED_HOSTS: 'mcp.example.com, localhost ',
         MCP_HTTP_ALLOWED_ORIGINS: 'app.example.com',
         MCP_HTTP_AUTH_TOKEN: '  secret-token  ',
         MCP_HTTP_MAX_BODY_BYTES: '16777216',
         MCP_HTTP_MAX_TTS_BYTES: '8388608',
         MCP_HTTP_MAX_CONCURRENT_REQUESTS: '32',
+        MCP_HTTP_ARTIFACTS_ENABLED: '0',
+        MCP_HTTP_ARTIFACT_TTL_SECONDS: '120',
+        MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES: '1048576',
+        MCP_HTTP_ARTIFACT_MAX_ITEM_BYTES: '524288',
+        MCP_HTTP_ALLOW_REMOTE_FILE_URLS: 'false',
         MCP_HTTP_LOG_LEVEL: 'warn',
         MCP_HTTP_LOG_FORMAT: 'json',
         MCP_HTTP_METRICS_ENABLED: '0',
         MCP_HTTP_METRICS_PATH: '/internal/metrics/',
         MCP_HTTP_METRICS_AUTH_TOKEN: '  scrape-secret  ',
       },
-      { port: 9001, logLevel: 'debug', metricsEnabled: true },
+      { port: 9001, logLevel: 'debug', metricsEnabled: true, artifactsEnabled: true },
     );
 
     expect(configured).toEqual({
       host: '0.0.0.0',
       port: 9001,
       path: '/custom/mcp',
+      publicUrl: 'https://mcp.example.com/deepseek-tools',
       allowedHosts: ['mcp.example.com', 'localhost'],
       allowedOrigins: ['app.example.com'],
       authToken: 'secret-token',
       maxBodyBytes: 16_777_216,
       maxTtsBytes: 8_388_608,
       maxConcurrentRequests: 32,
+      artifactsEnabled: true,
+      artifactTtlSeconds: 120,
+      artifactMaxTotalBytes: 1_048_576,
+      artifactMaxItemBytes: 524_288,
+      allowRemoteFileUrls: false,
       logLevel: 'debug',
       logFormat: 'json',
       metricsEnabled: true,
       metricsPath: '/internal/metrics',
       metricsAuthToken: 'scrape-secret',
     });
+
+    expect(() =>
+      loadHttpConfig({ MCP_HTTP_PATH: '/mcp', MCP_HTTP_METRICS_PATH: '/mcp/artifacts' }),
+    ).toThrow(/must not collide with artifacts path/);
 
     expect(loadHttpConfig({ MCP_HTTP_MAX_CONCURRENT_REQUESTS: '0' }).maxConcurrentRequests).toBe(0);
     expect(() => loadHttpConfig({ MCP_HTTP_MAX_TTS_BYTES: '0' })).toThrow(/MCP_HTTP_MAX_TTS_BYTES/);
@@ -1648,7 +1690,21 @@ describe('Streamable HTTP server integration', () => {
           | Record<string, { enum?: string[] }>
           | undefined
       )?.return_audio?.enum;
-      expect(returnAudioEnum).toEqual(['auto', 'always']);
+      expect(returnAudioEnum).toEqual(['auto', 'always', 'text_base64', 'artifact_only']);
+
+      // HTTP schemas expose file_url and artifact_id alternatives for large transfers.
+      expect(props('deepseek_create_file')).toEqual(
+        expect.arrayContaining(['file_base64', 'file_url', 'artifact_id']),
+      );
+      expect(props('deepseek_ocr')).toEqual(
+        expect.arrayContaining(['file_base64', 'file_url', 'artifact_id', 'strip_layout_tokens']),
+      );
+      expect(props('deepseek_asr')).toEqual(
+        expect.arrayContaining(['file_base64', 'file_url', 'artifact_id']),
+      );
+      expect(props('deepseek_search')).toEqual(
+        expect.arrayContaining(['image_url', 'image_base64', 'artifact_id', 'max_summary_chars']),
+      );
 
       // 2. Reject local path arguments across all 5 tools without calling upstream or touching disk.
       const rejectCases: Array<{ name: string; args: Record<string, unknown> }> = [
@@ -1704,6 +1760,11 @@ describe('Streamable HTTP server integration', () => {
       for (const tc of rejectCases) {
         const res = await client.callTool({ name: tc.name, arguments: tc.args });
         expect(res.isError, `expected ${tc.name} to reject ${JSON.stringify(tc.args)}`).toBe(true);
+        if ('file_path' in tc.args || 'image_path' in tc.args || 'output_path' in tc.args) {
+          const text = (res.content as Array<{ text?: string }>)[0]?.text ?? '';
+          expect(text).toContain('HTTP mode');
+          expect(text).toContain('refresh');
+        }
       }
       expect(fetchMock).not.toHaveBeenCalled();
       await expect(fs.access(ttsOutFile)).rejects.toThrow();
@@ -1962,6 +2023,407 @@ describe('Streamable HTTP server integration', () => {
     } finally {
       releaseSlow?.();
       await running.close();
+    }
+  });
+
+  it('delivers TTS audio via text_base64, artifact_only, HTTP download with owner isolation, and TTS -> ASR closed loop', async () => {
+    const wavBytes = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt mock-tts-audio-payload');
+    let capturedAsrBytes: Buffer | undefined;
+    let capturedAsrFilename: string | undefined;
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      if (urlStr.includes('/v1/tools/tts')) {
+        return new Response(wavBytes, {
+          status: 200,
+          headers: { 'content-type': 'audio/wav' },
+        });
+      }
+      if (urlStr.includes('/v1/tools/asr')) {
+        const form = init?.body as FormData;
+        const file = form.get('file') as File;
+        capturedAsrFilename = file.name;
+        capturedAsrBytes = Buffer.from(await file.arrayBuffer());
+        return new Response(
+          JSON.stringify({ request_id: 'asr-loop-1', text: 'hello round trip', duration_ms: 1200 }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const running = await startHttpServer({
+      config: loadConfig({}),
+      fetchImpl: fetchMock,
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_PORT: '0',
+        MCP_HTTP_PUBLIC_URL: 'https://mcp.example.com/deepseek-tools',
+      }),
+    });
+
+    const ownerClient = new Client({ name: 'tts-owner', version: '1.0.0' });
+    const otherClient = new Client({ name: 'tts-other', version: '1.0.0' });
+
+    try {
+      await ownerClient.connect(
+        new StreamableHTTPClientTransport(new URL(running.url), {
+          requestInit: { headers: { Authorization: 'Bearer sk-owner-key' } },
+        }),
+      );
+      await otherClient.connect(
+        new StreamableHTTPClientTransport(new URL(running.url), {
+          requestInit: { headers: { Authorization: 'Bearer sk-other-key' } },
+        }),
+      );
+
+      // 1. return_audio: "text_base64" embeds audio_base64 directly in JSON text (works even when clients drop binary audio blocks).
+      const textB64Res = await ownerClient.callTool({
+        name: 'deepseek_tts',
+        arguments: { text: 'hello round trip', return_audio: 'text_base64' },
+      });
+      expect(textB64Res.isError).toBeUndefined();
+      const textB64Meta = textB64Res.structuredContent as Record<string, unknown>;
+      expect(textB64Meta.audio_included).toBe(true);
+      expect(textB64Meta.audio_base64).toBe(wavBytes.toString('base64'));
+      expect(textB64Meta.artifact_id).toMatch(/^art_/);
+      expect(textB64Meta.download_url).toBe(
+        `https://mcp.example.com/deepseek-tools/artifacts/${String(textB64Meta.artifact_id)}`,
+      );
+      // No redundant binary audio content block when text_base64 is selected.
+      expect(textB64Res.content).toHaveLength(1);
+      expect((textB64Res.content as Array<{ type: string }>)[0]?.type).toBe('text');
+
+      // 2. return_audio: "artifact_only" omits inline audio & returns artifact_id + download metadata.
+      const artifactOnlyRes = await ownerClient.callTool({
+        name: 'deepseek_tts',
+        arguments: { text: 'hello round trip', return_audio: 'artifact_only' },
+      });
+      expect(artifactOnlyRes.isError).toBeUndefined();
+      const artMeta = artifactOnlyRes.structuredContent as Record<string, unknown>;
+      const artifactId = String(artMeta.artifact_id);
+      expect(artMeta.audio_included).toBe(false);
+      expect(artMeta.audio_base64).toBeUndefined();
+      expect(artMeta.download_path).toBe(`/mcp/artifacts/${artifactId}`);
+      expect(artMeta.download_url).toBe(
+        `https://mcp.example.com/deepseek-tools/artifacts/${artifactId}`,
+      );
+      expect(artifactOnlyRes.content).toHaveLength(1);
+
+      // 3. Owner can download the raw WAV over HTTP; missing key -> 401; different API key -> 404.
+      const localDownloadUrl = `http://127.0.0.1:${running.port}/mcp/artifacts/${artifactId}`;
+      const noAuthDownload = await fetch(localDownloadUrl);
+      expect(noAuthDownload.status).toBe(401);
+
+      const otherUserDownload = await fetch(localDownloadUrl, {
+        headers: { Authorization: 'Bearer sk-other-key' },
+      });
+      expect(otherUserDownload.status).toBe(404);
+
+      const ownerHead = await fetch(localDownloadUrl, {
+        method: 'HEAD',
+        headers: { Authorization: 'Bearer sk-owner-key' },
+      });
+      expect(ownerHead.status).toBe(200);
+      expect(ownerHead.headers.get('content-type')).toBe('audio/wav');
+      expect(ownerHead.headers.get('content-length')).toBe(String(wavBytes.byteLength));
+      expect(ownerHead.headers.get('content-disposition')).toContain('attachment;');
+
+      const ownerDownload = await fetch(localDownloadUrl, {
+        headers: { Authorization: 'Bearer sk-owner-key' },
+      });
+      expect(ownerDownload.status).toBe(200);
+      expect(Buffer.from(await ownerDownload.arrayBuffer()).equals(wavBytes)).toBe(true);
+
+      // 4. Zero-Base64 TTS -> ASR closed loop using artifact_id; other user cannot access owner's artifact.
+      const otherAsrRes = await otherClient.callTool({
+        name: 'deepseek_asr',
+        arguments: { artifact_id: artifactId },
+      });
+      expect(otherAsrRes.isError).toBe(true);
+
+      const asrRes = await ownerClient.callTool({
+        name: 'deepseek_asr',
+        arguments: { artifact_id: artifactId },
+      });
+      expect(asrRes.isError).toBeUndefined();
+      expect(asrRes.structuredContent).toMatchObject({ text: 'hello round trip' });
+      expect(capturedAsrBytes?.equals(wavBytes)).toBe(true);
+      expect(capturedAsrFilename).toMatch(/^tts-.*\.wav$/);
+
+      // 5. Owner can DELETE the artifact; subsequent GET returns 404.
+      const delRes = await fetch(localDownloadUrl, {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer sk-owner-key' },
+      });
+      expect(delRes.status).toBe(200);
+      expect(await delRes.json()).toEqual({ artifact_id: artifactId, deleted: true });
+
+      const afterDelete = await fetch(localDownloadUrl, {
+        headers: { Authorization: 'Bearer sk-owner-key' },
+      });
+      expect(afterDelete.status).toBe(404);
+    } finally {
+      await Promise.all([ownerClient.close(), otherClient.close()]);
+      await running.close();
+    }
+  });
+
+  it('supports staging large binaries via POST /mcp/artifacts and SSRF-protected file_url in HTTP mode', async () => {
+    const uploadedPdf = Buffer.from('%PDF-1.4 staged-large-document-payload');
+    const uploadedPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const remoteDoc = Buffer.from('%PDF-1.4 remote-url-document');
+    let seenFileBytes: Buffer | undefined;
+    let seenOcrBytes: Buffer | undefined;
+    let seenSearchImageBase64: string | undefined;
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      if (urlStr.includes('/files')) {
+        const form = init?.body as FormData;
+        const file = form.get('file') as File;
+        seenFileBytes = Buffer.from(await file.arrayBuffer());
+        return new Response(
+          JSON.stringify({
+            id: 'file-api-staged-1',
+            object: 'file',
+            bytes: seenFileBytes.byteLength,
+            created_at: 1_700_000_000,
+            filename: file.name,
+            purpose: String(form.get('purpose')),
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (urlStr.includes('/v1/tools/ocr')) {
+        const form = init?.body as FormData;
+        const file = form.get('file') as File;
+        seenOcrBytes = Buffer.from(await file.arrayBuffer());
+        return new Response(
+          JSON.stringify({
+            id: 'ocr-staged-1',
+            object: 'ocr.result',
+            created: 1_700_000_000,
+            purpose: 'rich_layout_recognition',
+            page_count: 1,
+            pages: [
+              {
+                index: 0,
+                text: '<｜ref｜>title<｜/ref｜><｜box｜>[[10,10,500,100]]<｜/box｜> Clean Heading',
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (urlStr.includes('/v1/tools/search')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { image?: { base64?: string } };
+        seenSearchImageBase64 = body.image?.base64;
+        return new Response(
+          JSON.stringify({
+            type: 'image_to_image',
+            results: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const remoteFileFetcher = vi.fn().mockResolvedValue({
+      data: remoteDoc,
+      filename: 'remote.pdf',
+      contentType: 'application/pdf',
+      finalUrl: 'https://files.example.com/remote.pdf',
+    });
+
+    // Small MCP_HTTP_MAX_BODY_BYTES (512 bytes) while artifact upload allows 4096 bytes.
+    const running = await startHttpServer({
+      config: loadConfig({}),
+      fetchImpl: fetchMock,
+      remoteFileFetcher,
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_PORT: '0',
+        MCP_HTTP_MAX_BODY_BYTES: '4096',
+        MCP_HTTP_ARTIFACT_MAX_ITEM_BYTES: '1024',
+      }),
+    });
+    const client = new Client({ name: 'staging-client', version: '1.0.0' });
+
+    try {
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(running.url), {
+          requestInit: { headers: { Authorization: 'Bearer sk-stage-user' } },
+        }),
+      );
+
+      // 1. Upload via multipart/form-data to POST /mcp/artifacts
+      const form = new FormData();
+      form.append('file', new Blob([uploadedPdf], { type: 'application/pdf' }), 'paper.pdf');
+      const uploadPdfRes = await fetch(running.artifactsUrl!, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer sk-stage-user' },
+        body: form,
+      });
+      expect(uploadPdfRes.status).toBe(201);
+      const pdfArtifact = (await uploadPdfRes.json()) as { artifact_id: string; filename: string };
+      expect(pdfArtifact.filename).toBe('paper.pdf');
+
+      // 2. Upload raw binary via X-Filename header
+      const uploadPngRes = await fetch(running.artifactsUrl!, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer sk-stage-user',
+          'Content-Type': 'image/png',
+          'X-Filename': 'query.png',
+        },
+        body: uploadedPng,
+      });
+      expect(uploadPngRes.status).toBe(201);
+      const pngArtifact = (await uploadPngRes.json()) as { artifact_id: string };
+
+      // Oversized artifact upload returns 413
+      const oversizedRes = await fetch(running.artifactsUrl!, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer sk-stage-user',
+          'Content-Type': 'application/octet-stream',
+          'X-Filename': 'huge.bin',
+        },
+        body: Buffer.alloc(2048, 1),
+      });
+      expect(oversizedRes.status).toBe(413);
+
+      // 3. Pass artifact_id to deepseek_create_file, deepseek_ocr (with strip_layout_tokens), and deepseek_search
+      const createRes = await client.callTool({
+        name: 'deepseek_create_file',
+        arguments: { purpose: 'text_recognition', artifact_id: pdfArtifact.artifact_id },
+      });
+      expect(createRes.isError).toBeUndefined();
+      expect(seenFileBytes?.equals(uploadedPdf)).toBe(true);
+
+      const ocrRes = await client.callTool({
+        name: 'deepseek_ocr',
+        arguments: {
+          purpose: 'rich_layout_recognition',
+          artifact_id: pdfArtifact.artifact_id,
+          strip_layout_tokens: true,
+        },
+      });
+      expect(ocrRes.isError).toBeUndefined();
+      expect(seenOcrBytes?.equals(uploadedPdf)).toBe(true);
+      expect((ocrRes.structuredContent as { pages: Array<{ text: string }> }).pages[0]?.text).toBe(
+        'Clean Heading',
+      );
+
+      const imgSearchRes = await client.callTool({
+        name: 'deepseek_search',
+        arguments: { type: 'image_to_image', artifact_id: pngArtifact.artifact_id },
+      });
+      expect(imgSearchRes.isError).toBeUndefined();
+      expect(seenSearchImageBase64).toBe(uploadedPng.toString('base64'));
+
+      // 4. file_url fetches via remoteFileFetcher and uploads to DeepSeek
+      const urlOcrRes = await client.callTool({
+        name: 'deepseek_ocr',
+        arguments: {
+          purpose: 'text_recognition',
+          file_url: 'https://files.example.com/remote.pdf',
+        },
+      });
+      expect(urlOcrRes.isError).toBeUndefined();
+      expect(remoteFileFetcher).toHaveBeenCalledTimes(1);
+      expect(seenOcrBytes?.equals(remoteDoc)).toBe(true);
+
+      // Prometheus metrics record the bounded "artifacts" route label
+      const metricsText = await (await fetch(running.metricsUrl!)).text();
+      expect(metricsText).toContain('route="artifacts"');
+    } finally {
+      await client.close();
+      await running.close();
+    }
+  });
+
+  it('blocks SSRF file_url targets in HTTP mode and adapts schemas when artifacts or remote URLs are disabled', async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+
+    // 1. Real default SSRF fetcher blocks private/metadata file_url before calling DeepSeek.
+    const ssrfServer = await startHttpServer({
+      config: loadConfig({}),
+      fetchImpl: fetchMock,
+      httpConfig: loadHttpConfig({ MCP_HTTP_PORT: '0' }),
+    });
+    const ssrfClient = new Client({ name: 'ssrf-test', version: '1.0.0' });
+    try {
+      await ssrfClient.connect(
+        new StreamableHTTPClientTransport(new URL(ssrfServer.url), {
+          requestInit: { headers: { Authorization: 'Bearer sk-ssrf-test' } },
+        }),
+      );
+      const blockedRes = await ssrfClient.callTool({
+        name: 'deepseek_ocr',
+        arguments: {
+          purpose: 'text_recognition',
+          file_url: 'http://169.254.169.254/latest/meta-data/',
+        },
+      });
+      expect(blockedRes.isError).toBe(true);
+      expect((blockedRes.content as Array<{ text: string }>)[0]?.text).toMatch(/SSRF/i);
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      await ssrfClient.close();
+      await ssrfServer.close();
+    }
+
+    // 2. Disabling artifacts and remote URLs omits those fields from tools/list and returns 404 on /mcp/artifacts.
+    const restrictedServer = await startHttpServer({
+      config: loadConfig({}),
+      fetchImpl: fetchMock,
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_PORT: '0',
+        MCP_HTTP_ARTIFACTS_ENABLED: 'false',
+        MCP_HTTP_ALLOW_REMOTE_FILE_URLS: 'false',
+      }),
+    });
+    const restrictedClient = new Client({ name: 'restricted-test', version: '1.0.0' });
+    try {
+      expect(restrictedServer.artifactsUrl).toBeUndefined();
+      const artifacts404 = await fetch(`http://127.0.0.1:${restrictedServer.port}/mcp/artifacts`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer sk-test' },
+        body: 'hi',
+      });
+      expect(artifacts404.status).toBe(404);
+
+      await restrictedClient.connect(
+        new StreamableHTTPClientTransport(new URL(restrictedServer.url), {
+          requestInit: { headers: { Authorization: 'Bearer sk-test' } },
+        }),
+      );
+      const { tools } = await restrictedClient.listTools();
+      const byName = new Map(tools.map((t) => [t.name, t]));
+      const props = (name: string) =>
+        Object.keys(
+          (byName.get(name)?.inputSchema.properties as Record<string, unknown> | undefined) ?? {},
+        );
+      expect(props('deepseek_ocr')).not.toContain('artifact_id');
+      expect(props('deepseek_ocr')).not.toContain('file_url');
+      expect(props('deepseek_create_file')).not.toContain('artifact_id');
+      expect(props('deepseek_create_file')).not.toContain('file_url');
+      expect(props('deepseek_asr')).not.toContain('artifact_id');
+      expect(props('deepseek_asr')).not.toContain('file_url');
+      expect(props('deepseek_search')).not.toContain('artifact_id');
+
+      const returnAudioEnum = (
+        byName.get('deepseek_tts')?.inputSchema.properties as
+          | Record<string, { enum?: string[] }>
+          | undefined
+      )?.return_audio?.enum;
+      expect(returnAudioEnum).toEqual(['auto', 'always', 'text_base64']);
+    } finally {
+      await restrictedClient.close();
+      await restrictedServer.close();
     }
   });
 });

@@ -14,6 +14,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
+import { ArtifactStore, hashOwnerApiKey } from './artifacts.js';
 import { DeepSeekClient, type DeepSeekClientOptions, type FetchLike } from './client.js';
 import {
   DEFAULT_HTTP_HEADERS_TIMEOUT_MS,
@@ -38,6 +39,9 @@ import {
 } from './metrics.js';
 import { createServer, SERVER_NAME, SERVER_VERSION } from './server.js';
 import { loadBuiltinSkills } from './skills.js';
+import { readStreamToBufferWithLimit } from './utils/files.js';
+import type { RemoteFileFetcher } from './utils/remote-fetch.js';
+import { ValidationError, sanitizeFilename } from './utils/validation.js';
 
 type NodeRequestInit = RequestInit & { duplex?: 'half' };
 
@@ -70,9 +74,11 @@ function withSecurityHeaders(response: Response): Response {
 export interface CreateHttpFetchHandlerOptions {
   config?: DeepSeekConfig;
   fetchImpl?: FetchLike;
+  remoteFileFetcher?: RemoteFileFetcher;
   httpConfig?: HttpServerConfig;
   logger?: ConsoleLogger;
   metrics?: MetricsRegistry;
+  artifactStore?: ArtifactStore;
   skills?: SkillsExtension | null;
   onerror?: (error: Error) => void;
 }
@@ -82,6 +88,7 @@ export interface HttpFetchHandler {
   close: () => Promise<void>;
   mcpHandler: McpHttpHandler;
   metrics?: MetricsRegistry;
+  artifactStore?: ArtifactStore;
   effectiveAllowedHosts?: string[];
   effectiveAllowedOrigins?: string[];
 }
@@ -91,11 +98,13 @@ export interface StartHttpServerOptions extends CreateHttpFetchHandlerOptions {}
 export interface RunningHttpServer {
   server: http.Server;
   url: string;
+  artifactsUrl?: string;
   metricsUrl?: string;
   host: string;
   port: number;
   path: string;
   metrics?: MetricsRegistry;
+  artifactStore?: ArtifactStore;
   skills?: SkillsExtension;
   effectiveAllowedHosts?: string[];
   effectiveAllowedOrigins?: string[];
@@ -192,6 +201,144 @@ function roundDurationMs(durationMs: number): number {
   return Math.round(durationMs * 10) / 10;
 }
 
+const MULTIPART_OVERHEAD_BYTES = 64 * 1024; // 64 KiB envelope allowance for multipart headers/boundaries
+
+const ARTIFACT_MIME_EXTENSIONS: Record<string, string> = {
+  'application/pdf': '.pdf',
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'audio/wav': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/pcm': '.pcm',
+  'audio/ogg': '.ogg',
+  'audio/opus': '.opus',
+  'text/plain': '.txt',
+};
+
+function formatContentDisposition(filename: string): string {
+  const asciiSafe = filename
+    .replace(/["\\\r\n]/g, '_')
+    .replace(/[^\x20-\x7e]/g, '_');
+  const encoded = encodeURIComponent(filename);
+  return `attachment; filename="${asciiSafe || 'download.bin'}"; filename*=UTF-8''${encoded}`;
+}
+
+function getArtifactsBasePath(mcpPath: string): string {
+  return mcpPath === '/' ? '/artifacts' : `${mcpPath}/artifacts`;
+}
+
+function resolveArtifactPublicBaseUrl(
+  httpConfig: HttpServerConfig,
+  loopback: boolean,
+  requestUrl: string | undefined,
+  artifactsBasePath: string,
+): string | undefined {
+  if (httpConfig.publicUrl) {
+    return `${httpConfig.publicUrl}/artifacts`;
+  }
+  if (loopback && requestUrl) {
+    try {
+      const parsed = new URL(requestUrl);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return `${parsed.origin}${artifactsBasePath}`;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function parseContentLengthHeader(headers: Headers): number | undefined {
+  const raw = headers.get('content-length')?.trim();
+  if (!raw || !/^\d+$/.test(raw)) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+async function parseArtifactUpload(
+  request: Request,
+  maxItemBytes: number,
+): Promise<{ data: Buffer; filename: string; mimeType: string }> {
+  const contentType = request.headers.get('content-type')?.trim() ?? '';
+  const lowerContentType = contentType.toLowerCase();
+  const contentLength = parseContentLengthHeader(request.headers);
+
+  if (lowerContentType.startsWith('multipart/form-data')) {
+    const envelopeLimit = maxItemBytes + MULTIPART_OVERHEAD_BYTES;
+    if (contentLength !== undefined && contentLength > envelopeLimit) {
+      throw new ValidationError(
+        `Artifact upload size (${contentLength} bytes) exceeds maximum allowed (${maxItemBytes} bytes).`,
+      );
+    }
+    const rawBody = await readStreamToBufferWithLimit(
+      request.body,
+      envelopeLimit,
+      'Artifact upload',
+    );
+    const bodyView = new Uint8Array(
+      rawBody.buffer as ArrayBuffer,
+      rawBody.byteOffset,
+      rawBody.byteLength,
+    );
+    let formData: FormData;
+    try {
+      const synthetic = new Response(bodyView, {
+        headers: { 'content-type': contentType },
+      });
+      formData = await synthetic.formData();
+    } catch (error) {
+      throw new ValidationError(
+        `Invalid multipart/form-data artifact upload: ${(error as Error).message}`,
+      );
+    }
+    const fileEntry = formData.get('file');
+    if (!fileEntry || typeof fileEntry === 'string') {
+      throw new ValidationError('Invalid multipart artifact upload: missing "file" field.');
+    }
+    if (fileEntry.size === 0) {
+      throw new ValidationError('Invalid artifact upload: file must not be empty.');
+    }
+    if (fileEntry.size > maxItemBytes) {
+      throw new ValidationError(
+        `Artifact upload size (${fileEntry.size} bytes) exceeds maximum allowed (${maxItemBytes} bytes).`,
+      );
+    }
+    const explicitNameEntry = formData.get('filename');
+    const explicitName =
+      typeof explicitNameEntry === 'string' && explicitNameEntry.trim().length > 0
+        ? explicitNameEntry.trim()
+        : request.headers.get('x-filename')?.trim();
+    const fallbackName =
+      'name' in fileEntry && typeof fileEntry.name === 'string' && fileEntry.name.trim().length > 0
+        ? fileEntry.name.trim()
+        : 'upload.bin';
+    const filename = sanitizeFilename(explicitName || fallbackName, 'filename');
+    const mimeType = fileEntry.type?.trim() || 'application/octet-stream';
+    const data = Buffer.from(await fileEntry.arrayBuffer());
+    return { data, filename, mimeType };
+  }
+
+  if (contentLength !== undefined && contentLength > maxItemBytes) {
+    throw new ValidationError(
+      `Artifact upload size (${contentLength} bytes) exceeds maximum allowed (${maxItemBytes} bytes).`,
+    );
+  }
+  const data = await readStreamToBufferWithLimit(request.body, maxItemBytes, 'Artifact upload');
+  const parsedUrl = new URL(request.url, 'http://localhost');
+  const rawFilename =
+    request.headers.get('x-filename')?.trim() ||
+    parsedUrl.searchParams.get('filename')?.trim();
+  const baseMime = contentType.split(';', 1)[0]?.trim().toLowerCase() || 'application/octet-stream';
+  const defaultExt = ARTIFACT_MIME_EXTENSIONS[baseMime] ?? '.bin';
+  const filename = sanitizeFilename(rawFilename || `upload${defaultExt}`, 'filename');
+  return { data, filename, mimeType: baseMime };
+}
+
 /**
  * Create a Web-Standard fetch handler wrapping the MCP Streamable HTTP handler
  * with Host/Origin DNS rebinding validation, optional Bearer token auth,
@@ -218,6 +365,17 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
   const ownsMetrics = options.metrics === undefined && httpConfig.metricsEnabled;
   const metrics =
     options.metrics ?? (httpConfig.metricsEnabled ? createMetricsRegistry() : undefined);
+  const ownsArtifactStore = options.artifactStore === undefined && httpConfig.artifactsEnabled;
+  const artifactStore =
+    options.artifactStore ??
+    (httpConfig.artifactsEnabled
+      ? new ArtifactStore({
+          maxTotalBytes: httpConfig.artifactMaxTotalBytes,
+          maxItemBytes: httpConfig.artifactMaxItemBytes,
+          ttlMs: httpConfig.artifactTtlSeconds * 1000,
+        })
+      : undefined);
+  const artifactsBasePath = getArtifactsBasePath(httpConfig.path);
   const skills = options.skills ?? undefined;
 
   const requestContexts = new WeakMap<Request, RequestContext>();
@@ -277,12 +435,26 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
           }
         },
       });
+      const artifactOwnerKeyHash = requestApiKey ? hashOwnerApiKey(requestApiKey) : undefined;
+      const artifactPublicBaseUrl = resolveArtifactPublicBaseUrl(
+        httpConfig,
+        loopback,
+        ctx.requestInfo?.url,
+        artifactsBasePath,
+      );
       return createServer({
         config: requestConfig,
         client: requestClient,
         skills,
         allowLocalFiles: false,
+        allowRemoteFileUrls: httpConfig.allowRemoteFileUrls,
+        remoteFileFetcher: options.remoteFileFetcher,
+        maxBodyBytes: httpConfig.maxBodyBytes,
         maxTtsBytes: httpConfig.maxTtsBytes,
+        artifactStore,
+        artifactOwnerKeyHash,
+        artifactBasePath: artifactStore ? artifactsBasePath : undefined,
+        artifactPublicBaseUrl: artifactStore ? artifactPublicBaseUrl : undefined,
         onToolCallStart: (toolName) => {
           metrics?.incToolInFlight(toolName);
         },
@@ -341,6 +513,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
     const method = request.method.toUpperCase();
     const route = normalizeHttpRoute(pathname, {
       mcpPath: httpConfig.path,
+      artifactsEnabled: artifactStore !== undefined,
       metricsEnabled: httpConfig.metricsEnabled,
       metricsPath: httpConfig.metricsPath,
     });
@@ -486,6 +659,176 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
         return response;
       }
 
+      const isArtifactsCollection = artifactStore !== undefined && pathname === artifactsBasePath;
+      const isArtifactItem =
+        artifactStore !== undefined && pathname.startsWith(`${artifactsBasePath}/`);
+
+      if (isArtifactsCollection || isArtifactItem) {
+        if (httpConfig.authToken !== undefined) {
+          const authorized = verifyStaticBearerToken(
+            request.headers.get('authorization'),
+            httpConfig.authToken,
+          );
+          if (!authorized) {
+            const response = jsonResponse({ error: 'Unauthorized' }, 401, {
+              'WWW-Authenticate': 'Bearer',
+            });
+            outcomeRecorded = true;
+            logRejection('auth', response.status);
+            return response;
+          }
+        }
+
+        if (!requestApiKey) {
+          const response = jsonResponse(
+            { error: clientOptions.missingApiKeyMessage },
+            401,
+            hasStaticAuthToken ? undefined : { 'WWW-Authenticate': 'Bearer' },
+          );
+          outcomeRecorded = true;
+          logRejection('auth', response.status);
+          return response;
+        }
+
+        const ownerKeyHash = hashOwnerApiKey(requestApiKey);
+
+        if (isArtifactsCollection) {
+          if (method !== 'POST') {
+            const response = jsonResponse({ error: 'Method Not Allowed' }, 405, { Allow: 'POST' });
+            outcomeRecorded = true;
+            logRejection('method_not_allowed', response.status);
+            return response;
+          }
+
+          if (
+            httpConfig.maxConcurrentRequests > 0 &&
+            activeMcpRequests >= httpConfig.maxConcurrentRequests
+          ) {
+            const response = jsonResponse(
+              { error: 'Server busy: too many concurrent requests' },
+              503,
+              { 'Retry-After': '1' },
+            );
+            outcomeRecorded = true;
+            logRejection('concurrency', response.status);
+            return response;
+          }
+
+          activeMcpRequests += 1;
+          try {
+            const uploaded = await parseArtifactUpload(request, artifactStore.getMaxItemBytes());
+            const meta = artifactStore.put({
+              data: uploaded.data,
+              filename: uploaded.filename,
+              mimeType: uploaded.mimeType,
+              ownerKeyHash,
+            });
+            const downloadPath = `${artifactsBasePath}/${meta.artifact_id}`;
+            const publicBase = resolveArtifactPublicBaseUrl(
+              httpConfig,
+              loopback,
+              request.url,
+              artifactsBasePath,
+            );
+            const downloadUrl = publicBase ? `${publicBase}/${meta.artifact_id}` : undefined;
+            const response = jsonResponse(
+              {
+                ...meta,
+                download_path: downloadPath,
+                ...(downloadUrl ? { download_url: downloadUrl } : {}),
+              },
+              201,
+            );
+            outcomeRecorded = true;
+            logCompletion(response.status, false);
+            return response;
+          } catch (error) {
+            if (error instanceof ValidationError) {
+              const isTooLarge = /exceeds maximum allowed/i.test(error.message);
+              const response = jsonResponse({ error: error.message }, isTooLarge ? 413 : 400);
+              outcomeRecorded = true;
+              logCompletion(response.status, false);
+              return response;
+            }
+            if (error instanceof Error && /empty|0 bytes/i.test(error.message)) {
+              const response = jsonResponse({ error: error.message }, 400);
+              outcomeRecorded = true;
+              logCompletion(response.status, false);
+              return response;
+            }
+            throw error;
+          } finally {
+            activeMcpRequests -= 1;
+          }
+        }
+
+        // Item endpoint: GET / HEAD / DELETE <artifactsBasePath>/<artifact_id>
+        const rawSegment = pathname.slice(artifactsBasePath.length + 1);
+        if (rawSegment.length === 0 || rawSegment.includes('/')) {
+          const response = jsonResponse({ error: 'Not Found' }, 404);
+          outcomeRecorded = true;
+          logRejection('not_found', response.status);
+          return response;
+        }
+        let artifactId: string;
+        try {
+          artifactId = decodeURIComponent(rawSegment);
+        } catch {
+          const response = jsonResponse({ error: 'Not Found' }, 404);
+          outcomeRecorded = true;
+          logRejection('not_found', response.status);
+          return response;
+        }
+
+        if (method === 'GET' || method === 'HEAD') {
+          const entry = artifactStore.get(artifactId, ownerKeyHash);
+          if (!entry) {
+            const response = jsonResponse({ error: 'Artifact not found or expired' }, 404);
+            outcomeRecorded = true;
+            logCompletion(response.status, false);
+            return response;
+          }
+          const headers: Record<string, string> = {
+            'content-type': entry.mimeType,
+            'content-length': String(entry.data.byteLength),
+            'content-disposition': formatContentDisposition(entry.filename),
+          };
+          const bodyView =
+            method === 'HEAD'
+              ? null
+              : new Uint8Array(
+                  entry.data.buffer as ArrayBuffer,
+                  entry.data.byteOffset,
+                  entry.data.byteLength,
+                );
+          const response = new Response(bodyView, { status: 200, headers });
+          outcomeRecorded = true;
+          logCompletion(response.status, false);
+          return response;
+        }
+
+        if (method === 'DELETE') {
+          const deleted = artifactStore.delete(artifactId, ownerKeyHash);
+          if (!deleted) {
+            const response = jsonResponse({ error: 'Artifact not found or expired' }, 404);
+            outcomeRecorded = true;
+            logCompletion(response.status, false);
+            return response;
+          }
+          const response = jsonResponse({ artifact_id: artifactId, deleted: true }, 200);
+          outcomeRecorded = true;
+          logCompletion(response.status, false);
+          return response;
+        }
+
+        const response = jsonResponse({ error: 'Method Not Allowed' }, 405, {
+          Allow: 'GET, HEAD, DELETE',
+        });
+        outcomeRecorded = true;
+        logRejection('method_not_allowed', response.status);
+        return response;
+      }
+
       if (pathname !== httpConfig.path) {
         const response = jsonResponse({ error: 'Not Found' }, 404);
         outcomeRecorded = true;
@@ -606,6 +949,9 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
       try {
         await mcpHandler.close();
       } finally {
+        if (ownsArtifactStore) {
+          artifactStore?.close();
+        }
         if (ownsMetrics) {
           metrics?.close();
         }
@@ -613,6 +959,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
     },
     mcpHandler,
     metrics,
+    artifactStore,
     effectiveAllowedHosts,
     effectiveAllowedOrigins,
   };
@@ -857,6 +1204,11 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
   const boundPort = typeof address === 'object' && address !== null ? address.port : httpConfig.port;
   fallbackAuthority = `${formatHostForAuthority(httpConfig.host)}:${boundPort}`;
   const url = formatHttpUrl(httpConfig.host, boundPort, httpConfig.path);
+  const artifactsUrl = httpConfig.artifactsEnabled
+    ? httpConfig.publicUrl
+      ? `${httpConfig.publicUrl}/artifacts`
+      : formatHttpUrl(httpConfig.host, boundPort, getArtifactsBasePath(httpConfig.path))
+    : undefined;
   const metricsUrl = httpConfig.metricsEnabled
     ? formatHttpUrl(httpConfig.host, boundPort, httpConfig.metricsPath)
     : undefined;
@@ -883,11 +1235,13 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
   return {
     server,
     url,
+    artifactsUrl,
     metricsUrl,
     host: httpConfig.host,
     port: boundPort,
     path: httpConfig.path,
     metrics: handler.metrics,
+    artifactStore: handler.artifactStore,
     skills,
     effectiveAllowedHosts: handler.effectiveAllowedHosts,
     effectiveAllowedOrigins: handler.effectiveAllowedOrigins,

@@ -92,6 +92,30 @@ describe('Prometheus primitives', () => {
         metricsPath: '/metrics',
       }),
     ).toBe('unmatched');
+    expect(
+      normalizeHttpRoute('/mcp/artifacts', {
+        mcpPath: '/mcp',
+        artifactsEnabled: true,
+        metricsEnabled: true,
+        metricsPath: '/metrics',
+      }),
+    ).toBe('artifacts');
+    expect(
+      normalizeHttpRoute('/mcp/artifacts/art_123456', {
+        mcpPath: '/mcp',
+        artifactsEnabled: true,
+        metricsEnabled: true,
+        metricsPath: '/metrics',
+      }),
+    ).toBe('artifacts');
+    expect(
+      normalizeHttpRoute('/mcp/artifacts/art_123456', {
+        mcpPath: '/mcp',
+        artifactsEnabled: false,
+        metricsEnabled: true,
+        metricsPath: '/metrics',
+      }),
+    ).toBe('unmatched');
   });
 
   it('implements Counter with validation, increment, reset, and rendering', () => {

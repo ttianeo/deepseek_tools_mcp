@@ -1,6 +1,6 @@
 ---
 name: deepseek-document-ocr
-description: "Decision matrix, purpose selection, size/format rules, layout token handling, and lifecycle hygiene for DeepSeek OCR and Files API tools (deepseek_ocr, deepseek_create_file, deepseek_list_files, deepseek_retrieve_file, deepseek_delete_file)."
+description: "Decision matrix, purpose selection, size/format rules, HTTP transfer modes, layout token handling, and lifecycle hygiene for DeepSeek OCR and Files API tools (deepseek_ocr, deepseek_create_file, deepseek_list_files, deepseek_retrieve_file, deepseek_delete_file)."
 metadata:
   server: deepseek-tools-mcp
   category: document-ocr
@@ -26,17 +26,20 @@ Use `deepseek_ocr` for direct page-by-page extraction and the Files API (`deepse
 | `text_recognition` | `deepseek_ocr`, `deepseek_create_file` | PDF, DOC/DOCX, PPT/PPTX, PNG, JPEG, WebP, GIF, BMP, TIFF | **100 MiB** (OCR max 1,000 pages) | Extracts text directly from Word/PPT without images; runs page-by-page OCR on all other files. |
 | `rich_layout_recognition` | `deepseek_ocr`, `deepseek_create_file` | PDF, DOC/DOCX, PPT/PPTX, PNG, JPEG, WebP, GIF, BMP, TIFF | **100 MiB** (OCR max 1,000 pages) | Runs page-by-page layout OCR (text, tables, figures) on every file. |
 
-## Binary Upload & Identifier Rules
+## Binary Upload & Identifier Rules (`stdio` vs. Streamable HTTP)
 
-- Provide **exactly one** of `file_path` or `file_base64`.
-- `file_base64` must be **pure standard Base64** with **no** `data:<mime>;base64,` URI prefix, and **requires** `filename`.
-- `filename` must be a **bare filename** (no `/`, `\`, or NUL; not `.` or `..`; max **512 UTF-8 bytes** for `deepseek_create_file`). Optional override when using `file_path`.
+- **`stdio` mode:** Provide **exactly one** of `file_path`, `file_base64`, or `file_url`.
+- **Streamable HTTP mode:** `file_path` is disabled. Provide **exactly one** of:
+  - `file_url` — public HTTP/HTTPS URL fetched server-side with SSRF protection (reaches full 32/64/100 MiB limits without Base64 overhead).
+  - `artifact_id` — ephemeral in-memory artifact staged via `POST <mcp-url>/artifacts` with your API key header (bypasses JSON/Base64 limits up to 100 MiB).
+  - `file_base64` — **pure standard Base64** with **no** `data:<mime>;base64,` URI prefix, requiring `filename`. Practical inline size is bounded by `MCP_HTTP_MAX_BODY_BYTES` (~3 MiB raw under the 4 MiB default) and LLM tool-call token limits—prefer `file_url` or `artifact_id` for medium/large files.
+- `filename` must be a **bare filename** (no `/`, `\`, or NUL; not `.` or `..`; max **512 UTF-8 bytes** for `deepseek_create_file`). Required for `file_base64`; optional override for `file_path`, `file_url`, and `artifact_id`.
 - `file_id` (used in `deepseek_retrieve_file`, `deepseek_delete_file`, and `deepseek_list_files.after`) must not contain whitespace, path separators, or URL delimiters (`?`, `#`).
 - Protocol details handled automatically by the server: `deepseek_create_file` always sends `purpose` before `file`; `deepseek_ocr` sends only `purpose` and `file`.
 
 ## Interpreting `deepseek_ocr` Output
 
-- `pages[].text` preserves raw DeepSeek OCR output unmodified, including special `<｜ref｜>` and `<｜box｜>` layout/region tokens with **normalized `0–1000` coordinates**. Keep or parse these tokens explicitly when reconstructing layout or cropping regions.
+- By default (`strip_layout_tokens: false`), `pages[].text` preserves raw DeepSeek OCR output unmodified, including special `<｜ref｜>` and `<｜box｜>` layout/region tokens with **normalized `0–1000` coordinates**. Keep these tokens when reconstructing layout or cropping regions, or pass `strip_layout_tokens: true` to receive clean plain text without layout markup.
 - Always check `pages[].finish_reason` for every page: `"stop"` indicates normal completion; `"length"` means that page hit the output token limit and may be truncated.
 - Leading keep-alive newlines are stripped transparently, and post-start HTTP 200 `{ "error": ... }` responses are converted into `isError: true` results with retryability hints (do not retry password-protected, unsupported, unparseable, >1,000-page, or oversized files).
 

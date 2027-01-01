@@ -3,12 +3,27 @@
 
 import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
+import type { ArtifactStore } from '../artifacts.js';
 import type { DeepSeekClient } from '../client.js';
-import { MAX_SEARCH_BODY_BYTES, MAX_SEARCH_IMAGE_BYTES } from '../config.js';
+import {
+  DEFAULT_HTTP_MAX_BODY_BYTES,
+  MAX_SEARCH_BODY_BYTES,
+  MAX_SEARCH_IMAGE_BYTES,
+} from '../config.js';
 import type { SearchImageRegion, SearchRequest, SearchResponse } from '../types.js';
 import { decodeBase64Strict, readLocalFileWithLimit } from '../utils/files.js';
 import { formatErrorResult, formatJsonResult } from '../utils/results.js';
 import { ValidationError, isNonWhitespace, validateHttpUrl } from '../utils/validation.js';
+
+function formatApproxInlineBudget(maxBodyBytes: number): string {
+  const approxRawBytes = Math.max(1, Math.floor((maxBodyBytes * 3) / 4));
+  if (approxRawBytes >= 1024 * 1024) {
+    const mib = Math.round((approxRawBytes / (1024 * 1024)) * 10) / 10;
+    return `~${mib} MiB`;
+  }
+  const kib = Math.max(1, Math.round(approxRawBytes / 1024));
+  return `~${kib} KiB`;
+}
 
 const imageRegionSchema = z
   .object({
@@ -79,7 +94,7 @@ export const searchInputSchema = z
       .max(10_000)
       .nullable()
       .optional()
-      .describe("Optional original user question (1-10,000 chars) to improve search intent understanding."),
+      .describe('Optional original user question (1-10,000 chars) to improve search intent understanding.'),
     localization: z
       .string()
       .optional()
@@ -88,6 +103,15 @@ export const searchInputSchema = z
       .boolean()
       .default(false)
       .describe('Whether to include page body content in results (string for text search, text/image segments array for image search). Defaults to false.'),
+    max_summary_chars: z
+      .number()
+      .int()
+      .min(0)
+      .max(10_000)
+      .optional()
+      .describe(
+        'Optional character cap applied to each result summary to keep response payloads compact (0 omits summary text). Omit to return upstream summaries unmodified.',
+      ),
   })
   .superRefine((input, ctx) => {
     const imageSources = [
@@ -129,8 +153,23 @@ export const searchInputSchema = z
     }
   });
 
-export const searchRemoteInputSchema = z
-  .strictObject({
+export interface SearchRemoteSchemaOptions {
+  allowArtifacts?: boolean;
+  maxBodyBytes?: number;
+  artifactBasePath?: string;
+}
+
+export function buildSearchRemoteInputSchema(options: SearchRemoteSchemaOptions = {}) {
+  const allowArtifacts = options.allowArtifacts ?? true;
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_HTTP_MAX_BODY_BYTES;
+  const inlineBudget = formatApproxInlineBudget(maxBodyBytes);
+  const artifactPath = options.artifactBasePath ?? '/mcp/artifacts';
+
+  const allowedSources = allowArtifacts
+    ? 'image_url, image_base64, or artifact_id'
+    : 'image_url or image_base64';
+
+  const shape: Record<string, z.ZodType> = {
     type: z
       .enum(['text', 'text_to_image', 'image_to_image'])
       .default('text')
@@ -147,75 +186,116 @@ export const searchRemoteInputSchema = z
       .string()
       .max(8_192)
       .optional()
-      .describe('Query image HTTP/HTTPS URL (no credentials, max 8,192 chars). Allowed only when type is "image_to_image".'),
+      .describe('Query image HTTP/HTTPS URL (no credentials, max 8,192 chars). Allowed only when type is "image_to_image". Preferred for large images.'),
     image_base64: z
       .string()
       .optional()
-      .describe('Query image in standard Base64 without a "data:" prefix (decoded max 32 MiB). Allowed only when type is "image_to_image". Local image_path is disabled in HTTP mode.'),
-    image_region: imageRegionSchema
-      .optional()
-      .describe('Optional crop region [0, 1] relative coordinates for "image_to_image" search.'),
-    count: z
-      .number()
-      .int()
-      .min(1)
-      .max(50)
-      .default(10)
-      .describe('Number of results to return (1-50). Defaults to 10.'),
-    ori_question: z
+      .describe(
+        `Query image in standard Base64 without a "data:" prefix (practical inline limit ${inlineBudget} raw bytes due to HTTP JSON body cap; use ${allowArtifacts ? 'image_url or artifact_id' : 'image_url'} for larger images up to 32 MiB). Allowed only when type is "image_to_image". Local image_path is disabled in HTTP mode.`,
+      ),
+  };
+
+  if (allowArtifacts) {
+    shape.artifact_id = z
       .string()
       .min(1)
-      .max(10_000)
-      .nullable()
       .optional()
-      .describe("Optional original user question (1-10,000 chars) to improve search intent understanding."),
-    localization: z
-      .string()
-      .optional()
-      .describe('Optional IP address used to prioritize localized search results.'),
-    need_content: z
-      .boolean()
-      .default(false)
-      .describe('Whether to include page body content in results (string for text search, text/image segments array for image search). Defaults to false.'),
-  })
-  .superRefine((input, ctx) => {
-    const imageSources = [
-      input.image_url !== undefined ? 'image_url' : null,
-      input.image_base64 !== undefined ? 'image_base64' : null,
-    ].filter((value): value is string => value !== null);
+      .describe(
+        `Ephemeral in-memory artifact_id previously uploaded via POST ${artifactPath} (max 32 MiB). Allowed only when type is "image_to_image".`,
+      );
+  }
 
-    if (input.query !== undefined && !isNonWhitespace(input.query)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['query'],
-        message: 'query must not be empty or whitespace-only.',
-      });
-    }
+  shape.image_region = imageRegionSchema
+    .optional()
+    .describe('Optional crop region [0, 1] relative coordinates for "image_to_image" search.');
+  shape.count = z
+    .number()
+    .int()
+    .min(1)
+    .max(50)
+    .default(10)
+    .describe('Number of results to return (1-50). Defaults to 10.');
+  shape.ori_question = z
+    .string()
+    .min(1)
+    .max(10_000)
+    .nullable()
+    .optional()
+    .describe('Optional original user question (1-10,000 chars) to improve search intent understanding.');
+  shape.localization = z
+    .string()
+    .optional()
+    .describe('Optional IP address used to prioritize localized search results.');
+  shape.need_content = z
+    .boolean()
+    .default(false)
+    .describe('Whether to include page body content in results (string for text search, text/image segments array for image search). Defaults to false.');
+  shape.max_summary_chars = z
+    .number()
+    .int()
+    .min(0)
+    .max(10_000)
+    .optional()
+    .describe(
+      'Optional character cap applied to each result summary to keep response payloads compact (0 omits summary text). Omit to return upstream summaries unmodified.',
+    );
 
-    if (input.type === 'image_to_image') {
-      if (imageSources.length !== 1) {
-        ctx.addIssue({
-          code: 'custom',
-          message:
-            'When type is "image_to_image", provide exactly one of image_url or image_base64.',
-        });
-      }
-    } else {
-      if (input.query === undefined || !isNonWhitespace(input.query)) {
+  return z
+    .strictObject(shape, {
+      error: (issue) =>
+        issue.code === 'unrecognized_keys'
+          ? `Unsupported parameter(s) in HTTP mode: ${(issue as { keys?: string[] }).keys?.join(', ') ?? 'unknown'}. Local image_path is disabled in HTTP mode; refresh your MCP client tool schemas and use ${allowedSources}.`
+          : undefined,
+    })
+    .superRefine((raw, ctx) => {
+      const input = raw as {
+        type: 'text' | 'text_to_image' | 'image_to_image';
+        query?: string;
+        image_url?: string;
+        image_base64?: string;
+        artifact_id?: string;
+        image_region?: SearchImageRegion;
+      };
+      const imageSources = [
+        input.image_url !== undefined ? 'image_url' : null,
+        input.image_base64 !== undefined ? 'image_base64' : null,
+        allowArtifacts && input.artifact_id !== undefined ? 'artifact_id' : null,
+      ].filter((value): value is string => value !== null);
+
+      if (input.query !== undefined && !isNonWhitespace(input.query)) {
         ctx.addIssue({
           code: 'custom',
           path: ['query'],
-          message: `query is required when type is "${input.type}".`,
+          message: 'query must not be empty or whitespace-only.',
         });
       }
-      if (imageSources.length > 0 || input.image_region !== undefined) {
-        ctx.addIssue({
-          code: 'custom',
-          message: `image_url, image_base64, and image_region are only allowed when type is "image_to_image".`,
-        });
+
+      if (input.type === 'image_to_image') {
+        if (imageSources.length !== 1) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `When type is "image_to_image", provide exactly one of ${allowedSources}.`,
+          });
+        }
+      } else {
+        if (input.query === undefined || !isNonWhitespace(input.query)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['query'],
+            message: `query is required when type is "${input.type}".`,
+          });
+        }
+        if (imageSources.length > 0 || input.image_region !== undefined) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `${allowedSources}, and image_region are only allowed when type is "image_to_image".`,
+          });
+        }
       }
-    }
-  });
+    });
+}
+
+export const searchRemoteInputSchema = buildSearchRemoteInputSchema();
 
 const searchContentSegmentSchema = z.discriminatedUnion('type', [
   z.looseObject({ type: z.literal('text'), text: z.string() }),
@@ -248,9 +328,18 @@ export const searchOutputSchema = z.looseObject({
   ),
 });
 
-export type SearchInput = z.infer<typeof searchInputSchema>;
+export type SearchInput = z.infer<typeof searchInputSchema> & { artifact_id?: string };
 
-async function buildSearchPayload(input: SearchInput, allowLocalFiles: boolean): Promise<SearchRequest> {
+interface BuildSearchPayloadContext {
+  allowLocalFiles: boolean;
+  artifactStore?: ArtifactStore;
+  artifactOwnerKeyHash?: string;
+}
+
+async function buildSearchPayload(
+  input: SearchInput,
+  ctx: BuildSearchPayloadContext,
+): Promise<SearchRequest> {
   const payload: SearchRequest = {
     type: input.type,
     count: input.count,
@@ -280,10 +369,34 @@ async function buildSearchPayload(input: SearchInput, allowLocalFiles: boolean):
         base64: decoded.toString('base64'),
         ...(region ? { region } : {}),
       };
-    } else if (input.image_path !== undefined) {
-      if (!allowLocalFiles) {
+    } else if (input.artifact_id !== undefined) {
+      if (!ctx.artifactStore) {
         throw new ValidationError(
-          'image_path is disabled in remote HTTP mode; provide image_url or image_base64 instead.',
+          'artifact_id is not available because HTTP artifact storage is disabled.',
+        );
+      }
+      if (!ctx.artifactOwnerKeyHash) {
+        throw new ValidationError('artifact_id requires client API key authentication.');
+      }
+      const entry = ctx.artifactStore.get(input.artifact_id, ctx.artifactOwnerKeyHash);
+      if (!entry) {
+        throw new ValidationError(
+          'Invalid artifact_id for image search: artifact not found, expired, or not owned by this API key.',
+        );
+      }
+      if (entry.data.byteLength > MAX_SEARCH_IMAGE_BYTES) {
+        throw new ValidationError(
+          `Invalid image search artifact: size (${entry.data.byteLength} bytes) exceeds maximum allowed (${MAX_SEARCH_IMAGE_BYTES} bytes).`,
+        );
+      }
+      payload.image = {
+        base64: entry.data.toString('base64'),
+        ...(region ? { region } : {}),
+      };
+    } else if (input.image_path !== undefined) {
+      if (!ctx.allowLocalFiles) {
+        throw new ValidationError(
+          'image_path is disabled in remote HTTP mode; provide image_url, image_base64, or artifact_id instead.',
         );
       }
       const file = await readLocalFileWithLimit(input.image_path, MAX_SEARCH_IMAGE_BYTES, 'image_path');
@@ -304,8 +417,27 @@ async function buildSearchPayload(input: SearchInput, allowLocalFiles: boolean):
   return payload;
 }
 
+function applyMaxSummaryChars(result: SearchResponse, maxSummaryChars: number): SearchResponse {
+  return {
+    ...result,
+    results: result.results.map((item) => {
+      if (typeof item.summary !== 'string' || item.summary.length <= maxSummaryChars) {
+        return item;
+      }
+      return {
+        ...item,
+        summary: maxSummaryChars === 0 ? '' : `${item.summary.slice(0, maxSummaryChars)}…`,
+      };
+    }),
+  };
+}
+
 export interface RegisterSearchToolOptions {
   allowLocalFiles?: boolean;
+  maxBodyBytes?: number;
+  artifactStore?: ArtifactStore;
+  artifactOwnerKeyHash?: string;
+  artifactBasePath?: string;
 }
 
 export function registerSearchTool(
@@ -314,10 +446,21 @@ export function registerSearchTool(
   options: RegisterSearchToolOptions = {},
 ): void {
   const allowLocalFiles = options.allowLocalFiles ?? true;
-  const inputSchema = allowLocalFiles ? searchInputSchema : searchRemoteInputSchema;
+  const allowArtifacts = options.artifactStore !== undefined;
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_HTTP_MAX_BODY_BYTES;
+  const artifactBasePath = options.artifactBasePath ?? '/mcp/artifacts';
+
+  const inputSchema = allowLocalFiles
+    ? searchInputSchema
+    : buildSearchRemoteInputSchema({
+        allowArtifacts,
+        maxBodyBytes,
+        artifactBasePath,
+      });
+
   const description = allowLocalFiles
-    ? 'Search the web or find images using DeepSeek Search API. Supports "text" (web pages), "text_to_image" (search images by text), and "image_to_image" (search by image URL, Base64, or local file path, with optional crop region). Note: temporary image URLs and thumbnail URLs in image search responses expire after 7 days; originurl may be omitted or unreachable.'
-    : 'Search the web or find images using DeepSeek Search API. Supports "text" (web pages), "text_to_image" (search images by text), and "image_to_image" (search by image URL or Base64 with optional crop region; local image_path is disabled in HTTP mode). Note: temporary image URLs and thumbnail URLs in image search responses expire after 7 days; originurl may be omitted or unreachable.';
+    ? 'Search the web or find images using DeepSeek Search API. Supports "text" (web pages), "text_to_image" (search images by text), and "image_to_image" (search by image URL, Base64, or local file path, with optional crop region). Use max_summary_chars to keep responses compact when needed. Note: temporary image URLs and thumbnail URLs in image search responses expire after 7 days; originurl may be omitted, signed with short expiry, or unreachable.'
+    : `Search the web or find images using DeepSeek Search API. Supports "text" (web pages), "text_to_image" (search images by text), and "image_to_image" (search by image_url, ${allowArtifacts ? `artifact_id staged via POST ${artifactBasePath}, ` : ''}or image_base64 with inline practical cap ${formatApproxInlineBudget(maxBodyBytes)}; local image_path is disabled in HTTP mode). Use max_summary_chars to keep responses compact when needed. Note: temporary image URLs and thumbnail URLs in image search responses expire after 7 days; originurl may be omitted, signed with short expiry, or unreachable.`;
 
   server.registerTool(
     'deepseek_search',
@@ -332,13 +475,22 @@ export function registerSearchTool(
         openWorldHint: true,
       },
     },
-    async (input: SearchInput) => {
+    async (rawInput: unknown) => {
+      const input = rawInput as SearchInput;
       try {
-        const payload = await buildSearchPayload(input, allowLocalFiles);
-        const result = await client.requestJson<SearchResponse>('/v1/tools/search', {
+        const payload = await buildSearchPayload(input, {
+          allowLocalFiles,
+          artifactStore: options.artifactStore,
+          artifactOwnerKeyHash: options.artifactOwnerKeyHash,
+        });
+        const rawResult = await client.requestJson<SearchResponse>('/v1/tools/search', {
           method: 'POST',
           body: payload,
         });
+        const result =
+          input.max_summary_chars !== undefined
+            ? applyMaxSummaryChars(rawResult, input.max_summary_chars)
+            : rawResult;
         return formatJsonResult(result);
       } catch (error) {
         return formatErrorResult(error);

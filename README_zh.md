@@ -49,12 +49,12 @@ flowchart LR
 - **完整覆盖 15 个 DeepSeek API**：Chat Completions、Responses、Messages、FIM 补全（Beta）、模型列表、账户余额、Files API（上传/列出/查询/删除）、网页与图片搜索、网页抓取、OCR、TTS 与 ASR。
 - **内置 MCP Skills（SEP-2640）**：内置 4 份精选 DeepSeek 工具使用技能，通过官方 `io.modelcontextprotocol/skills` 扩展（`skills/list`、`skills/get`、`resources/directory/read`）及标准 MCP Resources（`skill://<name>/SKILL.md`）在 `stdio` 与 Streamable HTTP 模式下统一暴露。
 - **感知协议差异的推理路由**：Chat Completions 设置 `prefix: true` 时自动路由到 `/beta/chat/completions`；Messages API 引用 `file` 来源时自动附加 Files API Beta 请求头；FIM 补全调用 `/beta/completions`。
-- **灵活的二进制输入**：文件上传、OCR、ASR 与以图搜图均支持本地文件路径或纯标准 Base64 输入（以图搜图额外支持 HTTP/HTTPS URL）。
-- **安全的流式 TTS**：音频流先写入同级临时文件，完成后再原子重命名，避免产生截断文件；并支持按需附带内联 Base64 MCP `audio` 内容块。
+- **灵活的二进制输入**：文件上传、OCR、ASR 支持本地文件路径（`stdio`）、具备 SSRF 防护的公网 `file_url`、纯标准 Base64 或 HTTP 临时内存工件 `artifact_id`（通过 `POST <mcp-path>/artifacts` 预上传）；以图搜图支持 `image_url`、`image_base64`、`image_path`（`stdio`）或 `artifact_id`（HTTP 模式）。
+- **安全的流式 TTS**：`stdio` 模式下先写入同级临时文件再原子重命名；Streamable HTTP 模式下纯内存处理（不落盘），自动存入按调用方隔离的临时内存工件（返回 `artifact_id` 与 `GET <mcp-path>/artifacts/:id` 下载路径，可直接传入 `deepseek_asr` 形成闭环），并支持 `return_audio: "text_base64"` 以兼容会丢弃二进制 `audio` 块的 MCP 客户端。
 - **适配上传与 OCR 协议细节**：Files API 文档解析严格将 `purpose` 置于 `file` 字段之前；OCR 仅发送 `purpose` 和 `file` 表单字段，透明解析响应开头的保活换行符，并识别 HTTP 200 响应体中嵌入的 `{ "error": ... }` 错误。
 - **严格的前置校验**：发起网络请求前即校验 URL 安全性、纯文件名与 `file_id`、Base64 `data:` 前缀、文件大小上限及 TTS 计费字符上限。
 - **延迟校验 API Key 与密钥脱敏**：未配置 `DEEPSEEK_API_KEY` 时仍可启动并响应 `tools/list`，调用时返回可操作的 `isError` 提示，并将上游错误信息中回显的密钥替换为 `[REDACTED]`。
-- **双传输协议支持**：默认使用 `stdio`，并支持以无状态 **Streamable HTTP** 模式运行（`--transport http` / `MCP_TRANSPORT=http`）；HTTP 模式不使用服务端预置密钥，仅按请求转发客户端提供的 DeepSeek API Key，并内置回环地址 DNS 重绑定防护（`Host`/`Origin` 校验）、可选服务端访问令牌、支持脱敏的控制台日志（`stderr`，支持 `text`/`json` 格式）、Prometheus 指标端点（`GET /metrics`）与 `/health` 健康检查端点。
+- **双传输协议支持**：默认使用 `stdio`，并支持以无状态 **Streamable HTTP** 服务模式运行（`--transport http` / `MCP_TRANSPORT=http`，**目前处于开发阶段**，详见[以服务模式运行](#以服务模式运行)）；HTTP 模式不使用服务端预置密钥，仅按请求转发客户端提供的 DeepSeek API Key，并内置回环地址 DNS 重绑定防护（`Host`/`Origin` 校验）、可选服务端访问令牌、支持脱敏的控制台日志（`stderr`，支持 `text`/`json` 格式）、Prometheus 指标端点（`GET /metrics`）与 `/health` 健康检查端点。
 - **零第三方 HTTP 依赖**：直接使用 Node.js 22+ 内置的 `fetch`、`node:http`、`FormData`、`Blob` 与 `AbortSignal.timeout`。
 
 ## 环境要求
@@ -189,6 +189,9 @@ DEEPSEEK_API_KEY = "your-deepseek-api-key"
 
 ## 以服务模式运行
 
+> [!WARNING]
+> **开发阶段提示：** Server 模式（Streamable HTTP 服务模式）目前仍处于开发阶段，可能存在尚未发现的安全问题、功能漏洞或破坏性变更。请谨慎将其直接暴露至不可信网络或用于生产环境；日常本地使用建议优先选择 `stdio` 模式。
+
 如需独立部署一个无状态的 **Streamable HTTP** MCP 服务实例（默认端点 `http://127.0.0.1:3000/mcp`，健康检查 `GET /health`，Prometheus 指标 `GET /metrics`）：
 
 ```bash
@@ -208,7 +211,7 @@ npx -y @tianeo/deepseek-tools-mcp --transport http --log-level info --log-format
 ```
 
 HTTP 模式默认在 `GET /metrics` 暴露 Prometheus 指标（`text/plain; version=0.0.4; charset=utf-8`；可通过 `--metrics-path <path>` 自定义路径，或通过 `--no-metrics` / `MCP_HTTP_METRICS_ENABLED=false` 关闭），涵盖以下指标组：
-- **HTTP 请求**：`deepseek_mcp_http_requests_total`、`deepseek_mcp_http_request_duration_seconds`、`deepseek_mcp_http_requests_in_flight` 与 `deepseek_mcp_http_rejections_total`（路由标签固定归一化为 `mcp`、`health`、`metrics`、`unmatched`）。
+- **HTTP 请求**：`deepseek_mcp_http_requests_total`、`deepseek_mcp_http_request_duration_seconds`、`deepseek_mcp_http_requests_in_flight` 与 `deepseek_mcp_http_rejections_total`（路由标签固定归一化为 `mcp`、`artifacts`、`health`、`metrics`、`unmatched`）。
 - **MCP 工具调用**：`deepseek_mcp_tool_calls_total`、`deepseek_mcp_tool_call_duration_seconds` 与 `deepseek_mcp_tool_calls_in_flight`。
 - **上游 DeepSeek API**：`deepseek_mcp_upstream_requests_total` 与 `deepseek_mcp_upstream_request_duration_seconds`（动态路径归一化，例如 `/files/:file_id`）。
 - **构建与 Node.js 运行时**：`deepseek_mcp_build_info`、`deepseek_mcp_process_uptime_seconds`、`deepseek_mcp_process_resident_memory_bytes`、`deepseek_mcp_process_heap_used_bytes`、`deepseek_mcp_process_heap_total_bytes`、`deepseek_mcp_process_cpu_user_seconds_total`、`deepseek_mcp_process_cpu_system_seconds_total` 与 `deepseek_mcp_nodejs_eventloop_lag_seconds`。
@@ -231,6 +234,16 @@ HTTP 模式下服务端不使用任何预置 `DEEPSEEK_API_KEY`，由客户端�
 ```
 
 > 若服务端配置了 `MCP_HTTP_AUTH_TOKEN` 用于保护 HTTP 端点，请将该令牌放在 `Authorization: Bearer ...` 中，并通过 `X-DeepSeek-API-Key` 传入 DeepSeek API Key（端点令牌绝不会转发给 DeepSeek）。更多 `MCP_HTTP_*` 环境变量见[配置项](#配置项)。
+
+### HTTP 模式大文件传输与 TTS 音频获取
+
+在 Streamable HTTP 模式下，所有本地路径参数（`file_path`、`image_path`、`output_path`）均已出于安全禁用，而内联 `*_base64` 同时受 `MCP_HTTP_MAX_BODY_BYTES`（默认 `4 MiB`，约 `3 MiB` 原始二进制）和模型工具调用上下文长度限制。为支持中大型文件（最高 `100 MiB`）并确保各类 MCP 客户端都能可靠获取 TTS 音频：
+
+- **带 SSRF 防护的 `file_url`**：`deepseek_create_file`、`deepseek_ocr`、`deepseek_asr` 均支持传入公网 HTTP/HTTPS `file_url`（拒绝私网/回环/链路本地/云元数据 IPv4 与 IPv6 地址，固定解析 IP 防止 DNS 重绑定，并逐跳复检重定向）。
+- **纯内存临时工件端点（`<mcp-path>/artifacts`）**：
+  - 使用与 `/mcp` 相同的鉴权请求头向 `POST <mcp-url>/artifacts` 上传二进制文件（支持 `multipart/form-data` 的 `file` 字段，或原始二进制请求体配 `X-Filename` / `?filename=...`），获取 `artifact_id`（`art_...`），随后直接传入 `deepseek_create_file`、`deepseek_ocr`、`deepseek_asr` 或 `deepseek_search`（`image_to_image`），彻底绕过 Base64 膨胀瓶颈。
+  - `deepseek_tts` 在 HTTP 模式下会自动将合成音频存入按调用方 API Key 哈希隔离的内存工件，返回 `artifact_id`、`download_path`（配置 `MCP_HTTP_PUBLIC_URL` 时同时返回完整 `download_url`）与 `expires_at`。可通过 `GET <mcp-url>/artifacts/<artifact_id>`（附带 API Key 请求头）下载原始 `.wav`/`.pcm`，或将 `artifact_id` 直接传给 `deepseek_asr` 实现零 Base64 的 TTS → ASR 闭环；若宿主客户端会丢弃 MCP 二进制 `audio` 块，也可传入 `return_audio: "text_base64"` 直接在 JSON 文本中返回 `audio_base64`。
+  - 可通过 `DELETE <mcp-url>/artifacts/<artifact_id>` 提前清理；全程不落盘，总内存与存活时间严格受 `MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES` 与 `MCP_HTTP_ARTIFACT_TTL_SECONDS` 约束。
 
 ## 使用示例
 
@@ -483,12 +496,18 @@ HTTP 模式下服务端不使用任何预置 `DEEPSEEK_API_KEY`，由客户端�
 | `MCP_HTTP_HOST` | 否 | `127.0.0.1` | Streamable HTTP 监听主机，可被 `--host` 覆盖。 |
 | `MCP_HTTP_PORT` | 否 | `3000` | Streamable HTTP 监听端口（传 `0` 自动分配随机端口），可被 `--port` 覆盖。 |
 | `MCP_HTTP_PATH` | 否 | `/mcp` | Streamable HTTP MCP 端点路径，可被 `--path` 覆盖。 |
+| `MCP_HTTP_PUBLIC_URL` | 否 | — | 可选的公网 MCP 端点基础 URL（如 `https://mcp.example.com/deepseek-tools`），用于在反向代理后生成完整的工件 `download_url`，可被 `--public-url` 覆盖。 |
 | `MCP_HTTP_ALLOWED_HOSTS` | 否 | 回环地址默认允许 localhost | 逗号分隔的允许 `Host` 请求头主机名列表，用于防止 DNS 重绑定攻击。 |
 | `MCP_HTTP_ALLOWED_ORIGINS` | 否 | 回环地址默认允许 localhost | 逗号分隔的允许 `Origin` 请求头主机名列表，用于防止 DNS 重绑定攻击。 |
 | `MCP_HTTP_AUTH_TOKEN` | 否 | — | 可选的静态 Bearer Token，用于保护 HTTP 端点访问；配置后客户端须通过 `X-DeepSeek-API-Key` 传入 DeepSeek API Key（该网关令牌绝不会转发给 DeepSeek）。 |
-| `MCP_HTTP_MAX_BODY_BYTES` | 否 | `4194304`（4 MiB） | Streamable HTTP 接口允许的最大 POST 请求体字节数（上传大体积 Base64 时可调大）。 |
-| `MCP_HTTP_MAX_TTS_BYTES` | 否 | `16777216`（16 MiB） | Streamable HTTP 模式下 `deepseek_tts` 在内存中转发上游音频的最大字节数（不落盘）。 |
-| `MCP_HTTP_MAX_CONCURRENT_REQUESTS` | 否 | `100` | Streamable HTTP 模式下 MCP 端点允许的最大并发请求数（设为 `0` 可关闭；不影响 `/health` 和 `/metrics`）。 |
+| `MCP_HTTP_MAX_BODY_BYTES` | 否 | `4194304`（4 MiB） | Streamable HTTP MCP 接口允许的最大 JSON-RPC POST 请求体字节数。 |
+| `MCP_HTTP_MAX_TTS_BYTES` | 否 | `16777216`（16 MiB） | Streamable HTTP 模式下 `deepseek_tts` 在内存中缓冲上游音频的最大字节数（不落盘）。 |
+| `MCP_HTTP_MAX_CONCURRENT_REQUESTS` | 否 | `100` | Streamable HTTP 模式下 MCP/工件端点允许的最大并发请求数（设为 `0` 可关闭；不影响 `/health` 和 `/metrics`）。 |
+| `MCP_HTTP_ARTIFACTS_ENABLED` | 否 | `true` | 是否启用纯内存工件上传/下载端点（`POST/GET/DELETE <mcp-path>/artifacts`）及工具 `artifact_id` 支持，可被 `--artifacts` / `--no-artifacts` 覆盖。 |
+| `MCP_HTTP_ARTIFACT_TTL_SECONDS` | 否 | `600`（10 分钟） | 内存临时工件存活秒数，过期自动清理。 |
+| `MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES` | 否 | `134217728`（128 MiB） | 全部内存临时工件的合计内存上限（超限时按最旧优先淘汰）。 |
+| `MCP_HTTP_ARTIFACT_MAX_ITEM_BYTES` | 否 | `104857600`（100 MiB） | 单个上传或 TTS 内存工件的最大字节数。 |
+| `MCP_HTTP_ALLOW_REMOTE_FILE_URLS` | 否 | `true` | 是否在 Streamable HTTP 模式允许带 SSRF 防护的 `file_url` 远程拉取（`true`/`false`/`1`/`0`）。 |
 | `MCP_HTTP_LOG_LEVEL` | 否 | `info` | HTTP 模式控制台日志级别（`debug`、`info`、`warn`、`error` 或 `silent`），可被 `--log-level` 覆盖。 |
 | `MCP_HTTP_LOG_FORMAT` | 否 | `text` | HTTP 模式控制台日志格式（`text` 或 `json` NDJSON，输出至 `stderr`），可被 `--log-format` 覆盖。 |
 | `MCP_HTTP_METRICS_ENABLED` | 否 | `true` | 是否启用 Prometheus 指标端点（`true`/`false`/`1`/`0`），可被 `--metrics` 或 `--no-metrics` 覆盖。 |
@@ -554,7 +573,7 @@ MCP 工具调用属于单次请求/响应模式，因此推理类工具固定使
 
 - **可操作的错误信息且不盲目重试**：解析 OpenAI 兼容的 `{ error: { message, type, code } }` 错误体，将 HTTP `408`、`429`、`500`、`503` 与 `504`（及瞬态 OCR 错误）标记为可重试，并对 `400`（`Content Exists Risk`）、`401`、`402`、`403`、`404`、`413` 给出明确处理建议，不自动重试以避免重复计费或占满并发槽位。
 - **密钥脱敏**：`DEEPSEEK_API_KEY`、客户端透传的 API Key、`MCP_HTTP_AUTH_TOKEN` 与 `MCP_HTTP_METRICS_AUTH_TOKEN` 永不打印至 `stdout` 或 `stderr`，若上游错误响应意外回显密钥也会被替换为 `[REDACTED]`。
-- **Streamable HTTP 安全加固**：绝不使用服务端预置的 `DEEPSEEK_API_KEY`（仅转发客户端单次请求提供的 DeepSeek API Key），禁用所有本地文件系统路径参数（`file_path`、`image_path`、`output_path`），`deepseek_tts` 不落盘并受 `MCP_HTTP_MAX_TTS_BYTES` 限制直接内存转发上游音频，默认仅绑定 `127.0.0.1`，在回环地址上自动启用 `Host` 与 `Origin` DNS 重绑定校验，支持通过 `MCP_HTTP_AUTH_TOKEN` 进行恒定时间端点鉴权，强制限制 POST 请求体大小（超限返回 `413`）与并发请求数（超限返回 `503`），配置 HTTP 超时/请求头上限，并为响应附带 `X-Content-Type-Options: nosniff` 与 `Cache-Control: no-store`。
+- **Streamable HTTP 安全加固**：绝不使用服务端预置的 `DEEPSEEK_API_KEY`（仅转发客户端单次请求提供的 DeepSeek API Key），禁用所有本地文件系统路径参数（`file_path`、`image_path`、`output_path`），临时内存工件全程不落盘且按调用方 API Key 的 SHA-256 哈希严格隔离并受总内存与 TTL 上限约束，`file_url` 远程拉取内置 SSRF 与 DNS 重绑定防护（屏蔽私网/回环/链路本地/元数据 IPv4 与 IPv6 段并逐跳复检重定向），默认仅绑定 `127.0.0.1`，在回环地址上自动启用 `Host` 与 `Origin` DNS 重绑定校验，支持通过 `MCP_HTTP_AUTH_TOKEN` 进行恒定时间端点鉴权，强制限制 POST 请求体大小（超限返回 `413`）与并发请求数（超限返回 `503`），配置 HTTP 超时/请求头上限，并为响应附带 `X-Content-Type-Options: nosniff` 与 `Cache-Control: no-store`。
 - **纯净 `stdio` 通道**：诊断日志仅输出至 `stderr`，`stdout` 严格保留给 MCP 协议帧。
 - **输入校验**：在读入内存或发起请求前拒绝带 `data:` 前缀的 Base64、包含凭据的 URL、含路径分隔符的上传 `filename` / `file_id` 以及超限文件。
 

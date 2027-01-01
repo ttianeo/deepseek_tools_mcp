@@ -1250,4 +1250,124 @@ describe('DeepSeek MCP tools', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it('supports optional strip_layout_tokens in deepseek_ocr, max_summary_chars in deepseek_search, and text_base64 in deepseek_tts', async () => {
+    const rawOcrText =
+      '<｜ref｜>title<｜/ref｜><｜box｜>[[58,138,527,286]]<｜/box｜> DeepSeek OCR Test\n<｜ref｜>text<｜/ref｜><｜box｜>[[55,400,647,495]]<｜/box｜> Line 2';
+    const wavBytes = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt stdio-text-b64');
+
+    const fetchMock = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'ocr-clean-1',
+            object: 'ocr.result',
+            created: 1_700_000_000,
+            purpose: 'rich_layout_recognition',
+            page_count: 1,
+            pages: [{ index: 0, text: rawOcrText, finish_reason: 'stop' }],
+            usage: { input_tokens: 10, output_tokens: 10, total_tokens: 20 },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            type: 'text',
+            results: [
+              {
+                rerank_score: 2.5,
+                title: 'Long Doc',
+                url: 'https://example.com',
+                snippet: 'short snippet',
+                summary: '0123456789ABCDEFGHIJ',
+                content: '',
+                site_name: 'Example',
+                site_icon: null,
+                date: null,
+                authority: 3,
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            type: 'text',
+            results: [
+              {
+                rerank_score: 2.5,
+                title: 'Long Doc',
+                url: 'https://example.com',
+                snippet: 'short snippet',
+                summary: '0123456789ABCDEFGHIJ',
+                content: '',
+                site_name: 'Example',
+                site_icon: null,
+                date: null,
+                authority: 3,
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(wavBytes, { status: 200, headers: { 'content-type': 'audio/wav' } }),
+      );
+
+    const { client } = await setupConnectedClient(fetchMock);
+
+    // 1. OCR strip_layout_tokens: true removes <｜ref｜> and <｜box｜> tags cleanly.
+    const ocrRes = await client.callTool({
+      name: 'deepseek_ocr',
+      arguments: {
+        purpose: 'rich_layout_recognition',
+        file_base64: Buffer.from('img').toString('base64'),
+        filename: 'sample.png',
+        strip_layout_tokens: true,
+      },
+    });
+    expect(ocrRes.isError).toBeFalsy();
+    expect((ocrRes.structuredContent as { pages: Array<{ text: string }> }).pages[0]?.text).toBe(
+      'DeepSeek OCR Test\nLine 2',
+    );
+
+    // 2. Search max_summary_chars truncates summary cleanly (and 0 clears it).
+    const searchTrunc = await client.callTool({
+      name: 'deepseek_search',
+      arguments: { query: 'test', count: 1, max_summary_chars: 10 },
+    });
+    expect(searchTrunc.isError).toBeFalsy();
+    expect(
+      (searchTrunc.structuredContent as { results: Array<{ summary: string }> }).results[0]
+        ?.summary,
+    ).toBe('0123456789…');
+
+    const searchZero = await client.callTool({
+      name: 'deepseek_search',
+      arguments: { query: 'test', count: 1, max_summary_chars: 0 },
+    });
+    expect(searchZero.isError).toBeFalsy();
+    expect(
+      (searchZero.structuredContent as { results: Array<{ summary: string }> }).results[0]
+        ?.summary,
+    ).toBe('');
+
+    // 3. Stdio TTS supports return_audio: "text_base64" alongside saving to disk.
+    const ttsRes = await client.callTool({
+      name: 'deepseek_tts',
+      arguments: { text: 'hello', return_audio: 'text_base64' },
+    });
+    expect(ttsRes.isError).toBeFalsy();
+    const ttsMeta = ttsRes.structuredContent as Record<string, unknown>;
+    expect(ttsMeta.audio_included).toBe(true);
+    expect(ttsMeta.audio_base64).toBe(wavBytes.toString('base64'));
+    expect(existsSync(String(ttsMeta.output_path))).toBe(true);
+    expect(ttsRes.content).toHaveLength(1);
+  });
 });

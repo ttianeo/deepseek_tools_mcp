@@ -26,6 +26,11 @@ export const DEFAULT_HTTP_LOG_LEVEL: LogLevel = 'info';
 export const DEFAULT_HTTP_LOG_FORMAT: LogFormat = 'text';
 export const DEFAULT_HTTP_METRICS_ENABLED = true;
 export const DEFAULT_HTTP_METRICS_PATH = '/metrics';
+export const DEFAULT_HTTP_ARTIFACTS_ENABLED = true;
+export const DEFAULT_HTTP_ARTIFACT_TTL_SECONDS = 600; // 10 minutes
+export const DEFAULT_HTTP_ARTIFACT_MAX_TOTAL_BYTES = 128 * 1024 * 1024; // 128 MiB
+export const DEFAULT_HTTP_ARTIFACT_MAX_ITEM_BYTES = 100 * 1024 * 1024; // 100 MiB
+export const DEFAULT_HTTP_ALLOW_REMOTE_FILE_URLS = true;
 
 export const MAX_URL_LENGTH = 8_192;
 export const MAX_SEARCH_IMAGE_BYTES = 32 * 1024 * 1024; // 32 MiB
@@ -139,12 +144,18 @@ export interface HttpServerConfig {
   host: string;
   port: number;
   path: string;
+  publicUrl?: string;
   allowedHosts?: string[];
   allowedOrigins?: string[];
   authToken?: string;
   maxBodyBytes: number;
   maxTtsBytes: number;
   maxConcurrentRequests: number;
+  artifactsEnabled: boolean;
+  artifactTtlSeconds: number;
+  artifactMaxTotalBytes: number;
+  artifactMaxItemBytes: number;
+  allowRemoteFileUrls: boolean;
   logLevel: LogLevel;
   logFormat: LogFormat;
   metricsEnabled: boolean;
@@ -157,6 +168,8 @@ export interface CliOptions {
   host?: string;
   port?: number;
   path?: string;
+  publicUrl?: string;
+  artifactsEnabled?: boolean;
   logLevel?: LogLevel;
   logFormat?: LogFormat;
   metricsEnabled?: boolean;
@@ -242,6 +255,29 @@ function normalizeHttpPathValue(raw: string, source: string): string {
   return withLeadingSlash.replace(/\/+$/, '') || '/';
 }
 
+function normalizePublicUrlValue(raw: string, source: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    throw new Error(`Invalid ${source}: URL must not be empty.`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid ${source}: "${raw}" is not a valid URL.`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Invalid ${source}: must use http or https protocol.`);
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new Error(`Invalid ${source}: must not include credentials.`);
+  }
+  if (parsed.search !== '' || parsed.hash !== '') {
+    throw new Error(`Invalid ${source}: must not include query string or fragment.`);
+  }
+  return trimmed.replace(/\/+$/, '');
+}
+
 function parseCommaSeparatedList(raw: string | undefined): string[] | undefined {
   if (raw === undefined) {
     return undefined;
@@ -300,6 +336,14 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       options.metricsEnabled = false;
       continue;
     }
+    if (arg === '--artifacts') {
+      options.artifactsEnabled = true;
+      continue;
+    }
+    if (arg === '--no-artifacts') {
+      options.artifactsEnabled = false;
+      continue;
+    }
 
     const eqIndex = arg.indexOf('=');
     const flag = eqIndex >= 0 ? arg.slice(0, eqIndex) : arg;
@@ -331,6 +375,12 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       case '--path': {
         const [value, nextIndex] = readFlagValue(i, '--path', inlineValue);
         options.path = normalizeHttpPathValue(value, '--path');
+        i = nextIndex;
+        break;
+      }
+      case '--public-url': {
+        const [value, nextIndex] = readFlagValue(i, '--public-url', inlineValue);
+        options.publicUrl = normalizePublicUrlValue(value, '--public-url');
         i = nextIndex;
         break;
       }
@@ -389,6 +439,23 @@ export function loadHttpConfig(
     (env.MCP_HTTP_PATH !== undefined && env.MCP_HTTP_PATH.trim() !== ''
       ? normalizeHttpPathValue(env.MCP_HTTP_PATH, 'environment variable MCP_HTTP_PATH')
       : DEFAULT_HTTP_PATH);
+  const publicUrl =
+    cli.publicUrl ??
+    (env.MCP_HTTP_PUBLIC_URL !== undefined && env.MCP_HTTP_PUBLIC_URL.trim() !== ''
+      ? normalizePublicUrlValue(env.MCP_HTTP_PUBLIC_URL, 'environment variable MCP_HTTP_PUBLIC_URL')
+      : undefined);
+  const artifactsEnabled =
+    cli.artifactsEnabled ??
+    parseBooleanEnv(
+      env.MCP_HTTP_ARTIFACTS_ENABLED,
+      'MCP_HTTP_ARTIFACTS_ENABLED',
+      DEFAULT_HTTP_ARTIFACTS_ENABLED,
+    );
+  const allowRemoteFileUrls = parseBooleanEnv(
+    env.MCP_HTTP_ALLOW_REMOTE_FILE_URLS,
+    'MCP_HTTP_ALLOW_REMOTE_FILE_URLS',
+    DEFAULT_HTTP_ALLOW_REMOTE_FILE_URLS,
+  );
   const authToken = env.MCP_HTTP_AUTH_TOKEN?.trim();
   const logLevel =
     cli.logLevel ??
@@ -425,12 +492,21 @@ export function loadHttpConfig(
         `Invalid HTTP metrics configuration: metrics path "${metricsPath}" must not collide with health endpoint "/health".`,
       );
     }
+    if (artifactsEnabled) {
+      const artifactsBase = pathValue === '/' ? '/artifacts' : `${pathValue}/artifacts`;
+      if (metricsPath === artifactsBase || metricsPath.startsWith(`${artifactsBase}/`)) {
+        throw new Error(
+          `Invalid HTTP metrics configuration: metrics path "${metricsPath}" must not collide with artifacts path "${artifactsBase}".`,
+        );
+      }
+    }
   }
 
   return {
     host,
     port,
     path: pathValue,
+    publicUrl,
     allowedHosts: parseCommaSeparatedList(env.MCP_HTTP_ALLOWED_HOSTS),
     allowedOrigins: parseCommaSeparatedList(env.MCP_HTTP_ALLOWED_ORIGINS),
     authToken: authToken && authToken.length > 0 ? authToken : undefined,
@@ -452,6 +528,26 @@ export function loadHttpConfig(
       DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS,
       0,
     ),
+    artifactsEnabled,
+    artifactTtlSeconds: parseIntegerEnv(
+      env.MCP_HTTP_ARTIFACT_TTL_SECONDS,
+      'MCP_HTTP_ARTIFACT_TTL_SECONDS',
+      DEFAULT_HTTP_ARTIFACT_TTL_SECONDS,
+      1,
+    ),
+    artifactMaxTotalBytes: parseIntegerEnv(
+      env.MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES,
+      'MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES',
+      DEFAULT_HTTP_ARTIFACT_MAX_TOTAL_BYTES,
+      1,
+    ),
+    artifactMaxItemBytes: parseIntegerEnv(
+      env.MCP_HTTP_ARTIFACT_MAX_ITEM_BYTES,
+      'MCP_HTTP_ARTIFACT_MAX_ITEM_BYTES',
+      DEFAULT_HTTP_ARTIFACT_MAX_ITEM_BYTES,
+      1,
+    ),
+    allowRemoteFileUrls,
     logLevel,
     logFormat,
     metricsEnabled,

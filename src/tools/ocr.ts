@@ -3,11 +3,39 @@
 
 import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
+import type { ArtifactStore } from '../artifacts.js';
 import type { DeepSeekClient } from '../client.js';
-import { MAX_OCR_FILE_BYTES } from '../config.js';
+import { DEFAULT_HTTP_MAX_BODY_BYTES, MAX_OCR_FILE_BYTES } from '../config.js';
 import type { OcrResponse } from '../types.js';
 import { resolveBinaryInput } from '../utils/files.js';
+import type { RemoteFileFetcher } from '../utils/remote-fetch.js';
 import { formatErrorResult, formatJsonResult } from '../utils/results.js';
+
+const OCR_LAYOUT_TOKEN_REGEX =
+  /<[｜|]ref[｜|]>[\s\S]*?<[｜|]\/ref[｜|]>|<[｜|]box[｜|]>[\s\S]*?<[｜|]\/box[｜|]>/g;
+
+/**
+ * Strip DeepSeek OCR `<｜ref｜>...<｜/ref｜>` and `<｜box｜>...<｜/box｜>` layout tokens
+ * from recognized page text while keeping line structure readable.
+ */
+export function stripOcrLayoutTokens(text: string): string {
+  return text
+    .replace(OCR_LAYOUT_TOKEN_REGEX, '')
+    .split('\n')
+    .map((line) => line.replace(/^[ \t]+/, ''))
+    .join('\n')
+    .trim();
+}
+
+function formatApproxInlineBudget(maxBodyBytes: number): string {
+  const approxRawBytes = Math.max(1, Math.floor((maxBodyBytes * 3) / 4));
+  if (approxRawBytes >= 1024 * 1024) {
+    const mib = Math.round((approxRawBytes / (1024 * 1024)) * 10) / 10;
+    return `~${mib} MiB`;
+  }
+  const kib = Math.max(1, Math.round(approxRawBytes / 1024));
+  return `~${kib} KiB`;
+}
 
 export const ocrInputSchema = z
   .object({
@@ -19,26 +47,46 @@ export const ocrInputSchema = z
     file_path: z
       .string()
       .optional()
-      .describe('Local path to the document or image (PDF, DOC/DOCX, PPT/PPTX, PNG, JPEG, WebP, GIF, BMP, TIFF; max 100 MiB, max 1,000 pages).'),
+      .describe(
+        'Local path to the document or image (PDF, DOC/DOCX, PPT/PPTX, PNG, JPEG, WebP, GIF, BMP, TIFF; max 100 MiB, max 1,000 pages). Provide exactly one of file_path, file_base64, or file_url.',
+      ),
     file_base64: z
       .string()
       .optional()
       .describe('Standard Base64 file contents without a "data:" prefix (decoded max 100 MiB). Requires filename.'),
+    file_url: z
+      .string()
+      .max(8_192)
+      .optional()
+      .describe(
+        'Public HTTP/HTTPS URL to fetch server-side (SSRF-protected, no credentials, max 8,192 chars) for OCR up to 100 MiB without Base64 overhead.',
+      ),
     filename: z
       .string()
       .optional()
-      .describe('Filename sent with the multipart upload. Required when using file_base64; optional override when using file_path.'),
+      .describe(
+        'Filename sent with the multipart upload. Required when using file_base64; optional override when using file_path or file_url.',
+      ),
+    strip_layout_tokens: z
+      .boolean()
+      .default(false)
+      .describe(
+        'When true, strips DeepSeek <｜ref｜>/<｜box｜> layout tokens from pages[].text for cleaner plain text. Defaults to false (raw model output preserved unmodified).',
+      ),
   })
   .superRefine((input, ctx) => {
-    const hasPath = input.file_path !== undefined;
-    const hasBase64 = input.file_base64 !== undefined;
-    if (hasPath === hasBase64) {
+    const sources = [
+      input.file_path !== undefined,
+      input.file_base64 !== undefined,
+      input.file_url !== undefined,
+    ].filter(Boolean).length;
+    if (sources !== 1) {
       ctx.addIssue({
         code: 'custom',
-        message: 'Provide exactly one of file_path or file_base64.',
+        message: 'Provide exactly one of file_path, file_base64, or file_url.',
       });
     }
-    if (hasBase64 && (!input.filename || input.filename.trim() === '')) {
+    if (input.file_base64 !== undefined && (!input.filename || input.filename.trim() === '')) {
       ctx.addIssue({
         code: 'custom',
         path: ['filename'],
@@ -67,24 +115,131 @@ export const ocrOutputSchema = z.looseObject({
   }),
 });
 
-export const ocrRemoteInputSchema = z.strictObject({
-  purpose: z
-    .enum(['text_recognition', 'rich_layout_recognition'])
+export interface OcrRemoteSchemaOptions {
+  allowRemoteFileUrls?: boolean;
+  allowArtifacts?: boolean;
+  maxBodyBytes?: number;
+  artifactBasePath?: string;
+}
+
+export function buildOcrRemoteInputSchema(options: OcrRemoteSchemaOptions = {}) {
+  const allowRemoteFileUrls = options.allowRemoteFileUrls ?? true;
+  const allowArtifacts = options.allowArtifacts ?? true;
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_HTTP_MAX_BODY_BYTES;
+  const inlineBudget = formatApproxInlineBudget(maxBodyBytes);
+  const artifactPath = options.artifactBasePath ?? '/mcp/artifacts';
+
+  const allowedList: string[] = ['file_base64'];
+  if (allowRemoteFileUrls) allowedList.push('file_url');
+  if (allowArtifacts) allowedList.push('artifact_id');
+  const allowedText = allowedList.join(', ');
+
+  const shape: Record<string, z.ZodType> = {
+    purpose: z
+      .enum(['text_recognition', 'rich_layout_recognition'])
+      .describe(
+        '"text_recognition" extracts text directly from Word/PPT files without images and runs page-by-page OCR on other files. "rich_layout_recognition" runs page-by-page layout OCR on all files.',
+      ),
+    file_base64: z
+      .string()
+      .min(1)
+      .optional()
+      .describe(
+        `Standard Base64 file contents without a "data:" prefix (requires filename). Practical inline limit is ${inlineBudget} raw bytes due to the HTTP JSON body cap; use ${allowRemoteFileUrls && allowArtifacts ? 'file_url or artifact_id' : allowRemoteFileUrls ? 'file_url' : allowArtifacts ? 'artifact_id' : 'a higher MCP_HTTP_MAX_BODY_BYTES'} for larger documents up to 100 MiB. Local file_path is disabled in HTTP mode.`,
+      ),
+  };
+
+  if (allowRemoteFileUrls) {
+    shape.file_url = z
+      .string()
+      .min(1)
+      .max(8_192)
+      .optional()
+      .describe(
+        'Public HTTP/HTTPS URL to fetch server-side (SSRF-protected, no credentials, max 8,192 chars) for OCR up to 100 MiB without Base64 overhead.',
+      );
+  }
+
+  if (allowArtifacts) {
+    shape.artifact_id = z
+      .string()
+      .min(1)
+      .optional()
+      .describe(
+        `Ephemeral in-memory artifact_id previously uploaded via POST ${artifactPath}. Bypasses JSON/Base64 limits up to 100 MiB.`,
+      );
+  }
+
+  shape.filename = z
+    .string()
+    .min(1)
+    .optional()
     .describe(
-      '"text_recognition" extracts text directly from Word/PPT files without images and runs page-by-page OCR on other files. "rich_layout_recognition" runs page-by-page layout OCR on all files.',
-    ),
-  file_base64: z
-    .string()
-    .min(1)
-    .describe('Standard Base64 file contents without a "data:" prefix (decoded max 100 MiB). Local file_path is disabled in HTTP mode.'),
-  filename: z
-    .string()
-    .min(1)
-    .describe('Filename sent with the multipart upload (bare filename, no path separators).'),
-});
+      'Filename sent with the multipart upload (bare filename, no path separators). Required when using file_base64; optional override when using file_url or artifact_id.',
+    );
+
+  shape.strip_layout_tokens = z
+    .boolean()
+    .default(false)
+    .describe(
+      'When true, strips DeepSeek <｜ref｜>/<｜box｜> layout tokens from pages[].text for cleaner plain text. Defaults to false (raw model output preserved unmodified).',
+    );
+
+  return z
+    .strictObject(shape, {
+      error: (issue) =>
+        issue.code === 'unrecognized_keys'
+          ? `Unsupported parameter(s) in HTTP mode: ${(issue as { keys?: string[] }).keys?.join(', ') ?? 'unknown'}. Local file_path is disabled in HTTP mode; refresh your MCP client tool schemas and provide one of ${allowedText}.`
+          : undefined,
+    })
+    .superRefine((raw, ctx) => {
+      const input = raw as {
+        file_base64?: string;
+        file_url?: string;
+        artifact_id?: string;
+        filename?: string;
+      };
+      const sources = [
+        input.file_base64 !== undefined,
+        allowRemoteFileUrls && input.file_url !== undefined,
+        allowArtifacts && input.artifact_id !== undefined,
+      ].filter(Boolean).length;
+      if (sources !== 1) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `Provide exactly one of ${allowedText}.`,
+        });
+      }
+      if (input.file_base64 !== undefined && (!input.filename || input.filename.trim() === '')) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['filename'],
+          message: 'filename is required when providing file_base64.',
+        });
+      }
+    });
+}
+
+export const ocrRemoteInputSchema = buildOcrRemoteInputSchema();
 
 export interface RegisterOcrToolOptions {
   allowLocalFiles?: boolean;
+  allowRemoteFileUrls?: boolean;
+  remoteFileFetcher?: RemoteFileFetcher;
+  maxBodyBytes?: number;
+  artifactStore?: ArtifactStore;
+  artifactOwnerKeyHash?: string;
+  artifactBasePath?: string;
+}
+
+interface OcrToolArgs {
+  purpose: 'text_recognition' | 'rich_layout_recognition';
+  file_path?: string;
+  file_base64?: string;
+  file_url?: string;
+  artifact_id?: string;
+  filename?: string;
+  strip_layout_tokens?: boolean;
 }
 
 export function registerOcrTool(
@@ -93,10 +248,31 @@ export function registerOcrTool(
   options: RegisterOcrToolOptions = {},
 ): void {
   const allowLocalFiles = options.allowLocalFiles ?? true;
-  const inputSchema = allowLocalFiles ? ocrInputSchema : ocrRemoteInputSchema;
+  const allowRemoteFileUrls = options.allowRemoteFileUrls ?? true;
+  const allowArtifacts = options.artifactStore !== undefined;
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_HTTP_MAX_BODY_BYTES;
+  const artifactBasePath = options.artifactBasePath ?? '/mcp/artifacts';
+
+  const inputSchema = allowLocalFiles
+    ? ocrInputSchema
+    : buildOcrRemoteInputSchema({
+        allowRemoteFileUrls,
+        allowArtifacts,
+        maxBodyBytes,
+        artifactBasePath,
+      });
+
+  const remoteTransferNote = [
+    allowRemoteFileUrls ? 'file_url (public HTTP/HTTPS URL)' : null,
+    allowArtifacts ? `artifact_id (staged via POST ${artifactBasePath})` : null,
+    `or pure Base64 file_base64 + filename (inline Base64 practical cap ${formatApproxInlineBudget(maxBodyBytes)} under HTTP JSON body limit)`,
+  ]
+    .filter((part): part is string => part !== null)
+    .join(', ');
+
   const description = allowLocalFiles
-    ? 'Recognize text in PDF, Word (DOC/DOCX), PowerPoint (PPT/PPTX), or image files page by page using the DeepSeek OCR API. Accepts a local file_path or pure Base64 file_base64 (with filename). Limits: 100 MiB, 1,000 pages, 180s total recognition window, 15 concurrent recognitions per account. Raw model output (including special layout/box tokens with normalized 0-1000 coordinates) is preserved unmodified. Note: disconnecting does not cancel an in-progress recognition job.'
-    : 'Recognize text in PDF, Word (DOC/DOCX), PowerPoint (PPT/PPTX), or image files page by page using the DeepSeek OCR API. Accepts pure Base64 file_base64 with filename (local file_path is disabled in HTTP mode). Limits: 100 MiB, 1,000 pages, 180s total recognition window, 15 concurrent recognitions per account. Raw model output (including special layout/box tokens with normalized 0-1000 coordinates) is preserved unmodified. Note: disconnecting does not cancel an in-progress recognition job.';
+    ? 'Recognize text in PDF, Word (DOC/DOCX), PowerPoint (PPT/PPTX), or image files page by page using the DeepSeek OCR API. Accepts a local file_path, public file_url, or pure Base64 file_base64 (with filename). Limits: 100 MiB, 1,000 pages, 180s total recognition window, 15 concurrent recognitions per account. Raw model output (including special layout/box tokens with normalized 0-1000 coordinates) is preserved unmodified unless strip_layout_tokens is set to true. Note: disconnecting does not cancel an in-progress recognition job.'
+    : `Recognize text in PDF, Word (DOC/DOCX), PowerPoint (PPT/PPTX), or image files page by page using the DeepSeek OCR API. Local file_path is disabled in HTTP mode; provide ${remoteTransferNote}. Upstream limits: 100 MiB, 1,000 pages, 180s total recognition window, 15 concurrent recognitions per account. Raw model output (including special layout/box tokens with normalized 0-1000 coordinates) is preserved unmodified unless strip_layout_tokens is set to true. Note: disconnecting does not cancel an in-progress recognition job.`;
 
   server.registerTool(
     'deepseek_ocr',
@@ -111,13 +287,21 @@ export function registerOcrTool(
         openWorldHint: true,
       },
     },
-    async (input: z.infer<typeof ocrInputSchema>) => {
+    async (rawInput: unknown) => {
+      const input = rawInput as OcrToolArgs;
       try {
         const binary = await resolveBinaryInput({
           filePath: allowLocalFiles ? input.file_path : undefined,
           fileBase64: input.file_base64,
+          fileUrl: allowRemoteFileUrls ? input.file_url : undefined,
+          artifactId: allowArtifacts ? input.artifact_id : undefined,
           filename: input.filename,
           allowLocalFiles,
+          allowRemoteFileUrls,
+          remoteFileFetcher: options.remoteFileFetcher,
+          remoteFetchTimeoutMs: client.getConfig().timeoutMs,
+          artifactStore: options.artifactStore,
+          ownerKeyHash: options.artifactOwnerKeyHash,
           maxBytes: MAX_OCR_FILE_BYTES,
           label: 'OCR',
         });
@@ -133,6 +317,18 @@ export function registerOcrTool(
           client.getConfig().ocrTimeoutMs,
           { checkEmbeddedError: 'ocr' },
         );
+
+        if (input.strip_layout_tokens) {
+          const cleaned: OcrResponse = {
+            ...result,
+            pages: result.pages.map((page) => ({
+              ...page,
+              text: stripOcrLayoutTokens(page.text),
+            })),
+          };
+          return formatJsonResult(cleaned);
+        }
+
         return formatJsonResult(result);
       } catch (error) {
         return formatErrorResult(error);

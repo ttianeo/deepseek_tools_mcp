@@ -163,10 +163,15 @@ export interface OcrResponse {
 
 export type TtsVoiceId = 'stella' | 'tide';
 export type TtsFormat = 'wav' | 'pcm';
-export type TtsReturnAudioMode = 'auto' | 'always' | 'never';
+export type TtsReturnAudioMode = 'auto' | 'always' | 'never' | 'text_base64' | 'artifact_only';
 
 export interface TtsResultMetadata {
   output_path?: string;
+  artifact_id?: string;
+  download_path?: string;
+  download_url?: string;
+  expires_at?: number;
+  audio_base64?: string;
   format: TtsFormat;
   mime_type: 'audio/wav' | 'audio/pcm';
   voice_id: TtsVoiceId;

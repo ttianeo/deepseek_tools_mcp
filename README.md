@@ -49,12 +49,12 @@ flowchart LR
 - **Coverage of 15 DeepSeek APIs**: Chat Completions, Responses, Messages, FIM Completions (Beta), model discovery, account balance, Files API (`create`, `list`, `retrieve`, `delete`), web and image search, page fetch, OCR, TTS, and ASR.
 - **Bundled MCP Skills (SEP-2640)**: Ships 4 curated DeepSeek tool skills exposed via the official `io.modelcontextprotocol/skills` extension (`skills/list`, `skills/get`, `resources/directory/read`) and standard MCP Resources (`skill://<name>/SKILL.md`) over both `stdio` and Streamable HTTP.
 - **Protocol-aware inference routing**: Routes Chat Completions prefix continuation (`prefix: true`) to `/beta/chat/completions`, attaches the required Files API beta header when Messages API references `file` sources, and sends FIM requests to `/beta/completions`.
-- **Flexible binary inputs**: Files upload, OCR, ASR, and image-to-image search accept either local file paths or pure standard Base64 (plus HTTP/HTTPS URLs for image search).
-- **Safe streaming TTS**: Streams synthesized audio to a temporary sibling file and atomically renames it into place to avoid truncated files; optionally attaches inline Base64 MCP `audio` blocks.
+- **Flexible binary inputs**: Files upload, OCR, and ASR accept local file paths (`stdio`), SSRF-protected public `file_url`s, pure standard Base64, or ephemeral HTTP `artifact_id`s staged via `POST <mcp-path>/artifacts` (image-to-image search accepts `image_url`, `image_base64`, `image_path` in `stdio`, or `artifact_id` in HTTP mode).
+- **Safe streaming TTS**: In `stdio` mode, streams synthesized audio to a temporary sibling file and atomically renames it into place. In Streamable HTTP mode, buffers audio in memory (zero disk writes), stores a caller-scoped ephemeral artifact (`artifact_id` + `GET <mcp-path>/artifacts/:id` download and direct `deepseek_asr` round-trip), and supports `return_audio: "text_base64"` for MCP clients that drop binary `audio` blocks.
 - **Protocol-aware uploads and OCR**: Sends `purpose` before `file` for Files API document parsing, sends only `purpose` and `file` for OCR, strips leading keep-alive newlines transparently, and detects embedded HTTP 200 `{ "error": ... }` failures.
 - **Strict pre-flight validation**: Rejects unsafe URLs, path separators in upload `filename` and `file_id`, `data:` URI prefixes on Base64 inputs, oversized files, and TTS billed-character overflows before making network calls.
 - **Lazy API key handling and secret redaction**: Starts and responds to `tools/list` without `DEEPSEEK_API_KEY`, returns actionable `isError` hints when unset, and redacts echoed keys from error messages.
-- **Dual MCP transports**: Runs over `stdio` by default or as a stateless **Streamable HTTP** server (`--transport http` / `MCP_TRANSPORT=http`) with per-request client DeepSeek API key forwarding (no preset server key), built-in localhost DNS rebinding protection (`Host`/`Origin` validation), optional gateway Bearer token auth, structured console logging (`text` or `json` on `stderr` with secret redaction), Prometheus metrics (`GET /metrics`), and a `/health` probe endpoint.
+- **Dual MCP transports**: Runs over `stdio` by default or as a stateless **Streamable HTTP** server (`--transport http` / `MCP_TRANSPORT=http`, **currently under active development** — see [Running as a Service](#running-as-a-service)) with per-request client DeepSeek API key forwarding (no preset server key), built-in localhost DNS rebinding protection (`Host`/`Origin` validation), optional gateway Bearer token auth, structured console logging (`text` or `json` on `stderr` with secret redaction), Prometheus metrics (`GET /metrics`), and a `/health` probe endpoint.
 - **Zero-dependency HTTP layer**: Uses Node.js 22+ built-in `fetch`, `node:http`, `FormData`, `Blob`, and `AbortSignal.timeout`.
 
 ## Prerequisites
@@ -189,6 +189,9 @@ Add to `opencode.json`:
 
 ## Running as a Service
 
+> [!WARNING]
+> **Under Active Development:** Server mode (Streamable HTTP service mode) is still under active development and may contain security vulnerabilities, functional bugs, or breaking changes. Use caution before exposing it to untrusted networks or production workloads, and prefer local `stdio` mode for everyday personal use.
+
 To run a standalone stateless **Streamable HTTP** MCP server instance (default endpoint `http://127.0.0.1:3000/mcp`, health check at `GET /health`, Prometheus metrics at `GET /metrics`):
 
 ```bash
@@ -208,7 +211,7 @@ npx -y @tianeo/deepseek-tools-mcp --transport http --log-level info --log-format
 ```
 
 Prometheus metrics (`text/plain; version=0.0.4; charset=utf-8`) are enabled by default on `GET /metrics` (customize with `--metrics-path <path>` or disable with `--no-metrics` / `MCP_HTTP_METRICS_ENABLED=false`). Exposed metrics cover:
-- **HTTP**: `deepseek_mcp_http_requests_total`, `deepseek_mcp_http_request_duration_seconds`, `deepseek_mcp_http_requests_in_flight`, and `deepseek_mcp_http_rejections_total` (with bounded route labels `mcp`, `health`, `metrics`, `unmatched`).
+- **HTTP**: `deepseek_mcp_http_requests_total`, `deepseek_mcp_http_request_duration_seconds`, `deepseek_mcp_http_requests_in_flight`, and `deepseek_mcp_http_rejections_total` (with bounded route labels `mcp`, `artifacts`, `health`, `metrics`, `unmatched`).
 - **MCP tools**: `deepseek_mcp_tool_calls_total`, `deepseek_mcp_tool_call_duration_seconds`, and `deepseek_mcp_tool_calls_in_flight`.
 - **DeepSeek upstream API**: `deepseek_mcp_upstream_requests_total` and `deepseek_mcp_upstream_request_duration_seconds` (normalized paths such as `/files/:file_id`).
 - **Build & Node.js runtime**: `deepseek_mcp_build_info`, `deepseek_mcp_process_uptime_seconds`, `deepseek_mcp_process_resident_memory_bytes`, `deepseek_mcp_process_heap_used_bytes`, `deepseek_mcp_process_heap_total_bytes`, `deepseek_mcp_process_cpu_user_seconds_total`, `deepseek_mcp_process_cpu_system_seconds_total`, and `deepseek_mcp_nodejs_eventloop_lag_seconds`.
@@ -231,6 +234,16 @@ In HTTP mode, the server never uses any preset `DEEPSEEK_API_KEY`. Each client s
 ```
 
 > If `MCP_HTTP_AUTH_TOKEN` is configured on the server to guard the HTTP endpoint, send that token in `Authorization: Bearer ...` and pass the DeepSeek API key in `X-DeepSeek-API-Key` (the endpoint token is never forwarded to DeepSeek). See [Configuration](#configuration) for `MCP_HTTP_*` options.
+
+### Large Binary Transfers & TTS Downloads in HTTP Mode
+
+In Streamable HTTP mode, local filesystem path parameters (`file_path`, `image_path`, `output_path`) are disabled for security, and inline `*_base64` payloads are bounded by `MCP_HTTP_MAX_BODY_BYTES` (default `4 MiB`, ~`3 MiB` raw binary) as well as LLM tool-call token limits. To handle medium/large files (up to `100 MiB`) and deliver TTS audio reliably across all MCP clients:
+
+- **SSRF-protected `file_url`**: Pass a public HTTP/HTTPS `file_url` directly to `deepseek_create_file`, `deepseek_ocr`, or `deepseek_asr` (blocks private/loopback/link-local/metadata IPs, pins resolved IPs against DNS rebinding, and re-validates redirects).
+- **Ephemeral in-memory artifacts (`<mcp-path>/artifacts`)**:
+  - Upload binary files via `POST <mcp-url>/artifacts` (`multipart/form-data` with a `file` field, or raw body with `X-Filename` / `?filename=...`, authenticated with the same headers as `/mcp`) to receive an `artifact_id` (`art_...`), then pass `artifact_id` to `deepseek_create_file`, `deepseek_ocr`, `deepseek_asr`, or `deepseek_search` (`image_to_image`).
+  - `deepseek_tts` automatically stores synthesized audio as an ephemeral caller-scoped artifact (`artifact_id`, `download_path`, optional `download_url` when `MCP_HTTP_PUBLIC_URL` is configured, and `expires_at`). Download the raw `.wav`/`.pcm` via `GET <mcp-url>/artifacts/<artifact_id>` (with your API key header), pass `artifact_id` straight to `deepseek_asr` for a zero-Base64 TTS → ASR closed loop, or request `return_audio: "text_base64"` to embed `audio_base64` in the JSON text block when an MCP client drops binary `audio` blocks.
+  - Delete artifacts early with `DELETE <mcp-url>/artifacts/<artifact_id>`. Nothing is ever written to disk; memory is strictly capped by `MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES` and `MCP_HTTP_ARTIFACT_TTL_SECONDS`.
 
 ## Usage
 
@@ -483,12 +496,18 @@ All runtime settings are configured through environment variables.
 | `MCP_HTTP_HOST` | No | `127.0.0.1` | Bind host for Streamable HTTP mode. Overridden by `--host`. |
 | `MCP_HTTP_PORT` | No | `3000` | Bind port for Streamable HTTP mode (`0` for an ephemeral port). Overridden by `--port`. |
 | `MCP_HTTP_PATH` | No | `/mcp` | Endpoint pathname for Streamable HTTP mode. Overridden by `--path`. |
+| `MCP_HTTP_PUBLIC_URL` | No | — | Optional public base URL of the MCP endpoint (e.g. `https://mcp.example.com/deepseek-tools`) used to emit full `download_url` links behind reverse proxies. Overridden by `--public-url`. |
 | `MCP_HTTP_ALLOWED_HOSTS` | No | localhost allowlist on loopback | Comma-separated allowed `Host` header hostnames for DNS rebinding protection. |
 | `MCP_HTTP_ALLOWED_ORIGINS` | No | localhost allowlist on loopback | Comma-separated allowed `Origin` header hostnames for DNS rebinding protection. |
 | `MCP_HTTP_AUTH_TOKEN` | No | — | Optional static Bearer token for protecting the HTTP endpoint. When set, clients must supply their DeepSeek API key via `X-DeepSeek-API-Key` (the gateway token is never forwarded to DeepSeek). |
-| `MCP_HTTP_MAX_BODY_BYTES` | No | `4194304` (4 MiB) | Maximum POST body size in bytes accepted by the Streamable HTTP endpoint (raise if sending large Base64 payloads). |
-| `MCP_HTTP_MAX_TTS_BYTES` | No | `16777216` (16 MiB) | Maximum upstream TTS audio bytes buffered in memory and forwarded inline in Streamable HTTP mode (no disk writes). |
-| `MCP_HTTP_MAX_CONCURRENT_REQUESTS` | No | `100` | Maximum concurrent MCP requests allowed in Streamable HTTP mode (`0` to disable; does not affect `/health` or `/metrics`). |
+| `MCP_HTTP_MAX_BODY_BYTES` | No | `4194304` (4 MiB) | Maximum JSON-RPC POST body size in bytes accepted by the Streamable HTTP MCP endpoint. |
+| `MCP_HTTP_MAX_TTS_BYTES` | No | `16777216` (16 MiB) | Maximum upstream TTS audio bytes buffered in memory in Streamable HTTP mode (no disk writes). |
+| `MCP_HTTP_MAX_CONCURRENT_REQUESTS` | No | `100` | Maximum concurrent MCP/artifact requests allowed in Streamable HTTP mode (`0` to disable; does not affect `/health` or `/metrics`). |
+| `MCP_HTTP_ARTIFACTS_ENABLED` | No | `true` | Enable in-memory artifact upload/download routes (`POST/GET/DELETE <mcp-path>/artifacts`) and `artifact_id` tool support. Overridden by `--artifacts` / `--no-artifacts`. |
+| `MCP_HTTP_ARTIFACT_TTL_SECONDS` | No | `600` (10 min) | Lifetime in seconds for ephemeral in-memory artifacts before automatic eviction. |
+| `MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES` | No | `134217728` (128 MiB) | Maximum total RAM across all in-memory artifacts (oldest entries evicted first when full). |
+| `MCP_HTTP_ARTIFACT_MAX_ITEM_BYTES` | No | `104857600` (100 MiB) | Maximum size in bytes for a single uploaded or TTS artifact. |
+| `MCP_HTTP_ALLOW_REMOTE_FILE_URLS` | No | `true` | Allow SSRF-protected `file_url` downloads in Streamable HTTP mode (`true`/`false`/`1`/`0`). |
 | `MCP_HTTP_LOG_LEVEL` | No | `info` | HTTP mode console log level (`debug`, `info`, `warn`, `error`, or `silent`). Overridden by `--log-level`. |
 | `MCP_HTTP_LOG_FORMAT` | No | `text` | HTTP mode console log format (`text` or `json` NDJSON on `stderr`). Overridden by `--log-format`. |
 | `MCP_HTTP_METRICS_ENABLED` | No | `true` | Enable the Prometheus metrics endpoint (`true`/`false`/`1`/`0`). Overridden by `--metrics` or `--no-metrics`. |
@@ -554,7 +573,7 @@ MCP tool calls are single request/response invocations, so inference tools alway
 
 - **Actionable errors without blind retries**: Parses OpenAI-compatible `{ error: { message, type, code } }` responses, flags HTTP `408`, `429`, `500`, `503`, and `504` (plus transient OCR errors) as retryable, and gives clear hints for `400` (`Content Exists Risk`), `401`, `402`, `403`, `404`, and `413` without auto-retrying (avoiding duplicate billing or extra concurrency usage).
 - **Secret redaction**: `DEEPSEEK_API_KEY`, client-forwarded API keys, `MCP_HTTP_AUTH_TOKEN`, and `MCP_HTTP_METRICS_AUTH_TOKEN` are never logged to `stdout` or `stderr`, and any echoed key inside upstream error messages is replaced with `[REDACTED]`.
-- **Streamable HTTP hardening**: Never uses preset server-side `DEEPSEEK_API_KEY` (forwards only the per-request client DeepSeek API key), disables all local filesystem path parameters (`file_path`, `image_path`, `output_path`), forwards `deepseek_tts` upstream audio in memory without writing to disk (capped by `MCP_HTTP_MAX_TTS_BYTES`), binds to `127.0.0.1` by default, automatically enforces `Host` and `Origin` DNS rebinding checks on loopback interfaces, supports constant-time endpoint auth via `MCP_HTTP_AUTH_TOKEN`, enforces request body size limits (`413`) and concurrency limits (`503`), configures server timeouts/header limits, and sets `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
+- **Streamable HTTP hardening**: Never uses preset server-side `DEEPSEEK_API_KEY` (forwards only the per-request client DeepSeek API key), disables all local filesystem path parameters (`file_path`, `image_path`, `output_path`), keeps ephemeral artifacts strictly in memory with per-caller SHA-256 API key isolation and bounded RAM/TTL, protects `file_url` downloads against SSRF and DNS rebinding (blocking private/loopback/link-local/metadata IPv4 and IPv6 ranges and pinning verified IPs across redirects), binds to `127.0.0.1` by default, automatically enforces `Host` and `Origin` DNS rebinding checks on loopback interfaces, supports constant-time endpoint auth via `MCP_HTTP_AUTH_TOKEN`, enforces request body size limits (`413`) and concurrency limits (`503`), configures server timeouts/header limits, and sets `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
 - **Clean `stdio` transport**: Diagnostics are written exclusively to `stderr`; `stdout` is reserved strictly for MCP protocol frames.
 - **Input hygiene**: Rejects `data:` URI prefixes on Base64 inputs, URLs with embedded credentials, path separators in upload `filename` and `file_id` values, and oversized files before reading them into memory.
 

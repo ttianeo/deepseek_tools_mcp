@@ -7,7 +7,9 @@ import { mkdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import type { ArtifactStore } from '../artifacts.js';
 import type { TtsFormat } from '../types.js';
+import { fetchRemoteFile, type RemoteFileFetcher } from './remote-fetch.js';
 import { ValidationError, sanitizeFilename } from './validation.js';
 
 const STANDARD_BASE64_REGEX = /^[A-Za-z0-9+/]*={0,2}$/;
@@ -177,10 +179,17 @@ export async function readLocalFileWithLimit(
 export interface BinaryInputOptions {
   filePath?: string;
   fileBase64?: string;
+  fileUrl?: string;
+  artifactId?: string;
   filename?: string;
   maxBytes: number;
   label: string;
   allowLocalFiles?: boolean;
+  allowRemoteFileUrls?: boolean;
+  remoteFileFetcher?: RemoteFileFetcher;
+  remoteFetchTimeoutMs?: number;
+  artifactStore?: ArtifactStore;
+  ownerKeyHash?: string;
 }
 
 export interface BinaryBlobInputOptions extends BinaryInputOptions {
@@ -191,33 +200,113 @@ export interface BinaryBlobInputOptions extends BinaryInputOptions {
   validateSize?: (byteLength: number, readHeader: () => Promise<Uint8Array>) => Promise<void>;
 }
 
+function resolveArtifactBuffer(
+  options: BinaryInputOptions,
+): { data: Buffer; filename: string } {
+  if (!options.artifactStore) {
+    throw new ValidationError(
+      `artifact_id is not available for ${options.label} because HTTP artifact storage is disabled.`,
+    );
+  }
+  if (!options.ownerKeyHash) {
+    throw new ValidationError(
+      `artifact_id requires client API key authentication for ${options.label}.`,
+    );
+  }
+  const entry = options.artifactStore.get(options.artifactId!, options.ownerKeyHash);
+  if (!entry) {
+    throw new ValidationError(
+      `Invalid artifact_id for ${options.label}: artifact not found, expired, or not owned by this API key.`,
+    );
+  }
+  if (entry.data.byteLength > options.maxBytes) {
+    throw new ValidationError(
+      `Invalid ${options.label}: artifact size (${entry.data.byteLength} bytes) exceeds maximum allowed (${options.maxBytes} bytes).`,
+    );
+  }
+  const finalName =
+    options.filename !== undefined ? sanitizeFilename(options.filename) : entry.filename;
+  return { data: entry.data, filename: finalName };
+}
+
+function describeAllowedSources(options: BinaryInputOptions): string {
+  const sources: string[] = [];
+  if (options.allowLocalFiles ?? true) {
+    sources.push('file_path');
+  }
+  sources.push('file_base64');
+  if (options.allowRemoteFileUrls ?? true) {
+    sources.push('file_url');
+  }
+  if (options.artifactStore) {
+    sources.push('artifact_id');
+  }
+  return sources.join(', ');
+}
+
+function validateExclusiveBinarySource(options: BinaryInputOptions): 'path' | 'base64' | 'url' | 'artifact' {
+  const allowLocalFiles = options.allowLocalFiles ?? true;
+  const allowRemoteFileUrls = options.allowRemoteFileUrls ?? true;
+
+  if (!allowLocalFiles && options.filePath !== undefined) {
+    throw new ValidationError(
+      `file_path is disabled in remote HTTP mode for ${options.label}; provide one of ${describeAllowedSources(options)} instead.`,
+    );
+  }
+  if (!allowRemoteFileUrls && options.fileUrl !== undefined) {
+    throw new ValidationError(
+      `file_url is disabled by server configuration for ${options.label}; provide one of ${describeAllowedSources(options)} instead.`,
+    );
+  }
+  if (!options.artifactStore && options.artifactId !== undefined) {
+    throw new ValidationError(
+      `artifact_id is not available for ${options.label}; provide one of ${describeAllowedSources(options)} instead.`,
+    );
+  }
+
+  const active: Array<'path' | 'base64' | 'url' | 'artifact'> = [];
+  if (options.filePath !== undefined) active.push('path');
+  if (options.fileBase64 !== undefined) active.push('base64');
+  if (options.fileUrl !== undefined) active.push('url');
+  if (options.artifactId !== undefined) active.push('artifact');
+
+  if (active.length !== 1) {
+    throw new ValidationError(
+      `Provide exactly one of ${describeAllowedSources(options)} for ${options.label}.`,
+    );
+  }
+  return active[0]!;
+}
+
 /**
- * Resolve a binary file input from either a local path or pure Base64 data.
+ * Resolve a binary file input from a local path, pure Base64 data, remote HTTP/HTTPS URL,
+ * or ephemeral in-memory artifact_id.
  */
 export async function resolveBinaryInput(
   options: BinaryInputOptions,
 ): Promise<{ data: Buffer; filename: string }> {
-  const allowLocalFiles = options.allowLocalFiles ?? true;
-  const hasPath = options.filePath !== undefined;
-  const hasBase64 = options.fileBase64 !== undefined;
+  const source = validateExclusiveBinarySource(options);
 
-  if (!allowLocalFiles) {
-    if (hasPath) {
-      throw new ValidationError(
-        `file_path is disabled in remote HTTP mode for ${options.label}; provide file_base64 and filename instead.`,
-      );
-    }
-    if (!hasBase64) {
-      throw new ValidationError(`file_base64 is required for ${options.label}.`);
-    }
-  } else if (hasPath === hasBase64) {
-    throw new ValidationError(`Provide exactly one of file_path or file_base64 for ${options.label}.`);
-  }
-
-  if (hasPath) {
+  if (source === 'path') {
     const file = await readLocalFileWithLimit(options.filePath!, options.maxBytes, 'file_path');
     const finalName = options.filename !== undefined ? sanitizeFilename(options.filename) : file.filename;
     return { data: file.data, filename: finalName };
+  }
+
+  if (source === 'url') {
+    const fetcher = options.remoteFileFetcher ?? fetchRemoteFile;
+    const remote = await fetcher({
+      url: options.fileUrl!,
+      maxBytes: options.maxBytes,
+      label: options.label,
+      timeoutMs: options.remoteFetchTimeoutMs,
+      filenameOverride: options.filename,
+    });
+    return { data: remote.data, filename: remote.filename };
+  }
+
+  if (source === 'artifact') {
+    return resolveArtifactBuffer(options);
   }
 
   if (options.filename === undefined) {
@@ -231,29 +320,14 @@ export async function resolveBinaryInput(
 
 /**
  * Resolve a binary upload as a Blob without buffering local files into memory
- * and without an intermediate Uint8Array copy for Base64 inputs.
+ * and without an intermediate Uint8Array copy for Base64/URL/artifact inputs.
  */
 export async function resolveBinaryBlobInput(
   options: BinaryBlobInputOptions,
 ): Promise<{ blob: Blob; filename: string }> {
-  const allowLocalFiles = options.allowLocalFiles ?? true;
-  const hasPath = options.filePath !== undefined;
-  const hasBase64 = options.fileBase64 !== undefined;
+  const source = validateExclusiveBinarySource(options);
 
-  if (!allowLocalFiles) {
-    if (hasPath) {
-      throw new ValidationError(
-        `file_path is disabled in remote HTTP mode for ${options.label}; provide file_base64 and filename instead.`,
-      );
-    }
-    if (!hasBase64) {
-      throw new ValidationError(`file_base64 is required for ${options.label}.`);
-    }
-  } else if (hasPath === hasBase64) {
-    throw new ValidationError(`Provide exactly one of file_path or file_base64 for ${options.label}.`);
-  }
-
-  if (hasPath) {
+  if (source === 'path') {
     const info = await statRegularFileWithLimit(options.filePath!, options.maxBytes, 'file_path');
     const finalName = options.filename !== undefined ? sanitizeFilename(options.filename) : info.filename;
     const blob = await openAsBlob(info.resolvedPath);
@@ -269,6 +343,43 @@ export async function resolveBinaryBlobInput(
       });
     }
     return { blob, filename: finalName };
+  }
+
+  if (source === 'url') {
+    const fetcher = options.remoteFileFetcher ?? fetchRemoteFile;
+    const remote = await fetcher({
+      url: options.fileUrl!,
+      maxBytes: options.maxBytes,
+      label: options.label,
+      timeoutMs: options.remoteFetchTimeoutMs,
+      filenameOverride: options.filename,
+      validateSize: options.validateSize,
+    });
+    const view = new Uint8Array(
+      remote.data.buffer as ArrayBuffer,
+      remote.data.byteOffset,
+      remote.data.byteLength,
+    );
+    return { blob: new Blob([view]), filename: remote.filename };
+  }
+
+  if (source === 'artifact') {
+    const entry = resolveArtifactBuffer(options);
+    if (options.validateSize) {
+      await options.validateSize(entry.data.byteLength, async () =>
+        new Uint8Array(
+          entry.data.buffer as ArrayBuffer,
+          entry.data.byteOffset,
+          Math.min(entry.data.byteLength, IMAGE_MAGIC_HEADER_BYTES),
+        ),
+      );
+    }
+    const view = new Uint8Array(
+      entry.data.buffer as ArrayBuffer,
+      entry.data.byteOffset,
+      entry.data.byteLength,
+    );
+    return { blob: new Blob([view]), filename: entry.filename };
   }
 
   if (options.filename === undefined) {

@@ -5,6 +5,11 @@ import { SkillCatalog } from '@modelcontextprotocol/server/ext/skills';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { DeepSeekClient } from './client.js';
 import {
+  DEFAULT_HTTP_ALLOW_REMOTE_FILE_URLS,
+  DEFAULT_HTTP_ARTIFACT_MAX_ITEM_BYTES,
+  DEFAULT_HTTP_ARTIFACT_MAX_TOTAL_BYTES,
+  DEFAULT_HTTP_ARTIFACT_TTL_SECONDS,
+  DEFAULT_HTTP_ARTIFACTS_ENABLED,
   DEFAULT_HTTP_HOST,
   DEFAULT_HTTP_LOG_FORMAT,
   DEFAULT_HTTP_LOG_LEVEL,
@@ -36,6 +41,9 @@ Options:
   --host <host>             HTTP bind host (default: ${DEFAULT_HTTP_HOST}, env: MCP_HTTP_HOST)
   --port <port>             HTTP bind port (default: ${DEFAULT_HTTP_PORT}, env: MCP_HTTP_PORT)
   --path <path>             HTTP MCP endpoint path (default: ${DEFAULT_HTTP_PATH}, env: MCP_HTTP_PATH)
+  --public-url <url>        Public base URL for the HTTP MCP endpoint (env: MCP_HTTP_PUBLIC_URL)
+  --artifacts               Enable in-memory HTTP artifact staging/download routes (default: ${DEFAULT_HTTP_ARTIFACTS_ENABLED}, env: MCP_HTTP_ARTIFACTS_ENABLED)
+  --no-artifacts            Disable in-memory HTTP artifact staging/download routes
   --log-level <level>       HTTP console log level (debug|info|warn|error|silent; default: ${DEFAULT_HTTP_LOG_LEVEL}, env: MCP_HTTP_LOG_LEVEL)
   --log-format <format>     HTTP console log format (text|json; default: ${DEFAULT_HTTP_LOG_FORMAT}, env: MCP_HTTP_LOG_FORMAT)
   --metrics                 Enable Prometheus metrics endpoint in HTTP mode (default: ${DEFAULT_HTTP_METRICS_ENABLED}, env: MCP_HTTP_METRICS_ENABLED)
@@ -48,12 +56,18 @@ HTTP environment variables:
   MCP_HTTP_HOST                  Bind host (default: ${DEFAULT_HTTP_HOST})
   MCP_HTTP_PORT                  Bind port (default: ${DEFAULT_HTTP_PORT})
   MCP_HTTP_PATH                  Endpoint path (default: ${DEFAULT_HTTP_PATH})
+  MCP_HTTP_PUBLIC_URL            Optional public base URL of the MCP endpoint (used to build artifact download_url behind proxies)
   MCP_HTTP_ALLOWED_HOSTS         Comma-separated allowed Host header hostnames
   MCP_HTTP_ALLOWED_ORIGINS       Comma-separated allowed Origin header hostnames
   MCP_HTTP_AUTH_TOKEN            Optional static Bearer token for MCP endpoint access
   MCP_HTTP_MAX_BODY_BYTES        Max POST body size in bytes (default: ${DEFAULT_HTTP_MAX_BODY_BYTES})
   MCP_HTTP_MAX_TTS_BYTES         Max in-memory TTS audio response bytes (default: ${DEFAULT_HTTP_MAX_TTS_BYTES})
   MCP_HTTP_MAX_CONCURRENT_REQUESTS  Max concurrent MCP requests (0 to disable; default: ${DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS})
+  MCP_HTTP_ARTIFACTS_ENABLED     Enable in-memory artifact upload/download routes ("true"|"false"|"1"|"0"; default: ${DEFAULT_HTTP_ARTIFACTS_ENABLED})
+  MCP_HTTP_ARTIFACT_TTL_SECONDS  In-memory artifact lifetime in seconds (default: ${DEFAULT_HTTP_ARTIFACT_TTL_SECONDS})
+  MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES  Max total RAM across all in-memory artifacts (default: ${DEFAULT_HTTP_ARTIFACT_MAX_TOTAL_BYTES})
+  MCP_HTTP_ARTIFACT_MAX_ITEM_BYTES   Max single artifact size in bytes (default: ${DEFAULT_HTTP_ARTIFACT_MAX_ITEM_BYTES})
+  MCP_HTTP_ALLOW_REMOTE_FILE_URLS    Allow SSRF-protected file_url downloads in HTTP mode ("true"|"false"|"1"|"0"; default: ${DEFAULT_HTTP_ALLOW_REMOTE_FILE_URLS})
   MCP_HTTP_LOG_LEVEL             Console log level (debug|info|warn|error|silent; default: ${DEFAULT_HTTP_LOG_LEVEL})
   MCP_HTTP_LOG_FORMAT            Console log format (text|json; default: ${DEFAULT_HTTP_LOG_FORMAT})
   MCP_HTTP_METRICS_ENABLED       Enable Prometheus metrics endpoint ("true"|"false"|"1"|"0"; default: ${DEFAULT_HTTP_METRICS_ENABLED})
@@ -104,6 +118,7 @@ async function main(): Promise<void> {
     'server.start',
     {
       url: running.url,
+      ...(running.artifactsUrl ? { artifacts_url: running.artifactsUrl } : {}),
       ...(running.metricsUrl ? { metrics_url: running.metricsUrl } : {}),
       ...(running.skills instanceof SkillCatalog
         ? { skills_count: running.skills.entries.length }

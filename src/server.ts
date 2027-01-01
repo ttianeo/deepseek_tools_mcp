@@ -6,8 +6,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/server';
 import type { SkillsExtension } from '@modelcontextprotocol/server/ext/skills';
+import type { ArtifactStore } from './artifacts.js';
 import { DeepSeekClient } from './client.js';
 import { loadConfig, type DeepSeekConfig } from './config.js';
+import type { RemoteFileFetcher } from './utils/remote-fetch.js';
 import { registerAsrTool } from './tools/asr.js';
 import { registerCreateChatCompletionTool } from './tools/create-chat-completion.js';
 import { registerCreateCompletionTool } from './tools/create-completion.js';
@@ -48,8 +50,22 @@ export interface CreateServerOptions {
   skills?: SkillsExtension;
   /** Whether tools may read from or write to local filesystem paths (defaults to true; false in HTTP mode). */
   allowLocalFiles?: boolean;
+  /** Whether file_url inputs may fetch public HTTP/HTTPS URLs (defaults to true). */
+  allowRemoteFileUrls?: boolean;
+  /** Optional custom remote file fetcher (defaults to SSRF-protected fetchRemoteFile). */
+  remoteFileFetcher?: RemoteFileFetcher;
+  /** Maximum HTTP JSON-RPC POST body size in bytes (used to report accurate Base64 budgets in HTTP mode). */
+  maxBodyBytes?: number;
   /** Maximum upstream TTS audio bytes buffered in memory when allowLocalFiles is false. */
   maxTtsBytes?: number;
+  /** Optional in-memory ephemeral artifact store (HTTP mode). */
+  artifactStore?: ArtifactStore;
+  /** SHA-256 hash of the calling client's API key for per-caller artifact isolation. */
+  artifactOwnerKeyHash?: string;
+  /** Relative pathname prefix for HTTP artifact downloads (e.g. "/mcp/artifacts"). */
+  artifactBasePath?: string;
+  /** Optional public base URL for artifact downloads (e.g. "https://mcp.example.com/deepseek-tools/artifacts"). */
+  artifactPublicBaseUrl?: string;
   onToolCallStart?: (toolName: string) => void;
   onToolCall?: (event: ToolCallEvent) => void;
 }
@@ -174,7 +190,14 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
   }
 
   const allowLocalFiles = options.allowLocalFiles ?? true;
+  const allowRemoteFileUrls = options.allowRemoteFileUrls ?? true;
+  const remoteFileFetcher = options.remoteFileFetcher;
+  const maxBodyBytes = options.maxBodyBytes;
   const maxTtsBytes = options.maxTtsBytes;
+  const artifactStore = options.artifactStore;
+  const artifactOwnerKeyHash = options.artifactOwnerKeyHash;
+  const artifactBasePath = options.artifactBasePath;
+  const artifactPublicBaseUrl = options.artifactPublicBaseUrl;
 
   try {
     registerCreateChatCompletionTool(server, client);
@@ -183,15 +206,52 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     registerCreateCompletionTool(server, client);
     registerListModelsTool(server, client);
     registerGetBalanceTool(server, client);
-    registerCreateFileTool(server, client, { allowLocalFiles });
+    registerCreateFileTool(server, client, {
+      allowLocalFiles,
+      allowRemoteFileUrls,
+      remoteFileFetcher,
+      maxBodyBytes,
+      artifactStore,
+      artifactOwnerKeyHash,
+      artifactBasePath,
+    });
     registerListFilesTool(server, client);
     registerRetrieveFileTool(server, client);
     registerDeleteFileTool(server, client);
-    registerSearchTool(server, client, { allowLocalFiles });
+    registerSearchTool(server, client, {
+      allowLocalFiles,
+      maxBodyBytes,
+      artifactStore,
+      artifactOwnerKeyHash,
+      artifactBasePath,
+    });
     registerFetchTool(server, client);
-    registerOcrTool(server, client, { allowLocalFiles });
-    registerTtsTool(server, client, { allowLocalFiles, maxTtsBytes });
-    registerAsrTool(server, client, { allowLocalFiles });
+    registerOcrTool(server, client, {
+      allowLocalFiles,
+      allowRemoteFileUrls,
+      remoteFileFetcher,
+      maxBodyBytes,
+      artifactStore,
+      artifactOwnerKeyHash,
+      artifactBasePath,
+    });
+    registerTtsTool(server, client, {
+      allowLocalFiles,
+      maxTtsBytes,
+      artifactStore,
+      artifactOwnerKeyHash,
+      artifactBasePath,
+      artifactPublicBaseUrl,
+    });
+    registerAsrTool(server, client, {
+      allowLocalFiles,
+      allowRemoteFileUrls,
+      remoteFileFetcher,
+      maxBodyBytes,
+      artifactStore,
+      artifactOwnerKeyHash,
+      artifactBasePath,
+    });
   } finally {
     if (shouldWrapTools) {
       server.registerTool = originalRegisterTool;

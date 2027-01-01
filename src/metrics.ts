@@ -17,7 +17,7 @@ export type MetricType = 'counter' | 'gauge' | 'histogram';
 
 export type LabelValues<L extends string = string> = Record<L, string>;
 
-export type HttpRouteLabel = 'mcp' | 'health' | 'metrics' | 'unmatched';
+export type HttpRouteLabel = 'mcp' | 'artifacts' | 'health' | 'metrics' | 'unmatched';
 
 export type HttpRejectionReason =
   | 'host'
@@ -32,6 +32,7 @@ export type ToolCallOutcome = 'ok' | 'error';
 
 export interface NormalizeHttpRouteOptions {
   mcpPath: string;
+  artifactsEnabled?: boolean;
   metricsEnabled?: boolean;
   metricsPath?: string;
   healthPath?: string;
@@ -103,6 +104,12 @@ export function normalizeHttpRoute(
 ): HttpRouteLabel {
   if (pathname === options.mcpPath) {
     return 'mcp';
+  }
+  if (options.artifactsEnabled) {
+    const artifactsBase = options.mcpPath === '/' ? '/artifacts' : `${options.mcpPath}/artifacts`;
+    if (pathname === artifactsBase || pathname.startsWith(`${artifactsBase}/`)) {
+      return 'artifacts';
+    }
   }
   const healthPath = options.healthPath ?? '/health';
   if (options.mcpPath !== healthPath && pathname === healthPath) {

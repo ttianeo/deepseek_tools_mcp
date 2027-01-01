@@ -1,6 +1,6 @@
 ---
 name: deepseek-web-research
-description: "Best practices, query operators, input constraints, and workflows for DeepSeek web search, image search, and page fetching (deepseek_search, deepseek_fetch)."
+description: "Best practices, query operators, input constraints, compact summary controls, and workflows for DeepSeek web search, image search, and page fetching (deepseek_search, deepseek_fetch)."
 metadata:
   server: deepseek-tools-mcp
   category: web-research
@@ -16,9 +16,9 @@ Choose `type` explicitly based on the task:
 
 | Mode | Required Inputs | Optional Inputs | Disallowed Inputs |
 | --- | --- | --- | --- |
-| `text` (default) | `query` (1–10,000 Unicode chars, non-whitespace) | `count` (1–50, default 10), `ori_question`, `localization`, `need_content` | `image_url`, `image_base64`, `image_path`, `image_region` |
-| `text_to_image` | `query` (1–10,000 Unicode chars, non-whitespace) | `count` (1–50, default 10), `ori_question`, `localization`, `need_content` | `image_url`, `image_base64`, `image_path`, `image_region` |
-| `image_to_image` | **Exactly one** of `image_url`, `image_base64`, or `image_path` | `query` (auxiliary text), `image_region`, `count`, `ori_question`, `localization`, `need_content` | Providing zero or multiple image sources |
+| `text` (default) | `query` (1–10,000 Unicode chars, non-whitespace) | `count` (1–50, default 10), `ori_question`, `localization`, `need_content`, `max_summary_chars` | `image_url`, `image_base64`, `image_path`, `artifact_id`, `image_region` |
+| `text_to_image` | `query` (1–10,000 Unicode chars, non-whitespace) | `count` (1–50, default 10), `ori_question`, `localization`, `need_content`, `max_summary_chars` | `image_url`, `image_base64`, `image_path`, `artifact_id`, `image_region` |
+| `image_to_image` | **Exactly one** of `image_url`, `image_base64`, or `image_path` (`stdio`) / `artifact_id` (HTTP mode) | `query` (auxiliary text), `image_region`, `count`, `ori_question`, `localization`, `need_content`, `max_summary_chars` | Providing zero or multiple image sources; `image_path` in HTTP mode |
 
 ## Query Construction & Operators
 
@@ -33,6 +33,7 @@ Choose `type` explicitly based on the task:
 Guidelines:
 - Pass the user's raw question in `ori_question` (1–10,000 chars) whenever you rewrite or shorten `query` with operators; this preserves intent for reranking.
 - Pass `localization` (an IP address) only when geographic relevance matters.
+- Use `max_summary_chars` (e.g., `300`–`600`, or `0` to omit summaries) when searching with multiple results so verbose upstream summaries do not bloat context or trigger client output truncation.
 
 ## `need_content` vs. Search-Then-Fetch Workflow
 
@@ -41,9 +42,10 @@ Guidelines:
 
 ## Image Search Constraints & 7-Day URL Expiry
 
-- **Pure Base64 only:** `image_base64` must be standard Base64 **without** a `data:<mime>;base64,` URI prefix. Decoded size max **32 MiB** (same 32 MiB limit for `image_path`, supporting JPEG, PNG, GIF, or WebP). Total JSON request body must not exceed **48 MiB**.
+- **Streamable HTTP mode:** `image_path` is disabled. Prefer `image_url` or stage large local images via `POST <mcp-url>/artifacts` and pass `artifact_id`; inline `image_base64` is practically capped by `MCP_HTTP_MAX_BODY_BYTES` (~3 MiB raw under the 4 MiB default).
+- **Pure Base64 only:** `image_base64` must be standard Base64 **without** a `data:<mime>;base64,` URI prefix. Upstream decoded size max **32 MiB** (same 32 MiB limit for `image_path` / `artifact_id`, supporting JPEG, PNG, GIF, or WebP). Total JSON request body must not exceed **48 MiB**.
 - **Crop region (`image_region`):** Relative coordinates `[0, 1]` with `x_min` (default `0`), `y_min` (default `0`), `x_max` (default `1`), `y_max` (default `1`). Must satisfy `x_max > x_min` and `y_max > y_min`.
-- **7-day image link expiry:** Returned `image.url` and `image.thumbnail_url` are temporary URLs that expire after **7 days** (and may be `null`). `image.originurl` may be omitted or unreachable—download or save needed assets promptly rather than storing temporary URLs long-term.
+- **7-day image link expiry:** Returned `image.url` and `image.thumbnail_url` are temporary URLs that expire after **7 days** (and may be `null`). `image.originurl` may be omitted, carry anti-hotlink expiry tokens, or be unreachable—download or save needed assets promptly rather than storing temporary URLs long-term.
 
 ## URL Rules & Operational Limits
 
