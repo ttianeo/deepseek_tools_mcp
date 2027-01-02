@@ -1,6 +1,6 @@
 {
   "name": "@tianeo/deepseek-tools-mcp",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Stdio and Streamable HTTP MCP server wrapping DeepSeek APIs (inference, models, balance, files, search, fetch, OCR, TTS, and ASR).",
   "type": "module",
   "engines": {
