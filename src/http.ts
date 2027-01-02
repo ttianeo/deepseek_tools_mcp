@@ -554,7 +554,27 @@ function extractMultipartBoundary(contentType: string): {
   return { boundary, normalizedContentType };
 }
 
-function quoteContentDispositionHeaderLine(line: string): string {
+function decodeRfc5987Value(rawExtValue: string): string | undefined {
+  const match = /^([^']*)'([^']*)'(.*)$/.exec(rawExtValue.trim());
+  if (!match) {
+    return undefined;
+  }
+  const charset = (match[1] ?? '').toLowerCase();
+  if (charset !== 'utf-8' && charset !== 'utf8') {
+    return undefined;
+  }
+  try {
+    return decodeURIComponent(match[3] ?? '');
+  } catch {
+    return undefined;
+  }
+}
+
+function escapeQuotedHeaderValue(value: string): string {
+  return value.replace(/[\r\n]/g, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function normalizeContentDispositionHeaderLine(line: string): string {
   const colonIdx = line.indexOf(':');
   if (colonIdx < 0) {
     return line;
@@ -591,39 +611,74 @@ function quoteContentDispositionHeaderLine(line: string): string {
   segments.push(valuePart.slice(start));
 
   let changed = false;
-  const rewritten = segments.map((segment, index) => {
-    if (index === 0) {
-      return segment;
-    }
+  let filenameExtDecoded: string | undefined;
+  let hasFilenameParam = false;
+  const outputSegments: string[] = [segments[0] ?? ''];
+
+  for (let i = 1; i < segments.length; i += 1) {
+    const segment = segments[i]!;
     const eqIdx = segment.indexOf('=');
     if (eqIdx < 0) {
-      return segment;
+      outputSegments.push(segment);
+      continue;
     }
     const rawKey = segment.slice(0, eqIdx);
     const paramKey = rawKey.trim().toLowerCase();
-    // Only quote unquoted `name` and `filename` tokens; leave RFC 5987 `filename*` untouched.
-    if (paramKey !== 'name' && paramKey !== 'filename') {
-      return segment;
-    }
     const rawVal = segment.slice(eqIdx + 1);
     const trimmedVal = rawVal.trim();
+
+    if (paramKey === 'filename*') {
+      // Node 22 (undici v6) rejects RFC 5987 `filename*` in multipart FormData headers;
+      // decode UTF-8 value and fold it into a quoted `filename="..."` parameter.
+      filenameExtDecoded = decodeRfc5987Value(trimmedVal);
+      changed = true;
+      continue;
+    }
+
+    if (paramKey !== 'name' && paramKey !== 'filename') {
+      outputSegments.push(segment);
+      continue;
+    }
+
+    if (paramKey === 'filename') {
+      hasFilenameParam = true;
+    }
+
     if (trimmedVal.length === 0 || (trimmedVal.startsWith('"') && trimmedVal.endsWith('"'))) {
-      return segment;
+      outputSegments.push(segment);
+      continue;
     }
     const leadingWs = rawVal.slice(0, rawVal.indexOf(trimmedVal));
     const trailingWs = rawVal.slice(leadingWs.length + trimmedVal.length);
-    const escapedVal = trimmedVal.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
     changed = true;
-    return `${rawKey}=${leadingWs}"${escapedVal}"${trailingWs}`;
-  });
+    outputSegments.push(`${rawKey}=${leadingWs}"${escapeQuotedHeaderValue(trimmedVal)}"${trailingWs}`);
+  }
 
-  return changed ? `${headerName}:${rewritten.join(';')}` : line;
+  if (filenameExtDecoded !== undefined) {
+    const encoded = `filename="${escapeQuotedHeaderValue(filenameExtDecoded)}"`;
+    if (hasFilenameParam) {
+      for (let i = 1; i < outputSegments.length; i += 1) {
+        const seg = outputSegments[i]!;
+        const eqIdx = seg.indexOf('=');
+        if (eqIdx >= 0 && seg.slice(0, eqIdx).trim().toLowerCase() === 'filename') {
+          const leadingWs = seg.slice(0, seg.length - seg.trimStart().length);
+          outputSegments[i] = `${leadingWs}${encoded}`;
+          break;
+        }
+      }
+    } else {
+      outputSegments.push(` ${encoded}`);
+    }
+  }
+
+  return changed ? `${headerName}:${outputSegments.join(';')}` : line;
 }
 
 /**
- * Normalize RFC 2045/2183 unquoted Content-Disposition parameters (e.g. emitted by
- * .NET Framework's `MultipartFormDataContent`) in multipart part headers without
- * touching binary payload bytes. Returns null if no normalization applies.
+ * Normalize RFC 2045/2183 unquoted Content-Disposition parameters and RFC 5987
+ * `filename*` parameters (e.g. emitted by .NET Framework's `MultipartFormDataContent`,
+ * which Node 22 / undici v6 rejects) in multipart part headers without touching binary
+ * payload bytes. Returns null if no normalization applies.
  */
 function normalizeMultipartForFormData(
   rawBody: Buffer,
@@ -667,10 +722,13 @@ function normalizeMultipartForFormData(
     const crlfEnd = rawBody.indexOf('\r\n\r\n', headerStart);
     const lfEnd = rawBody.indexOf('\n\n', headerStart);
     let headerEnd = -1;
+    let headerSepLen = 0;
     if (crlfEnd >= 0 && (lfEnd < 0 || crlfEnd <= lfEnd)) {
       headerEnd = crlfEnd;
+      headerSepLen = 4;
     } else if (lfEnd >= 0) {
       headerEnd = lfEnd;
+      headerSepLen = 2;
     }
     if (headerEnd < 0) {
       break;
@@ -678,28 +736,29 @@ function normalizeMultipartForFormData(
 
     // Ensure headers belong to this part (no boundary inside header block).
     const headerSlice = rawBody.subarray(headerStart, headerEnd);
-    const headerText = headerSlice.toString('latin1');
+    const headerText = headerSlice.toString('utf8');
     const eol = headerText.includes('\r\n') ? '\r\n' : '\n';
     const lines = headerText.split(/\r?\n/);
     let partChanged = false;
     const normalizedLines = lines.map((line) => {
-      const updated = quoteContentDispositionHeaderLine(line);
+      const updated = normalizeContentDispositionHeaderLine(line);
       if (updated !== line) {
         partChanged = true;
       }
       return updated;
     });
 
+    const nextCursor = headerEnd + headerSepLen;
     if (partChanged) {
       bodyChanged = true;
       outChunks.push(rawBody.subarray(cursor, headerStart));
-      outChunks.push(Buffer.from(normalizedLines.join(eol), 'latin1'));
-      cursor = headerEnd;
+      outChunks.push(Buffer.from(normalizedLines.join(eol), 'utf8'));
+      outChunks.push(rawBody.subarray(headerEnd, nextCursor));
+      cursor = nextCursor;
     } else {
       // Advance past headers without scanning binary payload for Content-Disposition.
-      const nextDelimiterOffset = headerEnd + (eol === '\r\n' ? 4 : 2);
-      outChunks.push(rawBody.subarray(cursor, nextDelimiterOffset));
-      cursor = nextDelimiterOffset;
+      outChunks.push(rawBody.subarray(cursor, nextCursor));
+      cursor = nextCursor;
     }
   }
 

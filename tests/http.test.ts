@@ -3290,6 +3290,31 @@ describe('Streamable HTTP server integration', () => {
       expect(getRes.status).toBe(200);
       const downloaded = Buffer.from(await getRes.arrayBuffer());
       expect(downloaded.equals(filePayload)).toBe(true);
+
+      // Also verify RFC 5987 UTF-8 filename* without fallback filename or with ASCII fallback.
+      const utf8Body = Buffer.concat([
+        Buffer.from(
+          `--${boundary}\r\n` +
+            `Content-Type: text/plain\r\n` +
+            `Content-Disposition: form-data; name=file; filename*=utf-8''%E6%B5%8B%E8%AF%95.txt\r\n` +
+            `\r\n` +
+            `hello utf8` +
+            `\r\n--${boundary}--\r\n`,
+          'latin1',
+        ),
+      ]);
+      const utf8UploadRes = await fetch(running.artifactsUrl!, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer sk-dotnet-multipart',
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        },
+        body: utf8Body,
+      });
+      expect(utf8UploadRes.status).toBe(201);
+      const utf8Meta = (await utf8UploadRes.json()) as { filename: string; mime_type: string };
+      expect(utf8Meta.filename).toBe('测试.txt');
+      expect(utf8Meta.mime_type).toBe('text/plain');
     } finally {
       await running.close();
     }
