@@ -30,11 +30,11 @@ Use `deepseek_ocr` for direct page-by-page extraction and the Files API (`deepse
 
 - **`stdio` mode:** Provide **exactly one** of `file_path`, `file_base64`, or `file_url`.
 - **Streamable HTTP mode:** `file_path` is disabled. Provide **exactly one** of:
-  - `file_url` — public HTTP/HTTPS URL fetched server-side with SSRF protection (reaches full 32/64/100 MiB limits without Base64 overhead).
-  - `artifact_id` — ephemeral in-memory artifact staged via `POST <mcp-url>/artifacts` with your API key header (bypasses JSON/Base64 limits up to 100 MiB).
+  - `file_url` *(when `MCP_HTTP_ALLOW_REMOTE_FILE_URLS` is enabled)* — public HTTP/HTTPS URL fetched server-side with SSRF protection (reaches full 32/64/100 MiB limits without Base64 overhead).
+  - `artifact_id` *(when HTTP artifacts are enabled)* — pluggable ephemeral caller-scoped artifact (`memory`, `redis`, `postgres`, or `hybrid`, depending on server config) staged via `POST <mcp-url>/artifacts` with your API key header (bypasses JSON/Base64 limits up to 100 MiB).
   - `file_base64` — **pure standard Base64** with **no** `data:<mime>;base64,` URI prefix, requiring `filename`. Practical inline size is bounded by `MCP_HTTP_MAX_BODY_BYTES` (~3 MiB raw under the 4 MiB default) and LLM tool-call token limits—prefer `file_url` or `artifact_id` for medium/large files.
-- `filename` must be a **bare filename** (no `/`, `\`, `:`, ASCII control chars, or NUL; not `.` or `..`; max **512 UTF-8 bytes** for `deepseek_create_file`). Required for `file_base64`; optional override for `file_path`, `file_url`, and `artifact_id`.
-- `file_id` (used in `deepseek_retrieve_file`, `deepseek_delete_file`, and `deepseek_list_files.after`) must not contain whitespace, path separators, or URL delimiters (`?`, `#`).
+- `filename` must be a **bare filename** (no `/`, `\`, `:`, ASCII control chars, or NUL; not `.` or `..`; max **512 UTF-8 bytes**). Required for `file_base64`; optional override for `file_path`, `file_url`, and `artifact_id`.
+- `file_id` (used in `deepseek_retrieve_file`, `deepseek_delete_file`, and `deepseek_list_files.after`) must not be empty (after trimming), must not be `.` or `..`, and must not contain whitespace, path separators (`/` or `\`), NUL (`\0`), or URL delimiters (`?`, `#`). No server-side max length is enforced on `file_id`.
 - Protocol details handled automatically by the server: `deepseek_create_file` always sends `purpose` before `file`; `deepseek_ocr` sends only `purpose` and `file`.
 
 ## Interpreting `deepseek_ocr` Output
@@ -45,6 +45,9 @@ Use `deepseek_ocr` for direct page-by-page extraction and the Files API (`deepse
 
 ## Operational Caveats, Expiry & Cleanup Hygiene
 
-- **Non-cancellable server-side parsing:** Disconnecting or timing out during `deepseek_ocr` (180s recognition window, 15 concurrent jobs/account, default client timeout 210s) or document-parsing `deepseek_create_file` (default timeout 210s) does **not** cancel parsing on DeepSeek's server. Stored files are still billed if parsing finishes, and parsed files appear in `deepseek_list_files` only after parsing succeeds. Check `deepseek_list_files` before re-uploading after a timeout.
+- **Non-cancellable OCR jobs:** Disconnecting or timing out during `deepseek_ocr` (180s recognition window, 15 concurrent jobs/account, default client timeout 210s) does **not** cancel parsing on DeepSeek's server.
+- **`deepseek_create_file` parsing timeout:** Document-parsing uploads use a default **210s** client timeout; disconnecting or timing out does **not** cancel server-side parsing.
+- **Billing on completed parses:** Stored files are still billed if server-side parsing finishes after a client timeout or disconnect.
+- **Check `deepseek_list_files` after timeouts:** Parsed files appear in `deepseek_list_files` only after parsing succeeds. Always check before re-uploading a timed-out file.
 - **Set explicit expiration for temporary uploads:** Pass `expires_after_seconds` between **3,600** (1 hour) and **2,592,000** (30 days); the server automatically sends `expires_after[anchor]=created_at`. Omitting `expires_after_seconds` stores the file permanently against the **25 GiB / 10,000 files** account quota.
 - **Clean up proactively:** Call `deepseek_delete_file` (marked `destructiveHint: true`) once a temporary `file_id` is no longer needed. Audit lingering uploads with `deepseek_list_files` (`limit` 1–1,000, `order`: `"asc"`/`"desc"`, cursor `after`, optional `purpose` filter) and `deepseek_retrieve_file`.

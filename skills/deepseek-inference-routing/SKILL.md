@@ -1,6 +1,6 @@
 ---
 name: deepseek-inference-routing
-description: "Model discovery, balance checks, API selection matrix, beta/header routing, thinking-mode tool_choice rules, message ordering, and HTTP error discipline for DeepSeek inference tools."
+description: "Model discovery, balance checks, API selection matrix, beta/header routing, thinking-mode tool_choice rules, message ordering, and HTTP error discipline for DeepSeek inference tools (deepseek_list_models, deepseek_get_user_balance, deepseek_create_chat_completion, deepseek_create_response, deepseek_create_message, deepseek_create_completion)."
 metadata:
   server: deepseek-tools-mcp
   category: inference
@@ -19,16 +19,22 @@ All four inference tools run **non-streaming (`stream: false`)** because MCP too
 
 ## API Selection Matrix
 
-| Tool | Endpoint | Best Used For | Key Specifics |
-| --- | --- | --- | --- |
-| `deepseek_create_chat_completion` | `POST /chat/completions` (auto `/beta/chat/completions` when any assistant message sets `prefix: true` or any function tool sets `strict: true`) | Standard OpenAI chat, JSON object mode, prefix continuation, strict function schemas, `logprobs` | `max_tokens` 1–393,216; `top_logprobs` (0–20) requires `logprobs: true`; for `response_format: { type: "json_object" }`, also instruct JSON in messages; `file` parts require exactly one of `file_id` or `file_data` (`filename` only with `file_data`). |
-| `deepseek_create_response` | `POST /responses` | Stateless OpenAI Responses item lists, strict `json_schema` output, `apply_patch` custom tool, client `tool_search` | Requires `input` and/or `instructions`; `text.format.type: "json_schema"` requires both `name` and `schema`; `custom` tool only supports `name: "apply_patch"`; `tool_search` requires `execution: "client"`; cannot mix `web_search` or `tool_search` with `deepseek_web_search`/`deepseek_read_url`; `input_image` forbidden in `assistant` messages and `image_url` vs `file_id` are mutually exclusive. |
-| `deepseek_create_message` | `POST /anthropic/v1/messages` | Anthropic Messages workflows, Claude model aliases (`claude-opus*` → `deepseek-v4-pro`, other `claude*` → `deepseek-flash`), Files API `document`/`image` blocks, `defer_loading` | Automatically attaches `anthropic-beta: files-api-2025-04-14` whenever any `image` or `document` block (including nested inside `tool_result.content`) uses `source.type: "file"`. `defer_loading: true` requires at least one non-deferred tool and cannot be combined with `deepseek_web_search`/`deepseek_read_url`. |
-| `deepseek_create_completion` | `POST /beta/completions` | Fill-In-the-Middle (FIM) code/text completion with `prompt` and optional `suffix` | `echo: true` is **mutually exclusive** with both `suffix` and `logprobs` (0–20); `max_tokens >= 0`. |
+| Tool | Endpoint | Best Used For |
+| --- | --- | --- |
+| `deepseek_create_chat_completion` | `POST /chat/completions` *(auto `/beta/chat/completions`)* | Standard OpenAI chat, JSON object mode, prefix continuation, strict function schemas, `logprobs` |
+| `deepseek_create_response` | `POST /responses` | Stateless OpenAI Responses item lists, strict `json_schema` output, `apply_patch`, client `tool_search` |
+| `deepseek_create_message` | `POST /anthropic/v1/messages` | Anthropic Messages workflows, Claude model aliases, Files API blocks, `defer_loading` |
+| `deepseek_create_completion` | `POST /beta/completions` | Fill-In-the-Middle (FIM) code/text completion with `prompt` and optional `suffix` |
+
+Per-tool specifics:
+- **`deepseek_create_chat_completion`:** Routes to `/beta/chat/completions` when any assistant message sets `prefix: true` or any function tool sets `strict: true`. `max_tokens` 1–393,216; `top_logprobs` (0–20) requires `logprobs: true`; for `response_format: { type: "json_object" }`, also instruct JSON in messages; `file` parts require exactly one of `file_id` or `file_data` (`filename` only with `file_data`).
+- **`deepseek_create_response`:** Requires `input` and/or `instructions`; `text.format.type: "json_schema"` requires both `name` and `schema`; `custom` tool only supports `name: "apply_patch"`; `tool_search` requires `execution: "client"`; cannot mix `web_search` or `tool_search` with `deepseek_web_search`/`deepseek_read_url`; `input_image` is forbidden in `assistant` messages and `image_url` vs. `file_id` are mutually exclusive.
+- **`deepseek_create_message`:** Supports Claude model aliases (`claude-opus*` → `deepseek-v4-pro`, other `claude*` → `deepseek-flash`). Automatically attaches `anthropic-beta: files-api-2025-04-14` whenever any `image` or `document` block (including nested inside `tool_result.content`) uses `source.type: "file"`. `defer_loading: true` requires at least one non-deferred tool and cannot be combined with `deepseek_web_search`/`deepseek_read_url`.
+- **`deepseek_create_completion`:** `echo: true` is **mutually exclusive** with both `suffix` and `logprobs` (0–20); `max_tokens >= 0`.
 
 ## Message Ordering & Replay Rules
 
-- **`latest_reminder` (Chat Completions & Messages):** Formatted as `"<date>,<weekday>,<location>,<platform>,<language>"` and **must appear immediately before a `user` message**.
+- **`latest_reminder` (Chat Completions & Messages):** By convention formatted as `"<date>,<weekday>,<location>,<platform>,<language>"` (not format-validated by the server). Validation requires non-empty content and placement **immediately before a `user` message**.
 - **Messages API `tool_result` ordering:** Inside a `user` message content array, **all `tool_result` blocks must appear before any `text` or `image` blocks**.
 - **Messages API `system` placement:** A mid-conversation `system` message **cannot** appear between an assistant message containing `tool_use` and its subsequent `tool_result`.
 - **Multi-turn replay:** Preserve full assistant `tool_calls` / `server_tool_calls` / `reasoning_content` (Chat Completions) or full `thinking` / `tool_use` / server tool blocks (Messages) when continuing tool or thinking conversations.
@@ -44,11 +50,14 @@ All four inference tools run **non-streaming (`stream: false`)** because MCP too
   - `tool_choice: { type: "any" }` is **rejected** when only client tools are declared.
 - If you must force a specific client tool call, disable thinking mode first.
 
-## Shared Parameter Limits & Error Retry Discipline
+## Shared Parameter Limits
 
 - `stop` / `stop_sequences`: 1–16 non-empty strings, each <= **512 UTF-8 bytes**.
 - `user_id` / `user` / `metadata.user_id`: <= **512 UTF-8 bytes**.
 - Function tool names: 1–128 chars matching `^[a-zA-Z0-9_-]+$`, unique within `tools`.
+
+## Error Retry Discipline
+
 - **Retryable failures** (back off and retry): HTTP `408`, `429`, `500`, `503`, `504`, network errors, and request timeouts.
 - **Non-retryable failures** (fix the request, key, or balance before retrying—never blindly retry):
   - `400` — invalid parameters or `Content Exists Risk` moderation block.

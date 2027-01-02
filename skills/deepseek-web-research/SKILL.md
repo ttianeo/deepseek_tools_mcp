@@ -18,17 +18,18 @@ Choose `type` explicitly based on the task:
 | --- | --- | --- | --- |
 | `text` (default) | `query` (1–10,000 Unicode chars, non-whitespace) | `count` (1–50, default 10), `ori_question`, `localization`, `need_content`, `max_summary_chars` | `image_url`, `image_base64`, `image_path`, `artifact_id`, `image_region` |
 | `text_to_image` | `query` (1–10,000 Unicode chars, non-whitespace) | `count` (1–50, default 10), `ori_question`, `localization`, `need_content`, `max_summary_chars` | `image_url`, `image_base64`, `image_path`, `artifact_id`, `image_region` |
-| `image_to_image` | **Exactly one** of `image_url`, `image_base64`, or `image_path` (`stdio`) / `artifact_id` (HTTP mode) | `query` (auxiliary text), `image_region`, `count`, `ori_question`, `localization`, `need_content`, `max_summary_chars` | Providing zero or multiple image sources; `image_path` in HTTP mode |
+| `image_to_image` | **Exactly one** of `image_url`, `image_base64`, or `image_path` (`stdio`) / `artifact_id` *(HTTP, when artifacts are enabled)* | `query` (auxiliary text), `image_region`, `count`, `ori_question`, `localization`, `need_content`, `max_summary_chars` | Providing zero or multiple image sources; `image_path` in HTTP mode |
 
 ## Query Construction & Operators
 
-`deepseek_search` forwards DeepSeek search operators verbatim:
+`deepseek_search` forwards query strings verbatim, including DeepSeek search operators:
 
 - `site:domain.com` / `-site:domain.com` — restrict to or exclude a domain.
 - `"exact phrase"` — match an exact phrase.
 - `-term` / `-"exact phrase"` — exclude terms or phrases.
 - `lang:en` / `lang:zh` — filter by language.
 - `after:YYYY-MM-DD` / `before:YYYY-MM-DD` — constrain publication date range.
+- `OR` — combine alternatives (e.g., `site:github.com OR site:huggingface.co`), as shown in DeepSeek search examples. Forwarded verbatim to upstream DeepSeek search (not explicitly listed in the tool schema description).
 
 Guidelines:
 - Pass the user's raw question in `ori_question` (1–10,000 chars) whenever you rewrite or shorten `query` with operators; this preserves intent for reranking.
@@ -42,7 +43,7 @@ Guidelines:
 
 ## Image Search Constraints & 7-Day URL Expiry
 
-- **Streamable HTTP mode:** `image_path` is disabled. Prefer `image_url` or stage large local images via `POST <mcp-url>/artifacts` and pass `artifact_id`; inline `image_base64` is practically capped by `MCP_HTTP_MAX_BODY_BYTES` (~3 MiB raw under the 4 MiB default).
+- **Streamable HTTP mode:** `image_path` is disabled. Prefer `image_url` (forwarded directly to upstream; not gated by `MCP_HTTP_ALLOW_REMOTE_FILE_URLS`) or, when HTTP artifacts are enabled, stage large local images via `POST <mcp-url>/artifacts` and pass `artifact_id`; inline `image_base64` is practically capped by `MCP_HTTP_MAX_BODY_BYTES` (~3 MiB raw under the 4 MiB default).
 - **Pure Base64 only:** `image_base64` must be standard Base64 **without** a `data:<mime>;base64,` URI prefix. Upstream decoded size max **32 MiB** (same 32 MiB limit for `image_path` / `artifact_id`, supporting JPEG, PNG, GIF, or WebP). Total JSON request body must not exceed **48 MiB**.
 - **Crop region (`image_region`):** Relative coordinates `[0, 1]` with `x_min` (default `0`), `y_min` (default `0`), `x_max` (default `1`), `y_max` (default `1`). Must satisfy `x_max > x_min` and `y_max > y_min`.
 - **7-day image link expiry:** Returned `image.url` and `image.thumbnail_url` are temporary URLs that expire after **7 days** (and may be `null`). `image.originurl` may be omitted, carry anti-hotlink expiry tokens, or be unreachable—download or save needed assets promptly rather than storing temporary URLs long-term.

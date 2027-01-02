@@ -1,28 +1,66 @@
-# 多副本水平扩容指南（Horizontal Scaling）
+# Horizontal Scaling
 
-`deepseek-tools-mcp` 的 MCP Streamable HTTP 协议处理、15 个工具与内置 Skills 本身均为无状态；跨副本唯一需要共享的状态是临时二进制产物（`artifact`）及其调用方归属哈希密钥。
+[Docs](README.md) · [简体中文](zh/scaling.md) · [← Repo README](../README.md)
 
-## 存储后端选择
+The Streamable HTTP protocol handler, all 15 MCP tools, and the bundled SEP-2640 skills in `deepseek-tools-mcp` are stateless. The only state that must be shared across replicas is ephemeral binary data (`artifact`) and the HMAC secret used to compute caller-scoped `owner_hash` values.
 
-通过 `MCP_HTTP_ARTIFACT_STORE` 切换：
+```mermaid
+flowchart LR
+    LB["Load Balancer / Ingress"] --> R1["Replica 1 (stateless HTTP + HMAC)"]
+    LB --> R2["Replica 2 (stateless HTTP + HMAC)"]
+    LB --> RN["Replica N (stateless HTTP + HMAC)"]
+    R1 --> Store["Shared ArtifactBackend (Redis / PG / Hybrid)"]
+    R2 --> Store
+    RN --> Store
+    Store -.->|"hybrid hot cache (<= 4 MiB)"| Redis["Redis 7+"]
+    Store -.->|"authoritative store (chunks + quotas)"| PG["PostgreSQL 15+"]
+```
 
-| 值 | 后端 | 适用场景 | 外部依赖 |
-| :--- | :--- | :--- | :--- |
-| `memory`（默认） | 进程内存 | 单实例 / 本地开发 | 无 |
-| `redis` | Redis（4 MiB 分块 + 原生 TTL + Lua 原子配额） | 多副本共享 10 分钟临时产物（**推荐首选**） | `ioredis` + Redis 7+ |
-| `postgres` | PostgreSQL（分块表 + 事务配额 + Advisory Lock 清理） | 已有 PG 或大文件并发高、不想占 Redis 内存 | `pg` + PostgreSQL 15+ |
-| `hybrid` | PG 权威存储 + Redis 热缓存（默认 ≤ 4 MiB） | 同时有 PG + Redis，兼顾容量与小音频低延迟 | `pg` + `ioredis` |
+## Storage Backend Matrix
 
-## 必填环境变量
+Select the backend with `MCP_HTTP_ARTIFACT_STORE`:
 
-使用非 `memory` 后端时，所有副本**必须**配置相同的 `MCP_HTTP_ARTIFACT_HMAC_SECRET`（至少 32 字节），否则启动阶段会直接失败：
+| Value | Backend | Best For | Optional Dependency |
+| --- | --- | --- | --- |
+| `memory` (default) | Process memory | Single instance / local development | None |
+| `redis` | Redis (4 MiB default chunks + native TTL + atomic Lua quotas) | Multi-replica sharing of 10-minute ephemeral artifacts (**recommended default**) | `ioredis@^6.2.0` + Redis 7+ |
+| `postgres` | PostgreSQL (chunked `BYTEA` tables + transactional quotas + advisory-lock sweep) | Existing PG deployment or high concurrency with large files without consuming Redis RAM | `pg@^8.23.1` + PostgreSQL 15+ |
+| `hybrid` | PG authoritative store + Redis hot cache (default `<= 4 MiB`) | Deployments with both PG and Redis needing capacity plus low-latency reads for small audio | `pg@^8.23.1` + `ioredis@^6.2.0` |
+
+> [!NOTE]
+> `ioredis` (`^6.2.0`) and `pg` (`^8.23.1`) are declared as `optionalDependencies` in `package.json`. Install the package(s) required by your chosen backend if your package manager skips optional dependencies (for example, `npm install ioredis` or `npm install pg`).
+
+## Shared HMAC Secret and Validation Rules
+
+When `MCP_HTTP_ARTIFACTS_ENABLED=true` and `MCP_HTTP_ARTIFACT_STORE` is not `memory`, every replica **must** share the same `MCP_HTTP_ARTIFACT_HMAC_SECRET` (at least `32` UTF-8 bytes), or startup fails immediately. Whenever either `MCP_HTTP_ARTIFACT_HMAC_SECRET` or `MCP_HTTP_ARTIFACT_HMAC_SECRET_PREVIOUS` is set, its minimum length (`>= 32` UTF-8 bytes) is validated even in `memory` mode or when artifacts are disabled:
 
 ```bash
-# 生成 32 字节随机密钥
+# Generate a 32-byte URL-safe random secret
 node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"
 ```
 
-### Redis 模式示例
+Startup validation enforces the following backend constraints (see [Configuration](configuration.md) for the complete environment variable matrix):
+
+- **Connection URL schemes**: `MCP_HTTP_REDIS_URL` must use `redis:` or `rediss:`. `MCP_HTTP_PG_URL` must use `postgres:` or `postgresql:`.
+- **Redis Cluster compatibility**: `MCP_HTTP_REDIS_KEY_PREFIX` (default `deepseek-mcp:art:`) is automatically wrapped in hash tags (`{...}`) if it does not already contain `{` and `}`, so all multi-key Lua quota and delete scripts land on a single hash slot.
+- **PostgreSQL identifiers and pool**:
+  - `MCP_HTTP_PG_SCHEMA` (default `public`): matches `/^[a-z_][a-z0-9_]*$/`, max `63` chars.
+  - `MCP_HTTP_PG_TABLE_PREFIX` (default `deepseek_mcp_`): matches `/^[a-z_][a-z0-9_]*$/i` (normalized to lowercase), max `32` chars.
+  - `MCP_HTTP_PG_POOL_MAX` (default `10`): integer in `1..200`.
+- **Chunking and background sweep**:
+  - `MCP_HTTP_ARTIFACT_CHUNK_BYTES` (default `4194304` / 4 MiB): integer in `1024..67108864` (1 KiB to 64 MiB) for `redis` and `postgres`.
+  - `MCP_HTTP_ARTIFACT_SWEEP_INTERVAL_MS` (default `30000` / 30 s): integer in `0..2147483647` (`0` disables the periodic expired-row sweep).
+- **Quotas and TTL**:
+  - `MCP_HTTP_ARTIFACT_TTL_SECONDS` (default `600` / 10 min): integer in `1..2147483`.
+  - `MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES` (default `134217728` / 128 MiB): integer `>= 1`.
+  - `MCP_HTTP_ARTIFACT_MAX_OWNER_BYTES` (default `min(maxTotalBytes, max(maxItemBytes, floor(maxTotalBytes / 2)))`): integer `>= 1`.
+  - `MCP_HTTP_ARTIFACT_MAX_ITEM_BYTES` (default `104857600` / 100 MiB): integer `>= 1`.
+- **Hybrid hot cache threshold**:
+  - `MCP_HTTP_ARTIFACT_CACHE_MAX_ITEM_BYTES` (default `4194304` / 4 MiB): integer `>= 0`. Setting `0` disables Redis caching and routes all reads and writes directly to PostgreSQL.
+
+## Configuration Examples
+
+### Redis Mode
 
 ```bash
 MCP_TRANSPORT=http
@@ -33,9 +71,13 @@ MCP_HTTP_ARTIFACT_STORE=redis
 MCP_HTTP_ARTIFACT_HMAC_SECRET="<shared-secret-min-32-bytes>"
 MCP_HTTP_REDIS_URL="redis://redis:6379/0"
 MCP_HTTP_REDIS_KEY_PREFIX="deepseek-mcp:art:"
+MCP_HTTP_ARTIFACT_TTL_SECONDS=600
+MCP_HTTP_ARTIFACT_MAX_TOTAL_BYTES=134217728
+MCP_HTTP_ARTIFACT_MAX_ITEM_BYTES=104857600
+MCP_HTTP_ARTIFACT_CHUNK_BYTES=4194304
 ```
 
-### PostgreSQL 模式示例
+### PostgreSQL Mode
 
 ```bash
 MCP_TRANSPORT=http
@@ -47,39 +89,46 @@ MCP_HTTP_ARTIFACT_HMAC_SECRET="<shared-secret-min-32-bytes>"
 MCP_HTTP_PG_URL="postgres://user:pass@postgres:5432/deepseek_mcp"
 MCP_HTTP_PG_SCHEMA=public
 MCP_HTTP_PG_TABLE_PREFIX=deepseek_mcp_
-MCP_HTTP_PG_UNLOGGED=true       # 设为 false 可启用崩溃恢复保留（LOGGED 表）
-MCP_HTTP_PG_AUTO_MIGRATE=true   # 生产关闭时请手动执行下方 SQL
+MCP_HTTP_PG_UNLOGGED=true       # Set false to retain data across PG crashes (LOGGED tables)
+MCP_HTTP_PG_AUTO_MIGRATE=true   # Set false in production and run the SQL below manually
 MCP_HTTP_PG_POOL_MAX=10
+MCP_HTTP_ARTIFACT_CHUNK_BYTES=4194304
+MCP_HTTP_ARTIFACT_SWEEP_INTERVAL_MS=30000
 ```
 
-### Hybrid 模式（PG 权威 + Redis 热缓存）
+### Hybrid Mode (PostgreSQL Authoritative + Redis Hot Cache)
 
-在 PostgreSQL 配置基础上增加：
+Add these variables on top of the PostgreSQL configuration:
 
 ```bash
 MCP_HTTP_ARTIFACT_STORE=hybrid
 MCP_HTTP_REDIS_URL="redis://redis:6379/0"
-MCP_HTTP_ARTIFACT_CACHE_MAX_ITEM_BYTES=4194304  # 4 MiB
+MCP_HTTP_ARTIFACT_CACHE_MAX_ITEM_BYTES=4194304  # 4 MiB; set 0 to disable Redis caching
 ```
 
-- 超过阈值的产物直接读写 PG，不占用 Redis 内存。
-- Redis 短暂抖动或重启时自动降级回源 PG，不阻塞主链路。
+- Artifacts larger than `MCP_HTTP_ARTIFACT_CACHE_MAX_ITEM_BYTES` bypass Redis and read/write directly against PostgreSQL.
+- Transient Redis failures or restarts log a warning and degrade cleanly back to PostgreSQL without blocking the primary request path.
 
-## 零停机密钥轮换
+## Zero-Downtime HMAC Key Rotation
 
-1. 在所有副本配置 `MCP_HTTP_ARTIFACT_HMAC_SECRET=<新密钥>` 与 `MCP_HTTP_ARTIFACT_HMAC_SECRET_PREVIOUS=<旧密钥>` 并滚动重启。
-2. 等待至少一个 `MCP_HTTP_ARTIFACT_TTL_SECONDS`（默认 600s）确保旧产物自然过期。
-3. 移除 `MCP_HTTP_ARTIFACT_HMAC_SECRET_PREVIOUS` 并滚动重启。
+1. Configure all replicas with `MCP_HTTP_ARTIFACT_HMAC_SECRET=<new-secret>` and `MCP_HTTP_ARTIFACT_HMAC_SECRET_PREVIOUS=<old-secret>` (both at least 32 UTF-8 bytes) and perform a rolling restart.
+2. Wait at least one full `MCP_HTTP_ARTIFACT_TTL_SECONDS` window (default `600` seconds) so artifacts written under the old key expire naturally.
+3. Remove `MCP_HTTP_ARTIFACT_HMAC_SECRET_PREVIOUS` and perform a rolling restart.
 
-## 探针与可观测性
+## Probes and Observability
 
-- **Liveness 探针**：`GET /health`（不依赖 Redis/PG，避免中间件抖动触发 Pod 重启）。
-- **Readiness 探针**：`GET /ready`（检查产物存储连通性；异常返回 `503 Service Unavailable`，同时产物读写接口也返回 `503` 而非 `404`）。
-- **Prometheus 指标**：`GET /metrics` 按副本抓取后通过 PromQL 聚合，新增指标：
+See [Observability](observability.md) for exact response payloads, structured log events, and the full 19-metric Prometheus catalog.
+
+- **Liveness probe**: `GET /health` (or `HEAD /health`) does not touch Redis or PostgreSQL, preventing transient backend blips from triggering pod restarts.
+- **Readiness probe**: `GET /ready` (or `HEAD /ready`) calls `artifactStore.ping()`. Failures return `503 Service Unavailable` with `Retry-After: 1`, and artifact HTTP routes (`POST/GET/DELETE <mcp-path>/artifacts`) also return `503` instead of `404`.
+- **`deepseek_tts` backend-outage nuance**: When `deepseek_tts` fails to store an artifact during a backend outage, `return_audio: "auto"`, `"always"`, and `"text_base64"` silently skip artifact storage and still return the synthesized audio response. Only `return_audio: "artifact_only"` fails with `isError: true`.
+- **Prometheus metrics**: Scrape `GET /metrics` per replica and aggregate with PromQL. Backend operation metrics:
   - `deepseek_mcp_artifact_ops_total{backend,op,outcome}`
   - `deepseek_mcp_artifact_op_duration_seconds{backend,op}`
 
-## 手动 PostgreSQL 迁移 SQL（`MCP_HTTP_PG_AUTO_MIGRATE=false`）
+## Manual PostgreSQL Migration SQL
+
+When `MCP_HTTP_PG_AUTO_MIGRATE=false`, execute the following idempotent DDL (matching `buildPostgresMigrationSql()` verbatim) before starting replicas:
 
 ```sql
 CREATE UNLOGGED TABLE IF NOT EXISTS "public"."deepseek_mcp_artifact_metadata" (
@@ -107,4 +156,8 @@ CREATE UNLOGGED TABLE IF NOT EXISTS "public"."deepseek_mcp_artifact_chunks" (
 );
 ```
 
-如需崩溃恢复保留，请去掉两处 `UNLOGGED` 关键字并设置 `MCP_HTTP_PG_UNLOGGED=false`。
+To retain artifacts across PostgreSQL crashes, remove both `UNLOGGED` keywords and set `MCP_HTTP_PG_UNLOGGED=false`.
+
+---
+
+← Previous: [Configuration](configuration.md) | Next: [Observability](observability.md) →
