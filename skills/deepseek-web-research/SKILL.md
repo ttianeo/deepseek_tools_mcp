@@ -46,7 +46,7 @@ Guidelines:
 - **Streamable HTTP mode:** `image_path` is disabled. Prefer `image_url` (forwarded directly to upstream; not gated by `MCP_HTTP_ALLOW_REMOTE_FILE_URLS`) or, when HTTP artifacts are enabled, stage large local images via `POST <mcp-url>/artifacts` and pass `artifact_id`; inline `image_base64` is practically capped by `MCP_HTTP_MAX_BODY_BYTES` (~3 MiB raw under the 4 MiB default).
 - **Pure Base64 only:** `image_base64` must be standard Base64 **without** a `data:<mime>;base64,` URI prefix. Upstream decoded size max **32 MiB** (same 32 MiB limit for `image_path` / `artifact_id`, supporting JPEG, PNG, GIF, or WebP). Total JSON request body must not exceed **48 MiB**.
 - **Crop region (`image_region`):** Relative coordinates `[0, 1]` with `x_min` (default `0`), `y_min` (default `0`), `x_max` (default `1`), `y_max` (default `1`). Must satisfy `x_max > x_min` and `y_max > y_min`.
-- **7-day image link expiry:** Returned `image.url` and `image.thumbnail_url` are temporary URLs that expire after **7 days** (and may be `null`). `image.originurl` may be omitted, carry anti-hotlink expiry tokens, or be unreachable—download or save needed assets promptly rather than storing temporary URLs long-term.
+- **7-day image link expiry & anti-hotlink blocks:** Returned `image.url` and `image.thumbnail_url` are temporary URLs that expire after **7 days** (and may be `null`). `image.originurl` may be omitted, carry anti-hotlink expiry tokens, be blocked by bot protection (returning `HTTP 400: unable to fetch image from 'image.url'`), or be unreachable—fall back to `image_base64`, `artifact_id` (HTTP), or `image_path` (`stdio`), and download needed assets promptly rather than storing temporary URLs long-term.
 
 ## URL Rules & Operational Limits
 

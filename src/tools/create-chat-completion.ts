@@ -249,7 +249,7 @@ export const createChatCompletionInputSchema = z
       .max(MAX_CHAT_MAX_TOKENS)
       .nullable()
       .optional()
-      .describe('Maximum completion tokens to generate (1 to 393,216).'),
+      .describe('Maximum completion tokens to generate (1 to 393,216). When thinking mode or web tools are enabled, budget enough tokens (e.g. >= 1,024) because reasoning tokens count against max_tokens and tight caps can return finish_reason: "length" with empty content.'),
     response_format: z
       .object({
         type: z.enum(['text', 'json_object']).describe('Output format: "text" (default) or "json_object" (remember to also instruct JSON output in messages).'),
@@ -284,7 +284,7 @@ export const createChatCompletionInputSchema = z
     tool_choice: toolChoiceSchema
       .nullable()
       .optional()
-      .describe('Tool calling behavior: "none", "auto", "required", or named function object. In thinking mode, named functions return 400 and "required" is only allowed when web tools are declared.'),
+      .describe('Tool calling behavior: "none", "auto", "required", or named function object. Forced choices ("required" or named functions) are rejected in thinking mode and whenever deepseek_web_search or deepseek_read_url is declared (use "auto" or "none").'),
     safety_check: z
       .object({
         level: z.enum(['low', 'high']).describe('Content moderation level: "low" (default) or "high" (stricter).'),
@@ -357,19 +357,32 @@ export const createChatCompletionInputSchema = z
       input.thinking,
       input.reasoning_effort,
     );
-    if (thinkingActive && input.tool_choice !== undefined && input.tool_choice !== null) {
-      if (typeof input.tool_choice === 'object') {
+    if (input.tool_choice !== undefined && input.tool_choice !== null) {
+      const isForcedToolChoice =
+        typeof input.tool_choice === 'object' || input.tool_choice === 'required';
+      if (isForcedToolChoice && hasWebTool) {
         ctx.addIssue({
           code: 'custom',
           path: ['tool_choice'],
-          message: 'Named function tool_choice is not supported in thinking mode. Disable thinking first.',
+          message:
+            'Forced tool_choice ("required" or named function) is not supported with deepseek_web_search or deepseek_read_url. Use tool_choice: "auto" or "none" instead.',
         });
-      } else if (input.tool_choice === 'required' && !hasWebTool) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['tool_choice'],
-          message: 'tool_choice "required" is not supported in thinking mode without web tools. Disable thinking first.',
-        });
+      } else if (thinkingActive) {
+        if (typeof input.tool_choice === 'object') {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['tool_choice'],
+            message:
+              'Named function tool_choice is not supported in thinking mode. Disable thinking (reasoning_effort: "none") or use tool_choice: "auto".',
+          });
+        } else if (input.tool_choice === 'required') {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['tool_choice'],
+            message:
+              'tool_choice "required" is not supported in thinking mode. Disable thinking (reasoning_effort: "none") or use tool_choice: "auto".',
+          });
+        }
       }
     }
 

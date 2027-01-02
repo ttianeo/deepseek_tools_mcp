@@ -854,7 +854,7 @@ describe('DeepSeek MCP tools', () => {
 
     const { client } = await setupConnectedClient(fetchMock);
 
-    // Standard /chat/completions call with web tool and required tool_choice (allowed with web tools)
+    // Standard /chat/completions call with web tool and auto tool_choice
     const standardRes = await client.callTool({
       name: 'deepseek_create_chat_completion',
       arguments: {
@@ -871,7 +871,7 @@ describe('DeepSeek MCP tools', () => {
           },
         ],
         tools: [{ type: 'deepseek_web_search' }],
-        tool_choice: 'required',
+        tool_choice: 'auto',
         title: { enabled: true },
         safety_check: { level: 'high' },
       },
@@ -882,7 +882,7 @@ describe('DeepSeek MCP tools', () => {
     expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toMatchObject({
       model: 'deepseek-flash',
       stream: false,
-      tool_choice: 'required',
+      tool_choice: 'auto',
     });
 
     // Beta prefix continuation routes to /beta/chat/completions
@@ -950,6 +950,36 @@ describe('DeepSeek MCP tools', () => {
       },
     });
     expect(badRequired.isError).toBe(true);
+
+    // Invalid: forced tool_choice with deepseek_web_search even when thinking is disabled
+    const badWebRequired = await client.callTool({
+      name: 'deepseek_create_chat_completion',
+      arguments: {
+        model: 'deepseek-flash',
+        reasoning_effort: 'none',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'deepseek_web_search' }],
+        tool_choice: 'required',
+      },
+    });
+    expect(badWebRequired.isError).toBe(true);
+    expect((badWebRequired.content as Array<{ text: string }>)[0]?.text).toContain('deepseek_web_search');
+
+    // Invalid: forced named function tool_choice with deepseek_read_url even when thinking is disabled
+    const badWebNamed = await client.callTool({
+      name: 'deepseek_create_chat_completion',
+      arguments: {
+        model: 'deepseek-flash',
+        reasoning_effort: 'none',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [
+          { type: 'function', function: { name: 'get_time' } },
+          { type: 'deepseek_read_url' },
+        ],
+        tool_choice: { type: 'function', function: { name: 'get_time' } },
+      },
+    });
+    expect(badWebNamed.isError).toBe(true);
 
     // Invalid: prefix: true combined with tools
     const badPrefixWithTools = await client.callTool({
@@ -1070,6 +1100,36 @@ describe('DeepSeek MCP tools', () => {
       },
     });
     expect(badTools.isError).toBe(true);
+
+    // Invalid: forced tool_choice with deepseek_web_search in Responses API
+    const badRespWebRequired = await client.callTool({
+      name: 'deepseek_create_response',
+      arguments: {
+        model: 'deepseek-flash',
+        reasoning: { effort: 'none' },
+        input: 'hi',
+        tools: [{ type: 'deepseek_web_search' }],
+        tool_choice: 'required',
+      },
+    });
+    expect(badRespWebRequired.isError).toBe(true);
+    expect((badRespWebRequired.content as Array<{ text: string }>)[0]?.text).toContain('deepseek_web_search');
+
+    // Invalid: forced named function tool_choice with deepseek_read_url in Responses API
+    const badRespWebNamed = await client.callTool({
+      name: 'deepseek_create_response',
+      arguments: {
+        model: 'deepseek-flash',
+        reasoning: { effort: 'none' },
+        input: 'hi',
+        tools: [
+          { type: 'function', name: 'get_time', parameters: { type: 'object' } },
+          { type: 'deepseek_read_url' },
+        ],
+        tool_choice: { type: 'function', name: 'get_time' },
+      },
+    });
+    expect(badRespWebNamed.isError).toBe(true);
 
     // Invalid: image in assistant message
     const assistantImg = await client.callTool({
@@ -1731,8 +1791,23 @@ describe('DeepSeek MCP tools', () => {
 
     const { client } = await setupConnectedClient(fetchMock);
 
-    // 1. type: "custom" client tool combined with deepseek_web_search is allowed
+    // 1. type: "custom" client tool combined with deepseek_web_search is allowed with tool_choice: auto
     const customPlusWeb = await client.callTool({
+      name: 'deepseek_create_message',
+      arguments: {
+        model: 'deepseek-flash',
+        messages: [{ role: 'user', content: 'Search and format' }],
+        tools: [
+          { type: 'custom', name: 'format_result', input_schema: { type: 'object' } },
+          { type: 'deepseek_web_search', name: 'deepseek_web_search' },
+        ],
+        tool_choice: { type: 'auto' },
+      },
+    });
+    expect(customPlusWeb.isError).toBeFalsy();
+
+    // 1b. Forced tool_choice: any with deepseek_web_search is rejected
+    const customPlusWebAny = await client.callTool({
       name: 'deepseek_create_message',
       arguments: {
         model: 'deepseek-flash',
@@ -1744,7 +1819,25 @@ describe('DeepSeek MCP tools', () => {
         tool_choice: { type: 'any' },
       },
     });
-    expect(customPlusWeb.isError).toBeFalsy();
+    expect(customPlusWebAny.isError).toBe(true);
+    expect((customPlusWebAny.content as Array<{ text: string }>)[0]?.text).toContain('deepseek_web_search');
+
+    // 1c. Forced tool_choice: tool with deepseek_read_url is rejected even when thinking is disabled
+    const customPlusReadUrlTool = await client.callTool({
+      name: 'deepseek_create_message',
+      arguments: {
+        model: 'deepseek-flash',
+        output_config: { effort: 'none' },
+        messages: [{ role: 'user', content: 'Read and format' }],
+        tools: [
+          { type: 'custom', name: 'format_result', input_schema: { type: 'object' } },
+          { type: 'deepseek_read_url', name: 'deepseek_read_url' },
+        ],
+        tool_choice: { type: 'tool', name: 'format_result' },
+      },
+    });
+    expect(customPlusReadUrlTool.isError).toBe(true);
+    expect((customPlusReadUrlTool.content as Array<{ text: string }>)[0]?.text).toContain('deepseek_read_url');
 
     // 2. type: "custom" alone with tool_choice: { type: "any" } in thinking mode is rejected as client-only
     const customOnlyThinking = await client.callTool({

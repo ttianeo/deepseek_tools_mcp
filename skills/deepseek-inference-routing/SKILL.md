@@ -30,7 +30,7 @@ Per-tool specifics:
 - **`deepseek_create_chat_completion`:** Routes to `/beta/chat/completions` when any assistant message sets `prefix: true` or any function tool sets `strict: true`. `max_tokens` 1–393,216; `top_logprobs` (0–20) requires `logprobs: true`; for `response_format: { type: "json_object" }`, also instruct JSON in messages; `file` parts require exactly one of `file_id` or `file_data` (`filename` only with `file_data`).
 - **`deepseek_create_response`:** Requires `input` and/or `instructions`; `text.format.type: "json_schema"` requires both `name` and `schema`; `custom` tool only supports `name: "apply_patch"`; `tool_search` requires `execution: "client"`; cannot mix `web_search` or `tool_search` with `deepseek_web_search`/`deepseek_read_url`; `input_image` is forbidden in `assistant` messages and `image_url` vs. `file_id` are mutually exclusive.
 - **`deepseek_create_message`:** Supports Claude model aliases (`claude-opus*` → `deepseek-v4-pro`, other `claude*` → `deepseek-flash`). Automatically attaches `anthropic-beta: files-api-2025-04-14` whenever any `image` or `document` block (including nested inside `tool_result.content`) uses `source.type: "file"`. `defer_loading: true` requires at least one non-deferred tool and cannot be combined with `deepseek_web_search`/`deepseek_read_url`.
-- **`deepseek_create_completion`:** `echo: true` is **mutually exclusive** with both `suffix` and `logprobs` (0–20); `max_tokens >= 0`.
+- **`deepseek_create_completion`:** `echo: true` is **mutually exclusive** with both `suffix` and `logprobs` (0–20); `max_tokens >= 0`. Upstream caveat: requesting `logprobs` on `/beta/completions` for some models (e.g., `deepseek-flash`) may return placeholder `0`/`-9999` values or degraded completion text.
 
 ## Message Ordering & Replay Rules
 
@@ -42,13 +42,17 @@ Per-tool specifics:
 ## Thinking Mode & `tool_choice` Constraints
 
 - For thinking-capable models, thinking mode is **enabled by default** unless disabled via `thinking: { type: "disabled" }`, `reasoning_effort: "none"` (Chat), `reasoning: { effort: "none" }` (Responses), or `output_config: { effort: "none" }` (Messages). Non-thinking models (such as `deepseek-chat`) do not enter thinking mode unless explicitly requested. Explicit `thinking.type` overrides effort. `temperature` is ignored (fixed at `1.0`) in thinking mode.
+- **DeepSeek web tools (`deepseek_web_search`, `deepseek_read_url`):** Forced `tool_choice` (`"required"`, `"any"`, or named function/tool) is **rejected across all three APIs** (`Chat Completions`, `Responses`, `Messages`) in **both** thinking and non-thinking modes—always use `"auto"` or `"none"`.
 - **Chat Completions in thinking mode:**
   - Named function `tool_choice` (`{ type: "function", function: { name } }`) is **rejected**.
-  - `tool_choice: "required"` is **rejected** unless `deepseek_web_search` or `deepseek_read_url` is declared in `tools`.
+  - `tool_choice: "required"` is **rejected**.
+- **Responses API:**
+  - Forced `tool_choice` (`"required"` or `{ type: "function", name }`) is **rejected** when `deepseek_web_search` or `deepseek_read_url` is declared.
 - **Messages API in thinking mode (`enabled` or `adaptive`):**
   - `tool_choice: { type: "tool", name }` is **rejected** (and `name` can never be `deepseek_web_search` or `deepseek_read_url`).
-  - `tool_choice: { type: "any" }` is **rejected** when only client tools are declared.
-- If you must force a specific client tool call, disable thinking mode first.
+  - `tool_choice: { type: "any" }` is **rejected** when only client tools are declared (or when `deepseek_web_search`/`deepseek_read_url` is declared).
+- **Token budget with thinking / web tools:** Reasoning tokens count against `max_tokens` / `max_output_tokens`. Budget enough tokens (e.g., >= `1,024`) when thinking mode or web tools are enabled so responses do not stop with `finish_reason: "length"` and empty visible `content`.
+- If you must force a specific client tool call, disable thinking mode first and avoid pairing forced `tool_choice` with `deepseek_web_search`/`deepseek_read_url`.
 
 ## Shared Parameter Limits
 

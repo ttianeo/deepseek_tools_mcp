@@ -54,6 +54,14 @@ Common validation errors emitted at startup:
 
 By design, `/health` is a liveness probe and never checks Redis or PostgreSQL, while `/ready` runs `artifactStore.ping()` (2-second timeout). Flapping indicates backend latency spikes, connection pool exhaustion (`MCP_HTTP_PG_POOL_MAX`), network blips, or Redis/PG restarts. Inspect `server.readiness.failed` warnings and `deepseek_mcp_artifact_op_duration_seconds` in [Observability](observability.md).
 
+## Why do forced `tool_choice` calls fail with web tools, or return empty `content`?
+
+DeepSeek rejects forced `tool_choice` (`"required"`, `"any"`, or named function/tool) whenever `deepseek_web_search` or `deepseek_read_url` is declared—in **both** thinking and non-thinking modes. Always use `tool_choice: "auto"` or `"none"` with DeepSeek web tools. When thinking mode or web tools are enabled, budget enough `max_tokens` / `max_output_tokens` (e.g., `>= 1,024`) because reasoning tokens share that cap and tight limits can stop with `finish_reason: "length"` and empty visible `content`.
+
+## Why does `image_to_image` fail with `unable to fetch image from 'image.url'`, or `file_url` fail with `ECONNRESET` / `404`?
+
+Third-party image hosts frequently block automated fetches via anti-hotlink or bot protection, and external file URLs can occasionally drop connections (`ECONNRESET`) or return `404`. Retry once for transient network errors; otherwise fall back to `image_base64` / `file_base64`, `artifact_id` (HTTP), or `image_path` / `file_path` (`stdio`).
+
 ## HTTP tool calls reject `file_path`, `image_path`, `output_path`, or `overwrite`.
 
 In Streamable HTTP mode, `deepseek_create_file`, `deepseek_ocr`, `deepseek_asr`, `deepseek_search`, and `deepseek_tts` wrap their input schemas with `z.strictObject` and intentionally omit local filesystem parameters (as well as `file_url` when `MCP_HTTP_ALLOW_REMOTE_FILE_URLS=false`, and `artifact_id` / `return_audio: "artifact_only"` when `MCP_HTTP_ARTIFACTS_ENABLED=false`). Upload files via `POST <mcp-path>/artifacts` (and pass `artifact_id`), pass a public `file_url`, or use pure Base64 (`*_base64`). See [Binary Transfers and Artifacts](binary-and-artifacts.md).

@@ -249,8 +249,8 @@ export function registerAsrTool(
     : 'a local file_path or pure Base64 file_base64 (with filename)';
 
   const description = allowLocalFiles
-    ? `Transcribe an audio file into text using the DeepSeek ASR API. Accepts ${localSourcesNote}. Supported formats: 16-bit PCM WAV (8/16/22.05/24/32/44.1/48 kHz) or Ogg Opus, mono or stereo (left channel recognized for stereo). Limits: 8 MiB, 120 seconds, 50 concurrent requests per account. Language is detected automatically.`
-    : `Transcribe an audio file into text using the DeepSeek ASR API. Local file_path is disabled in HTTP mode; provide ${remoteTransferNote}. Supported formats: 16-bit PCM WAV (8/16/22.05/24/32/44.1/48 kHz) or Ogg Opus, mono or stereo (left channel recognized for stereo). Upstream limits: 8 MiB, 120 seconds, 50 concurrent requests per account. Language is detected automatically.`;
+    ? `Transcribe an audio file into text using the DeepSeek ASR API. Accepts ${localSourcesNote}. Supported formats: 16-bit PCM WAV (8/16/22.05/24/32/44.1/48 kHz) or Ogg Opus, mono or stereo (left channel recognized for stereo). Limits: 8 MiB, 120 seconds, 50 concurrent requests per account. Language is detected automatically. If file_url fails due to transient network errors (e.g. ECONNRESET) or host restrictions/404, retry once or fall back to file_path or file_base64.`
+    : `Transcribe an audio file into text using the DeepSeek ASR API. Local file_path is disabled in HTTP mode; provide ${remoteTransferNote}. Supported formats: 16-bit PCM WAV (8/16/22.05/24/32/44.1/48 kHz) or Ogg Opus, mono or stereo (left channel recognized for stereo). Upstream limits: 8 MiB, 120 seconds, 50 concurrent requests per account. Language is detected automatically. If file_url fails due to transient network errors (e.g. ECONNRESET) or host restrictions/404, retry once or fall back to ${allowArtifacts ? 'artifact_id or file_base64' : 'file_base64'}.`;
 
   server.registerTool(
     'deepseek_asr',

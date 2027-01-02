@@ -69,7 +69,7 @@ export const searchInputSchema = z
       .string()
       .max(8_192)
       .optional()
-      .describe('Query image HTTP/HTTPS URL (no credentials, max 8,192 chars). Allowed only when type is "image_to_image". Prefer originurl or direct image URLs over temporary search-image.deepseeksvc.com proxy URLs returned by text_to_image (which may fail with unsupported image format).'),
+      .describe('Query image HTTP/HTTPS URL (no credentials, max 8,192 chars). Allowed only when type is "image_to_image". Prefer originurl or direct image URLs over temporary search-image.deepseeksvc.com proxy URLs returned by text_to_image (which may fail with unsupported image format). Third-party hosts may also block upstream fetches with anti-hotlink/bot protection (HTTP 400 "unable to fetch image from \'image.url\'"); fall back to image_base64 or image_path if that happens.'),
     image_base64: z
       .string()
       .optional()
@@ -186,7 +186,9 @@ export function buildSearchRemoteInputSchema(options: SearchRemoteSchemaOptions 
       .string()
       .max(8_192)
       .optional()
-      .describe('Query image HTTP/HTTPS URL (no credentials, max 8,192 chars). Allowed only when type is "image_to_image". Preferred for large images; prefer originurl over temporary search-image.deepseeksvc.com proxy URLs from text_to_image (which may fail with unsupported image format).'),
+      .describe(
+        `Query image HTTP/HTTPS URL (no credentials, max 8,192 chars). Allowed only when type is "image_to_image". Preferred for large images; prefer originurl over temporary search-image.deepseeksvc.com proxy URLs from text_to_image (which may fail with unsupported image format). Third-party hosts may also block upstream fetches with anti-hotlink/bot protection (HTTP 400 "unable to fetch image from 'image.url'"); fall back to ${allowArtifacts ? 'image_base64 or artifact_id' : 'image_base64'} if that happens.`,
+      ),
     image_base64: z
       .string()
       .optional()
@@ -495,8 +497,8 @@ export function registerSearchTool(
       });
 
   const description = allowLocalFiles
-    ? 'Search the web or find images using DeepSeek Search API. Supports "text" (web pages), "text_to_image" (search images by text), and "image_to_image" (search by image URL, Base64, or local file path, with optional crop region). Use max_summary_chars to keep responses compact when needed. Note: temporary image URLs and thumbnail URLs in image search responses expire after 7 days and may fail if passed directly back into image_to_image (prefer originurl, image_base64, or image_path); originurl may be omitted, signed with short expiry, or unreachable.'
-    : `Search the web or find images using DeepSeek Search API. Supports "text" (web pages), "text_to_image" (search images by text), and "image_to_image" (search by image_url, ${allowArtifacts ? `artifact_id staged via POST ${artifactBasePath}, ` : ''}or image_base64 with inline practical cap ${formatApproxInlineBudget(maxBodyBytes)}; local image_path is disabled in HTTP mode). Use max_summary_chars to keep responses compact when needed. Note: temporary image URLs and thumbnail URLs in image search responses expire after 7 days and may fail if passed directly back into image_to_image (prefer originurl, image_base64${allowArtifacts ? ', or artifact_id' : ''}); originurl may be omitted, signed with short expiry, or unreachable.`;
+    ? 'Search the web or find images using DeepSeek Search API. Supports "text" (web pages), "text_to_image" (search images by text), and "image_to_image" (search by image URL, Base64, or local file path, with optional crop region). Use max_summary_chars to keep responses compact when needed. Note: temporary image URLs and thumbnail URLs in image search responses expire after 7 days and may fail if passed directly back into image_to_image (prefer originurl, image_base64, or image_path); originurl may be omitted, signed with short expiry, blocked by anti-hotlink/bot protection, or unreachable—fall back to image_base64 or image_path if fetching image_url fails.'
+    : `Search the web or find images using DeepSeek Search API. Supports "text" (web pages), "text_to_image" (search images by text), and "image_to_image" (search by image_url, ${allowArtifacts ? `artifact_id staged via POST ${artifactBasePath}, ` : ''}or image_base64 with inline practical cap ${formatApproxInlineBudget(maxBodyBytes)}; local image_path is disabled in HTTP mode). Use max_summary_chars to keep responses compact when needed. Note: temporary image URLs and thumbnail URLs in image search responses expire after 7 days and may fail if passed directly back into image_to_image (prefer originurl, image_base64${allowArtifacts ? ', or artifact_id' : ''}); originurl may be omitted, signed with short expiry, blocked by anti-hotlink/bot protection, or unreachable—fall back to image_base64${allowArtifacts ? ' or artifact_id' : ''} if fetching image_url fails.`;
 
   server.registerTool(
     'deepseek_search',

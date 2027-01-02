@@ -35,7 +35,7 @@ export const createCompletionInputSchema = z
       .max(MAX_TOP_LOGPROBS)
       .nullable()
       .optional()
-      .describe('Include log probabilities of the most likely tokens (0-20). Cannot be used with echo: true.'),
+      .describe('Include log probabilities of the most likely tokens (0-20). Cannot be used with echo: true. Note: upstream /beta/completions on some models (e.g. deepseek-flash) may return placeholder 0/-9999 logprobs or degraded text when logprobs is requested.'),
     max_tokens: z
       .number()
       .int()

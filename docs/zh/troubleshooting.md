@@ -54,6 +54,14 @@ MCP 工具调用属于单次请求/响应模式，因此推理类工具固定使
 
 `/health` 为存活探针，按设计不检查 Redis 或 PostgreSQL；而 `/ready` 会执行 `artifactStore.ping()`（2 秒超时）。状态抖动通常意味着后端延迟尖峰、连接池耗尽（`MCP_HTTP_PG_POOL_MAX`）、网络波动或 Redis/PG 重启。请查看 `server.readiness.failed` 告警日志及[可观测性](observability.md)中的 `deepseek_mcp_artifact_op_duration_seconds` 指标。
 
+## 为什么搭配联网工具时强制 `tool_choice` 会报错，或返回的 `content` 为空？
+
+只要声明了 `deepseek_web_search` 或 `deepseek_read_url`，DeepSeek 在**思考与非思考模式下**都会拒绝强制 `tool_choice`（`"required"`、`"any"` 或指定具体函数/工具）；请始终使用 `tool_choice: "auto"` 或 `"none"`。开启思考模式或联网工具时，由于思考 token 计入输出上限，请预留充足的 `max_tokens` / `max_output_tokens`（如 `>= 1,024`），避免因 `finish_reason: "length"` 导致可见 `content` 为空。
+
+## 为什么以图搜图报错 `unable to fetch image from 'image.url'`，或 `file_url` 报错 `ECONNRESET` / `404`？
+
+第三方图床常有防盗链或反爬拦截，外部文件链接也可能出现连接重置（`ECONNRESET`）或 `404`。瞬态网络错误可重试一次；若仍失败，请回退到 `image_base64` / `file_base64`、`artifact_id`（HTTP）或 `image_path` / `file_path`（`stdio`）。
+
 ## HTTP 模式下工具调用拒绝了 `file_path`、`image_path`、`output_path` 或 `overwrite`？
 
 Streamable HTTP 模式下，`deepseek_create_file`、`deepseek_ocr`、`deepseek_asr`、`deepseek_search` 与 `deepseek_tts` 使用 `z.strictObject` 包裹输入 Schema，有意禁用了本地路径参数（当 `MCP_HTTP_ALLOW_REMOTE_FILE_URLS=false` 时也会禁用 `file_url`；当 `MCP_HTTP_ARTIFACTS_ENABLED=false` 时会禁用 `artifact_id` 与 `return_audio: "artifact_only"`）。请改用 `POST <mcp-path>/artifacts` 预上传（传 `artifact_id`）、公网 `file_url` 或纯 Base64（`*_base64`）。详见[大文件传输与临时产物](binary-and-artifacts.md)。

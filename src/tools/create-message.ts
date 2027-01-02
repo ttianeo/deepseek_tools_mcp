@@ -58,7 +58,7 @@ const anthropicToolSchema = z.looseObject({
   name: z.string().min(1).optional().describe('Tool name (unique across tools).'),
   description: z.string().optional().describe('Tool description.'),
   input_schema: z.record(z.string(), z.unknown()).optional().describe('JSON Schema for client tool inputs.'),
-  defer_loading: z.boolean().optional().describe('When true, keeps the tool definition out of the prompt until loaded via tool_reference or tool_addition.'),
+  defer_loading: z.boolean().optional().describe('When true, keeps the tool definition out of the prompt until loaded via tool_reference or tool_addition. At least one tool in tools must omit defer_loading (or set it to false); cannot be combined with deepseek_web_search or deepseek_read_url.'),
 });
 
 const anthropicToolChoiceSchema = z.looseObject({
@@ -118,7 +118,7 @@ export const createMessageInputSchema = z
       .min(1)
       .nullable()
       .optional()
-      .describe('Maximum output tokens including thinking tokens. Optional in DeepSeek HTTP API.'),
+      .describe('Maximum output tokens including thinking tokens. Optional in DeepSeek HTTP API. When thinking mode or web tools are enabled, budget enough tokens (e.g. >= 1,024) to avoid finish_reason: "max_tokens" with truncated visible output.'),
     thinking: z
       .object({
         type: z.enum(['enabled', 'disabled', 'adaptive']).describe('"enabled" or "adaptive" enable thinking; "disabled" disables it.'),
@@ -165,7 +165,7 @@ export const createMessageInputSchema = z
     tool_choice: anthropicToolChoiceSchema
       .nullable()
       .optional()
-      .describe('Tool calling behavior: none, auto, any, or tool (with name). In thinking mode, tool returns 400 and any requires a server tool.'),
+      .describe('Tool calling behavior: none, auto, any, or tool (with name). Forced choices ("any" or "tool") are rejected whenever deepseek_web_search or deepseek_read_url is declared (use "auto" or "none"). In thinking mode, "tool" is rejected and "any" requires a non-DeepSeek server tool.'),
     metadata: z
       .looseObject({
         user_id: z
@@ -312,24 +312,37 @@ export const createMessageInputSchema = z
             message: `tool_choice cannot name "${input.tool_choice.name}".`,
           });
         }
-        if (thinkingActive) {
+        if (hasDeepSeekWebTool) {
           ctx.addIssue({
             code: 'custom',
             path: ['tool_choice'],
-            message: 'tool_choice type "tool" is not supported in thinking mode. Disable thinking first.',
+            message:
+              'Forced tool_choice ("any" or "tool") is not supported with deepseek_web_search or deepseek_read_url. Use tool_choice: { type: "auto" } or { type: "none" } instead.',
+          });
+        } else if (thinkingActive) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['tool_choice'],
+            message:
+              'tool_choice type "tool" is not supported in thinking mode. Disable thinking (output_config.effort: "none") or use tool_choice: { type: "auto" }.',
           });
         }
-      } else if (
-        input.tool_choice.type === 'any' &&
-        thinkingActive &&
-        !hasDeepSeekWebTool &&
-        !hasOtherServerTool
-      ) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['tool_choice'],
-          message: 'tool_choice type "any" is not supported in thinking mode when only client tools are declared. Disable thinking first.',
-        });
+      } else if (input.tool_choice.type === 'any') {
+        if (hasDeepSeekWebTool) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['tool_choice'],
+            message:
+              'Forced tool_choice ("any" or "tool") is not supported with deepseek_web_search or deepseek_read_url. Use tool_choice: { type: "auto" } or { type: "none" } instead.',
+          });
+        } else if (thinkingActive && !hasOtherServerTool) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['tool_choice'],
+            message:
+              'tool_choice type "any" is not supported in thinking mode when only client tools are declared. Disable thinking (output_config.effort: "none") or use tool_choice: { type: "auto" }.',
+          });
+        }
       }
     }
   });

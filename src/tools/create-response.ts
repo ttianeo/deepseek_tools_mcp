@@ -127,7 +127,7 @@ export const createResponseInputSchema = z
       .min(1)
       .nullable()
       .optional()
-      .describe('Maximum output tokens (including visible output and reasoning tokens).'),
+      .describe('Maximum output tokens (including visible output and reasoning tokens). When reasoning or web tools are enabled, budget enough tokens (e.g. >= 1,024) to avoid incomplete responses with empty output text.'),
     temperature: z
       .number()
       .min(0)
@@ -157,7 +157,7 @@ export const createResponseInputSchema = z
     tool_choice: responseToolChoiceSchema
       .nullable()
       .optional()
-      .describe('Tool calling behavior: "none", "auto", "required", or { type: "function", name }.'),
+      .describe('Tool calling behavior: "none", "auto", "required", or { type: "function", name }. Forced choices ("required" or named function) are rejected when deepseek_web_search or deepseek_read_url is declared (use "auto" or "none").'),
     top_logprobs: z
       .number()
       .int()
@@ -196,11 +196,11 @@ export const createResponseInputSchema = z
       });
     }
 
+    let hasDeepSeekWebTools = false;
     if (input.tools) {
       const seenNames = new Set<string>();
       let hasWebSearch = false;
       let hasToolSearch = false;
-      let hasDeepSeekWebTools = false;
 
       for (let i = 0; i < input.tools.length; i += 1) {
         const tool = input.tools[i]!;
@@ -268,6 +268,20 @@ export const createResponseInputSchema = z
           message: 'tool_search cannot be declared together with deepseek_web_search or deepseek_read_url.',
         });
       }
+    }
+
+    if (
+      hasDeepSeekWebTools &&
+      input.tool_choice !== undefined &&
+      input.tool_choice !== null &&
+      (input.tool_choice === 'required' || typeof input.tool_choice === 'object')
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['tool_choice'],
+        message:
+          'Forced tool_choice ("required" or named function) is not supported with deepseek_web_search or deepseek_read_url. Use tool_choice: "auto" or "none" instead.',
+      });
     }
   });
 

@@ -62,7 +62,8 @@
   - `image_url.url` 必须为合法 HTTP/HTTPS URL（`<= 8,192` 字符，禁止凭据）或 base64 data URL。
   - 指定 `top_logprobs` 时 `logprobs` 必须为 `true`。
   - 拒绝重复的函数工具名称。
-  - 思考模式下拒绝指定具体函数 `tool_choice`，且在未声明联网工具（`deepseek_web_search` / `deepseek_read_url`）时拒绝 `tool_choice: "required"`。
+  - 思考模式下拒绝指定具体函数 `tool_choice` 与 `tool_choice: "required"`；且只要声明了 `deepseek_web_search` 或 `deepseek_read_url`，即使关闭思考模式也拒绝强制 `tool_choice`（请改用 `"auto"` 或 `"none"`）。
+  - 开启思考模式或联网工具时请预留充足的 `max_tokens`（如 `>= 1,024`），避免思考 token 耗尽配额导致 `finish_reason: "length"` 且可见 `content` 为空。
 
 ### `deepseek_create_response`
 
@@ -87,6 +88,7 @@
   - 禁止 `assistant` 消息携带 `input_image`。
   - 强制 `input_image` 中 `image_url` 与 `file_id` 互斥，并要求 `input_file` 提供字符串 `file_id`。
   - 禁止将 `web_search` 或 `tool_search` 与 `deepseek_web_search` 或 `deepseek_read_url` 混用。
+  - 声明了 `deepseek_web_search` 或 `deepseek_read_url` 时拒绝强制 `tool_choice`（`"required"` 或 `{ type: "function", name }`，请改用 `"auto"` 或 `"none"`）。
   - 校验函数名格式（`^[a-zA-Z0-9_-]+$`，`1–128` 字符）与唯一性、`custom` 工具名称 `"apply_patch"`、`tool_search` 的 `execution: "client"` 以及 `json_schema` 必填字段（`name` + `schema`）。
 
 ### `deepseek_create_message`
@@ -115,7 +117,7 @@
   - `latest_reminder` 必须紧邻在 `user` 消息之前（其 `"<date>,<weekday>,<location>,<platform>,<language>"` 格式仅作约定）。
   - `source.type: "file"` 校验 `file_id` 并自动附加 `anthropic-beta: files-api-2025-04-14`（包括 `tool_result.content` 内嵌套的块）；`source.type: "url"` 校验 `source.url`（`<= 8,192` 字符、HTTP/HTTPS、禁止凭据）。
   - 拒绝重复工具名；禁止将 `deepseek_web_search`/`deepseek_read_url` 与其他服务端工具或 `defer_loading: true` 混用；若存在 `defer_loading: true` 的工具，至少须有一个工具未设置该标记。
-  - 思考模式下（`deepseek-reasoner*`、`deepseek-v4*`、`deepseek-flash*` 默认开启，`deepseek-chat` 默认关闭），拒绝 `tool_choice.type: "tool"`，且仅声明客户端工具时拒绝 `"any"`。`tool_choice.name` 不可指定为 `deepseek_web_search` 或 `deepseek_read_url`。
+  - 思考模式下（`deepseek-reasoner*`、`deepseek-v4*`、`deepseek-flash*` 默认开启，`deepseek-chat` 默认关闭），拒绝 `tool_choice.type: "tool"`，且仅声明客户端工具时拒绝 `"any"`。只要声明了 `deepseek_web_search` 或 `deepseek_read_url`，即使关闭思考模式也拒绝强制 `tool_choice`（`"any"` 或 `"tool"`）。`tool_choice.name` 不可指定为 `deepseek_web_search` 或 `deepseek_read_url`。
 
 ### `deepseek_create_completion`
 
@@ -125,6 +127,7 @@
 - **必填：** `model`、`prompt`。
 - **主要参数：** `suffix`、`echo`、`logprobs`（`0–20`）、`max_tokens`（`>= 0`）、`stop`（字符串或 `1–16` 个非空字符串组成的数组，每项 `<= 512` UTF-8 字节）、`temperature`（`[0, 2]`，默认 `1`）、`top_p`（`(0, 1]`，默认 `1`）。
 - **前置校验：** 禁止 `echo: true` 与 `suffix` 或 `logprobs` 同时使用；校验 `stop` 序列数量与 UTF-8 字节上限。
+- **上游注意事项：** 部分模型（如 `deepseek-flash`）在 `/beta/completions` 请求 `logprobs` 时可能返回 `0`/`-9999` 占位值或异常补全文本。
 
 ## 模型与余额工具
 
@@ -238,7 +241,7 @@
 - 使用 `image_to_image` 时，必须在已启用的输入源中**且仅提供一项**（`stdio` 模式：`image_url`、`image_base64` 或 `image_path`；HTTP 模式：`image_url`、`image_base64` 或启用时的 `artifact_id`）。
 - 单张图片上限 `32 MiB`；序列化后请求体上限 `48 MiB`。
 - Schema 声明的搜索运算符原样支持：`site:`、`-site:`、`-`、`-"..."`、`"..."`、`lang:`、`after:`、`before:`。`query` 会原样透传给 DeepSeek 而不做客户端运算符解析（因此下方示例中的 `OR` 也会原样透传）。
-- 图片搜索返回的临时 `image.url` 和 `image.thumbnail_url` 会在 **7 天**后过期；`image.originurl` 可能缺省、带短时签名或无法访问。
+- 图片搜索返回的临时 `image.url` 和 `image.thumbnail_url` 会在 **7 天**后过期；`image.originurl` 可能缺省、带短时签名、被防盗链/反爬拦截（`HTTP 400: unable to fetch image from 'image.url'`）或无法访问，失败时可回退到 `image_base64`、`artifact_id`（HTTP）或 `image_path`（`stdio`）。
 - 上游速率限制：`100 QPS`。
 
 ```json

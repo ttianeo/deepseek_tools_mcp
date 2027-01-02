@@ -42,7 +42,7 @@ Use `deepseek_tts` to synthesize natural speech (HTTP streaming endpoint `POST /
 | `"never"` | Returns file path and metadata only (recommended for long narrations or batch chunking). | **Disabled** (rejected by strict schema). |
 | `"artifact_only"` | Not available. | **Only when HTTP artifacts are enabled.** Metadata + `artifact_id` / download reference with zero inline audio (ideal for large clips or TTS → ASR). |
 
-- **Artifact error handling:** `return_audio: "artifact_only"` fails with `isError: true` if artifact storage is disabled, unavailable, or returns a backend error (retry with `"auto"` or `"text_base64"`). For `"auto"`, `"always"`, and `"text_base64"`, artifact storage errors are silently skipped without failing the tool call (`"auto"`/`"always"` append a `note` indicating storage was skipped).
+- **Artifact error handling & client visibility:** `return_audio: "artifact_only"` fails with `isError: true` if artifact storage is disabled, unavailable, or returns a backend error (retry with `"auto"` or `"text_base64"`). For `"auto"`, `"always"`, and `"text_base64"`, artifact storage errors are silently skipped without failing the tool call (`"auto"`/`"always"` append a `note` indicating storage was skipped). Because some MCP clients drop or hide binary `audio` blocks even when `audio_included: true`, prefer `"text_base64"` or `"artifact_only"` + `artifact_id` when the caller needs guaranteed access to synthesized audio.
 
 ## Speech-to-Text (`deepseek_asr`)
 
@@ -51,7 +51,7 @@ Use `deepseek_tts` to synthesize natural speech (HTTP streaming endpoint `POST /
 - **`stdio` mode:** Provide **exactly one** of `file_path`, `file_base64`, or `file_url`.
 - **Streamable HTTP mode:** `file_path` is disabled. Provide **exactly one** of:
   - `artifact_id` *(when HTTP artifacts are enabled)* — reuse a `deepseek_tts` output directly or stage large audio via `POST <mcp-url>/artifacts` (up to 8 MiB, zero Base64 in tool-call JSON).
-  - `file_url` *(when `MCP_HTTP_ALLOW_REMOTE_FILE_URLS` is enabled)* — public HTTP/HTTPS URL fetched server-side with SSRF protection (up to 8 MiB).
+  - `file_url` *(when `MCP_HTTP_ALLOW_REMOTE_FILE_URLS` is enabled)* — public HTTP/HTTPS URL fetched server-side with SSRF protection (up to 8 MiB). If a remote host resets the connection (`ECONNRESET`), returns `404`, or throttles downloads, retry once for transient errors or fall back to `artifact_id` / `file_base64`. Avoid firing many concurrent large `file_url` calls simultaneously.
   - `file_base64` — **pure standard Base64** without a `data:` URI prefix (requires bare `filename`); practical inline size is bounded by `MCP_HTTP_MAX_BODY_BYTES` (~3 MiB raw under the 4 MiB default) and LLM token budgets—prefer `artifact_id` or `file_url` for clips larger than a few seconds.
 - **Supported formats:**
   - **16-bit PCM WAV** at `8`, `16`, `22.05`, `24`, `32`, `44.1`, or `48` kHz.

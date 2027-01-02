@@ -62,7 +62,8 @@ All four inference tools use the `DEEPSEEK_INFERENCE_TIMEOUT_MS` timeout (defaul
   - `image_url.url` must be a valid HTTP/HTTPS URL (`<= 8,192` chars, no credentials) or base64 data URL.
   - `top_logprobs` requires `logprobs: true`.
   - Duplicate function tool names are rejected.
-  - Thinking mode rejects named function `tool_choice` and rejects `tool_choice: "required"` when no web tool (`deepseek_web_search` / `deepseek_read_url`) is declared.
+  - Thinking mode rejects named function `tool_choice` and `tool_choice: "required"`. Forced `tool_choice` (`"required"` or named function) is also rejected whenever `deepseek_web_search` or `deepseek_read_url` is declared, even with thinking disabled (use `"auto"` or `"none"`).
+  - Budget sufficient `max_tokens` (e.g., `>= 1,024`) when thinking mode or web tools are enabled so reasoning tokens do not exhaust the budget and leave visible `content` empty (`finish_reason: "length"`).
 
 ### `deepseek_create_response`
 
@@ -87,6 +88,7 @@ All four inference tools use the `DEEPSEEK_INFERENCE_TIMEOUT_MS` timeout (defaul
   - Forbids `input_image` in `assistant` messages.
   - Enforces `image_url` vs `file_id` mutual exclusivity on `input_image`, and requires string `file_id` on `input_file`.
   - Rejects mixing `web_search` or `tool_search` with `deepseek_web_search` or `deepseek_read_url`.
+  - Rejects forced `tool_choice` (`"required"` or `{ type: "function", name }`) when `deepseek_web_search` or `deepseek_read_url` is declared (use `"auto"` or `"none"`).
   - Validates `function` name pattern (`^[a-zA-Z0-9_-]+$`, `1–128` chars), uniqueness, `custom` tool name `"apply_patch"`, `tool_search` `execution: "client"`, and `json_schema` completeness (`name` + `schema`).
 
 ### `deepseek_create_message`
@@ -115,7 +117,7 @@ All four inference tools use the `DEEPSEEK_INFERENCE_TIMEOUT_MS` timeout (defaul
   - `latest_reminder` must immediately precede a `user` message (its `"<date>,<weekday>,<location>,<platform>,<language>"` format is a convention only).
   - `source.type: "file"` validates `file_id` and automatically triggers `anthropic-beta: files-api-2025-04-14` (including nested inside `tool_result.content`); `source.type: "url"` validates `source.url` (`<= 8,192` chars, HTTP/HTTPS, no credentials).
   - Duplicate tool names are rejected; `deepseek_web_search`/`deepseek_read_url` cannot be combined with other server tools or with `defer_loading: true`; if any tool sets `defer_loading: true`, at least one tool must not.
-  - In thinking mode (default for `deepseek-reasoner*`, `deepseek-v4*`, `deepseek-flash*`; not `deepseek-chat`), `tool_choice.type: "tool"` is rejected, and `"any"` is rejected when only client tools are declared. `tool_choice.name` cannot name `deepseek_web_search` or `deepseek_read_url`.
+  - In thinking mode (default for `deepseek-reasoner*`, `deepseek-v4*`, `deepseek-flash*`; not `deepseek-chat`), `tool_choice.type: "tool"` is rejected, and `"any"` is rejected when only client tools are declared. Forced `tool_choice` (`"any"` or `"tool"`) is also rejected whenever `deepseek_web_search` or `deepseek_read_url` is declared, even with thinking disabled. `tool_choice.name` cannot name `deepseek_web_search` or `deepseek_read_url`.
 
 ### `deepseek_create_completion`
 
@@ -125,6 +127,7 @@ All four inference tools use the `DEEPSEEK_INFERENCE_TIMEOUT_MS` timeout (defaul
 - **Required:** `model`, `prompt`.
 - **Key options:** `suffix`, `echo`, `logprobs` (`0–20`), `max_tokens` (`>= 0`), `stop` (string or array of `1–16` non-empty strings, each `<= 512` UTF-8 bytes), `temperature` (`[0, 2]`, default `1`), `top_p` (`(0, 1]`, default `1`).
 - **Pre-flight checks:** Rejects `echo: true` combined with `suffix` or `logprobs`; validates `stop` sequence count and UTF-8 byte limits.
+- **Upstream caveat:** Requesting `logprobs` on `/beta/completions` for some models (e.g. `deepseek-flash`) may return placeholder `0`/`-9999` values or degraded completion text.
 
 ## Models & Balance Tools
 
@@ -238,7 +241,7 @@ Both tools use `DEEPSEEK_TIMEOUT_MS` (default `60000` ms).
 - For `image_to_image`, provide **exactly one** enabled source (`image_url`, `image_base64`, or `image_path` in `stdio` mode; `image_url`, `image_base64`, or `artifact_id` when enabled in HTTP mode).
 - Maximum image size: `32 MiB`; maximum serialized request body: `48 MiB`.
 - Supported query operators documented in the tool schema are forwarded intact: `site:`, `-site:`, `-`, `-"..."`, `"..."`, `lang:`, `after:`, and `before:`. Note that `query` is forwarded verbatim to DeepSeek without client-side operator parsing (so operators such as `OR` shown in the example below pass through unchanged).
-- Temporary `image.url` and `image.thumbnail_url` links expire after **7 days**; `image.originurl` may be omitted, signed with short expiry, or unreachable.
+- Temporary `image.url` and `image.thumbnail_url` links expire after **7 days**; `image.originurl` may be omitted, signed with short expiry, blocked by anti-hotlink/bot protection (`HTTP 400: unable to fetch image from 'image.url'`), or unreachable—fall back to `image_base64`, `artifact_id` (HTTP), or `image_path` (`stdio`).
 - Upstream rate limit: `100 QPS`.
 
 ```json
