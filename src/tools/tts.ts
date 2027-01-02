@@ -279,6 +279,9 @@ export function registerTtsTool(
         const mimeType: 'audio/wav' | 'audio/pcm' = input.format === 'wav' ? 'audio/wav' : 'audio/pcm';
         const allowOverwrite = Boolean(input.overwrite);
 
+        // Require a DeepSeek API key before probing local output paths or creating artifacts.
+        client.requireApiKey();
+
         if (!allowLocalFiles && input.return_audio === 'artifact_only') {
           if (!options.artifactStore || !options.artifactOwnerKeyHash) {
             throw new ValidationError(
@@ -361,11 +364,13 @@ export function registerTtsTool(
                     downloadUrl = `${options.artifactPublicBaseUrl}/${stored.artifact_id}`;
                   }
                 } catch (err) {
-                  artifactStoreFailure = isArtifactBackendError(err)
-                    ? `${err.backend} backend error: ${err.message}`
-                    : err instanceof Error
-                      ? err.message
-                      : String(err);
+                  if (isArtifactBackendError(err)) {
+                    artifactStoreFailure = 'artifact store temporarily unavailable.';
+                  } else if (err instanceof ValidationError) {
+                    artifactStoreFailure = err.message;
+                  } else {
+                    artifactStoreFailure = 'artifact store temporarily unavailable.';
+                  }
                 }
               }
 
@@ -520,7 +525,7 @@ export function registerTtsTool(
           { signal },
         );
       } catch (error) {
-        return formatErrorResult(error);
+        return formatErrorResult(error, [client.getConfig().apiKey]);
       }
     },
   );

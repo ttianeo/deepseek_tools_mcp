@@ -77,7 +77,8 @@ export class HybridArtifactBackend implements ArtifactBackend {
 
   async put(input: PutArtifactInput): Promise<ArtifactMetadata> {
     const meta = await this.primary.put(input);
-    if (this.cacheMaxItemBytes > 0 && input.data.byteLength <= this.cacheMaxItemBytes) {
+    const effectiveCacheLimit = Math.min(this.cacheMaxItemBytes, this.cache.getMaxItemBytes());
+    if (effectiveCacheLimit > 0 && input.data.byteLength <= effectiveCacheLimit) {
       try {
         await this.cache.put({
           ...input,
@@ -110,9 +111,10 @@ export class HybridArtifactBackend implements ArtifactBackend {
       return undefined;
     }
 
+    const effectiveCacheLimit = Math.min(this.cacheMaxItemBytes, this.cache.getMaxItemBytes());
     if (
-      this.cacheMaxItemBytes > 0 &&
-      entry.data.byteLength <= this.cacheMaxItemBytes &&
+      effectiveCacheLimit > 0 &&
+      entry.data.byteLength <= effectiveCacheLimit &&
       entry.expiresAt - this.now() >= MIN_CACHE_REMAINING_TTL_MS
     ) {
       try {

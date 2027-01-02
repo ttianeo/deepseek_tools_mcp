@@ -448,9 +448,10 @@ function validateAndNormalizeChatPayload(input: CreateChatCompletionInput): {
           }
           if (part.file_data !== undefined) {
             const trimmed = part.file_data.trim();
-            if (!trimmed.startsWith('data:') || !trimmed.includes(';base64,')) {
+            const markerIdx = trimmed.indexOf(';base64,');
+            if (!trimmed.startsWith('data:') || markerIdx < 0 || markerIdx + ';base64,'.length >= trimmed.length) {
               throw new ValidationError(
-                `Invalid messages[${msgIndex}].content[${partIndex}].file_data: must be a base64 data URL (e.g. data:image/jpeg;base64,...).`,
+                `Invalid messages[${msgIndex}].content[${partIndex}].file_data: must be a non-empty base64 data URL (e.g. data:image/jpeg;base64,...).`,
               );
             }
             return {
@@ -533,7 +534,7 @@ export function registerCreateChatCompletionTool(server: McpServer, client: Deep
         });
         return formatJsonResult(result);
       } catch (error) {
-        return formatErrorResult(error);
+        return formatErrorResult(error, [client.getConfig().apiKey]);
       }
     },
   );

@@ -422,7 +422,7 @@ export function registerCreateResponseTool(server: McpServer, client: DeepSeekCl
         });
         return formatJsonResult(result);
       } catch (error) {
-        return formatErrorResult(error);
+        return formatErrorResult(error, [client.getConfig().apiKey]);
       }
     },
   );

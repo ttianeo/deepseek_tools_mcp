@@ -82,6 +82,10 @@ export function formatErrorResult(
     process.env.DEEPSEEK_API_KEY,
     process.env.MCP_HTTP_AUTH_TOKEN,
     process.env.MCP_HTTP_METRICS_AUTH_TOKEN,
+    process.env.MCP_HTTP_ARTIFACT_HMAC_SECRET,
+    process.env.MCP_HTTP_ARTIFACT_HMAC_SECRET_PREVIOUS,
+    process.env.MCP_HTTP_REDIS_URL,
+    process.env.MCP_HTTP_PG_URL,
   ]);
 
   return {

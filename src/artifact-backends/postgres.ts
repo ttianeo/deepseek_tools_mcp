@@ -303,7 +303,7 @@ export class PostgresArtifactBackend implements ArtifactBackend {
       });
       await pool.query(ddl);
     }
-    if (this.sweepIntervalMs > 0 && !this.sweepTimer) {
+    if (!this.closed && this.sweepIntervalMs > 0 && !this.sweepTimer) {
       this.sweepTimer = setInterval(() => {
         void this.purgeExpired().catch((err) => {
           const errorObj = err instanceof Error ? err : new Error(String(err));
@@ -319,10 +319,12 @@ export class PostgresArtifactBackend implements ArtifactBackend {
       return 0;
     }
     this.sweeping = true;
-    const pool = await this.ensurePool();
-    const client = await pool.connect();
+    let client: PgClientLike | undefined;
     let lockAcquired = false;
+    let releaseWithError = false;
     try {
+      const pool = await this.ensurePool();
+      client = await pool.connect();
       const lockRes = await client.query<{ locked: boolean }>(
         'SELECT pg_try_advisory_lock(hashtext($1)) AS locked',
         [this.sweepLockKey],
@@ -343,12 +345,17 @@ export class PostgresArtifactBackend implements ArtifactBackend {
       );
       return delRes.rowCount ?? 0;
     } finally {
-      if (lockAcquired) {
-        await client
-          .query('SELECT pg_advisory_unlock(hashtext($1))', [this.sweepLockKey])
-          .catch(() => {});
+      if (client) {
+        if (lockAcquired) {
+          try {
+            await client.query('SELECT pg_advisory_unlock(hashtext($1))', [this.sweepLockKey]);
+          } catch {
+            // Discard tainted session so a stale advisory lock cannot linger in the pool.
+            releaseWithError = true;
+          }
+        }
+        client.release(releaseWithError || undefined);
       }
-      client.release();
       this.sweeping = false;
     }
   }
@@ -364,6 +371,7 @@ export class PostgresArtifactBackend implements ArtifactBackend {
     const chunks = splitBufferIntoChunks(input.data, this.chunkBytes);
 
     let client: PgClientLike | undefined;
+    let releaseWithError = false;
     try {
       const pool = await this.ensurePool();
       client = await pool.connect();
@@ -499,7 +507,12 @@ export class PostgresArtifactBackend implements ArtifactBackend {
       };
     } catch (error) {
       if (client) {
-        await client.query('ROLLBACK').catch(() => {});
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          // Discard broken or in-transaction connection rather than returning it to the pool.
+          releaseWithError = true;
+        }
       }
       if (error instanceof ArtifactBackendError) {
         throw error;
@@ -511,7 +524,7 @@ export class PostgresArtifactBackend implements ArtifactBackend {
         error,
       );
     } finally {
-      client?.release();
+      client?.release(releaseWithError || undefined);
     }
   }
 

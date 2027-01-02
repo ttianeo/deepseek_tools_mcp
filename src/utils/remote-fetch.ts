@@ -5,6 +5,7 @@ import dns from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import { MAX_TIMEOUT_MS } from '../config.js';
 import { ValidationError, sanitizeFilename, validateHttpUrl } from './validation.js';
 
 const MAX_REDIRECTS = 5;
@@ -389,6 +390,8 @@ async function raceWithAbortAndTimeout<T>(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
 
+  const effectiveRemainingMs = Math.min(MAX_TIMEOUT_MS, remainingMs);
+
   try {
     return await new Promise<T>((resolve, reject) => {
       timer = setTimeout(() => {
@@ -397,7 +400,7 @@ async function raceWithAbortAndTimeout<T>(
             `Failed to download ${label} from file_url: request timed out after ${totalTimeoutMs}ms.`,
           ),
         );
-      }, remainingMs);
+      }, effectiveRemainingMs);
       timer.unref?.();
 
       if (signal) {
@@ -647,7 +650,7 @@ export function performPinnedGet(params: PinnedGetParams): Promise<PinnedGetResu
       return;
     }
 
-    const initialRemainingMs = deadline - Date.now();
+    const initialRemainingMs = Math.min(MAX_TIMEOUT_MS, deadline - Date.now());
     if (initialRemainingMs <= 0) {
       reject(
         new ValidationError(

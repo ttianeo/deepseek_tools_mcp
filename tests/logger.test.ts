@@ -54,6 +54,17 @@ describe('redactSecrets', () => {
     expect(redactSecrets('no secrets here', [])).toBe('no secrets here');
     expect(redactSecrets('', ['secret'])).toBe('');
   });
+
+  it('extracts and redacts embedded credentials from Redis/PostgreSQL/HTTP URLs', () => {
+    const redisUrl = 'rediss://default:s3cr3t%20pass@redis.internal:6380/0';
+    const pgUrl = 'postgresql://appuser:PgPass!99@db.internal:5432/mcp';
+    expect(
+      redactSecrets(
+        'auth failed for s3cr3t pass (encoded s3cr3t%20pass) and appuser:PgPass!99 on PgPass!99',
+        [redisUrl, pgUrl],
+      ),
+    ).toBe('auth failed for [REDACTED] (encoded [REDACTED]) and [REDACTED] on [REDACTED]');
+  });
 });
 
 describe('ConsoleLogger', () => {

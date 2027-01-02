@@ -41,7 +41,7 @@ export function registerRetrieveFileTool(server: McpServer, client: DeepSeekClie
         );
         return formatJsonResult(result);
       } catch (error) {
-        return formatErrorResult(error);
+        return formatErrorResult(error, [client.getConfig().apiKey]);
       }
     },
   );

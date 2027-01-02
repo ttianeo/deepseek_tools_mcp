@@ -751,5 +751,8 @@ describe('validateImageUrlOrDataUrl', () => {
     expect(() => validateImageUrlOrDataUrl('https://user:pass@example.com/a.png')).toThrow(/username or password/);
     expect(() => validateImageUrlOrDataUrl('data:text/plain;base64,YQ==')).toThrow(/JPEG, PNG, GIF, or WebP/);
     expect(() => validateImageUrlOrDataUrl('data:image/svg+xml;base64,PHN2Zz4=')).toThrow(/JPEG, PNG, GIF, or WebP/);
+    expect(() => validateImageUrlOrDataUrl('data:image/png;base64,abc')).toThrow(/JPEG, PNG, GIF, or WebP/);
+    expect(() => validateImageUrlOrDataUrl('data:image/png;base64,====')).toThrow(/JPEG, PNG, GIF, or WebP/);
+    expect(() => validateImageUrlOrDataUrl('data:image/png;base64,A===')).toThrow(/JPEG, PNG, GIF, or WebP/);
   });
 });

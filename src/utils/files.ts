@@ -175,7 +175,12 @@ function isPathInsideDir(canonicalTarget: string, canonicalDir: string): boolean
   return true;
 }
 
-async function resolveCanonicalPathWithAncestor(resolvedPath: string): Promise<string> {
+const MAX_SYMLINK_DEPTH = 40;
+
+async function resolveCanonicalPathWithAncestor(
+  resolvedPath: string,
+  visited = new Set<string>(),
+): Promise<string> {
   try {
     return await realpath(resolvedPath);
   } catch (error) {
@@ -191,11 +196,22 @@ async function resolveCanonicalPathWithAncestor(resolvedPath: string): Promise<s
     if (linkStats.isSymbolicLink()) {
       const linkTarget = await readlink(resolvedPath);
       const resolvedLinkTarget = path.resolve(path.dirname(resolvedPath), linkTarget);
-      if (resolvedLinkTarget !== resolvedPath) {
-        return await resolveCanonicalPathWithAncestor(resolvedLinkTarget);
+      if (
+        resolvedLinkTarget !== resolvedPath &&
+        !visited.has(resolvedLinkTarget) &&
+        visited.size < MAX_SYMLINK_DEPTH
+      ) {
+        visited.add(resolvedPath);
+        return await resolveCanonicalPathWithAncestor(resolvedLinkTarget, visited);
       }
+      const err = new Error(`ELOOP: too many levels of symbolic links, lstat '${resolvedPath}'`) as NodeJS.ErrnoException;
+      err.code = 'ELOOP';
+      throw err;
     }
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
+      throw error;
+    }
     // Not a symlink; proceed with nearest existing ancestor.
   }
 
@@ -220,7 +236,10 @@ async function resolveCanonicalPathWithAncestor(resolvedPath: string): Promise<s
   }
 }
 
-function resolveCanonicalPathWithAncestorSync(resolvedPath: string): string {
+function resolveCanonicalPathWithAncestorSync(
+  resolvedPath: string,
+  visited = new Set<string>(),
+): string {
   try {
     return realpathSync(resolvedPath);
   } catch (error) {
@@ -235,11 +254,22 @@ function resolveCanonicalPathWithAncestorSync(resolvedPath: string): string {
     if (linkStats.isSymbolicLink()) {
       const linkTarget = readlinkSync(resolvedPath);
       const resolvedLinkTarget = path.resolve(path.dirname(resolvedPath), linkTarget);
-      if (resolvedLinkTarget !== resolvedPath) {
-        return resolveCanonicalPathWithAncestorSync(resolvedLinkTarget);
+      if (
+        resolvedLinkTarget !== resolvedPath &&
+        !visited.has(resolvedLinkTarget) &&
+        visited.size < MAX_SYMLINK_DEPTH
+      ) {
+        visited.add(resolvedPath);
+        return resolveCanonicalPathWithAncestorSync(resolvedLinkTarget, visited);
       }
+      const err = new Error(`ELOOP: too many levels of symbolic links, lstat '${resolvedPath}'`) as NodeJS.ErrnoException;
+      err.code = 'ELOOP';
+      throw err;
     }
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
+      throw error;
+    }
     // Not a symlink; proceed with nearest existing ancestor.
   }
 

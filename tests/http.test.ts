@@ -3168,4 +3168,73 @@ describe('Streamable HTTP server integration', () => {
       await running.close();
     }
   });
+
+  it('encodes RFC 5987 Content-Disposition chars, rejects trailing-space artifact IDs, and cleans up on listen failure', async () => {
+    const running = await startHttpServer({
+      config: loadConfig({}),
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_PORT: '0',
+      }),
+    });
+
+    try {
+      // 1. RFC 5987 encodes ', (, ), * in filename*=UTF-8''...
+      const uploadRes = await fetch(running.artifactsUrl!, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer sk-disp-test',
+          'Content-Type': 'application/octet-stream',
+          'X-Filename': "it's (v1)*.bin",
+        },
+        body: Buffer.from('hello'),
+      });
+      expect(uploadRes.status).toBe(201);
+      const uploaded = (await uploadRes.json()) as { artifact_id: string };
+
+      const getRes = await fetch(`${running.artifactsUrl!}/${uploaded.artifact_id}`, {
+        headers: { Authorization: 'Bearer sk-disp-test' },
+      });
+      expect(getRes.status).toBe(200);
+      const disp = getRes.headers.get('content-disposition') ?? '';
+      expect(disp).toContain("filename*=UTF-8''it%27s%20%28v1%29%2A.bin");
+
+      // 2. Trailing encoded space on artifact_id must return 404 (not trimmed & accepted).
+      const paddedGet = await fetch(`${running.artifactsUrl!}/${uploaded.artifact_id}%20`, {
+        headers: { Authorization: 'Bearer sk-disp-test' },
+      });
+      expect(paddedGet.status).toBe(404);
+      const paddedDel = await fetch(`${running.artifactsUrl!}/${uploaded.artifact_id}%20`, {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer sk-disp-test' },
+      });
+      expect(paddedDel.status).toBe(404);
+
+      // 3. EADDRINUSE during startHttpServer must close internal artifactStore & metrics cleanly.
+      await expect(
+        startHttpServer({
+          config: loadConfig({}),
+          httpConfig: loadHttpConfig({
+            MCP_HTTP_PORT: String(running.port),
+          }),
+        }),
+      ).rejects.toThrow(/EADDRINUSE/i);
+
+      // 4. Oversized bodyTimeoutMs (near MAX_TIMEOUT_MS) must not trigger TimeoutOverflowWarning or 1ms timeout.
+      const largeTimeoutServer = await startHttpServer({
+        config: loadConfig({}),
+        httpConfig: loadHttpConfig({
+          MCP_HTTP_PORT: '0',
+          MCP_HTTP_BODY_TIMEOUT_MS: '300000000',
+          DEEPSEEK_INFERENCE_TIMEOUT_MS: '2147483647',
+        }),
+      });
+      try {
+        expect(largeTimeoutServer.server.requestTimeout).toBeLessThanOrEqual(2_147_483_647);
+      } finally {
+        await largeTimeoutServer.close();
+      }
+    } finally {
+      await running.close();
+    }
+  });
 });

@@ -490,7 +490,7 @@ export function registerCreateMessageTool(server: McpServer, client: DeepSeekCli
         );
         return formatJsonResult(result);
       } catch (error) {
-        return formatErrorResult(error);
+        return formatErrorResult(error, [client.getConfig().apiKey]);
       }
     },
   );

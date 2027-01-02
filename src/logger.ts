@@ -42,6 +42,49 @@ const SENSITIVE_FIELD_KEYS = new Set([
   'auth_token',
 ]);
 
+const URL_SECRET_PROTOCOLS = new Set([
+  'redis:',
+  'rediss:',
+  'postgres:',
+  'postgresql:',
+  'http:',
+  'https:',
+]);
+
+function addUrlCredentialSecrets(target: Set<string>, candidate: string): void {
+  if (!candidate.includes('://') || !candidate.includes('@')) {
+    return;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return;
+  }
+  if (!URL_SECRET_PROTOCOLS.has(parsed.protocol)) {
+    return;
+  }
+  if (parsed.password.length > 0) {
+    target.add(parsed.password);
+    try {
+      const decoded = decodeURIComponent(parsed.password);
+      if (decoded.length > 0) {
+        target.add(decoded);
+      }
+    } catch {
+      // Ignore malformed percent-encoding
+    }
+    if (parsed.username.length > 0) {
+      target.add(`${parsed.username}:${parsed.password}`);
+      try {
+        target.add(`${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`);
+      } catch {
+        // Ignore malformed percent-encoding
+      }
+    }
+  }
+}
+
 function normalizeSecrets(secrets?: ReadonlyArray<string | undefined>): string[] {
   if (!secrets || secrets.length === 0) {
     return [];
@@ -50,6 +93,7 @@ function normalizeSecrets(secrets?: ReadonlyArray<string | undefined>): string[]
   for (const secret of secrets) {
     if (secret && secret.length > 0) {
       unique.add(secret);
+      addUrlCredentialSecrets(unique, secret);
     }
   }
   // Sort longest first so longer secrets are redacted before shorter substrings.

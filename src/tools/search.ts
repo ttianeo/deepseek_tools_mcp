@@ -537,7 +537,7 @@ export function registerSearchTool(
             : rawResult;
         return formatJsonResult(result);
       } catch (error) {
-        return formatErrorResult(error);
+        return formatErrorResult(error, [client.getConfig().apiKey]);
       }
     },
   );

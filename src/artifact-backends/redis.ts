@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-import { DEFAULT_HTTP_ARTIFACT_CHUNK_BYTES, DEFAULT_HTTP_REDIS_KEY_PREFIX } from '../config.js';
+import {
+  DEFAULT_HTTP_ARTIFACT_CHUNK_BYTES,
+  DEFAULT_HTTP_REDIS_KEY_PREFIX,
+  MAX_TIMEOUT_MS,
+} from '../config.js';
 import { sanitizeFilename } from '../utils/validation.js';
 import {
   ArtifactBackendError,
@@ -180,12 +184,27 @@ for _, member in ipairs(expired) do
   end
 end
 
--- 2. Replace existing metadata if id already existed (e.g. hybrid backfill)
+-- 2. Replace existing metadata if id already existed (e.g. hybrid backfill).
+-- Do NOT unlink metaKey (about to be overwritten) or chunks 0..chunkCount-1
+-- (just uploaded in the staging pipeline); unlink only stale trailing chunks.
 local existingOwner = redis.call('HGET', metaKey, 'owner_hash')
 if existingOwner then
   local existingBytes = tonumber(redis.call('HGET', metaKey, 'byte_length')) or 0
   local existingChunks = tonumber(redis.call('HGET', metaKey, 'chunk_count')) or 0
-  removeMember(id, existingBytes, existingOwner, existingChunks)
+  local existingGlobalMember = id .. '|' .. tostring(existingBytes) .. '|' .. existingOwner
+  local existingOwnerMember = id .. '|' .. tostring(existingBytes)
+  local removedExisting = redis.call('ZREM', idxGlobal, existingGlobalMember)
+  redis.call('ZREM', idxExp, existingGlobalMember)
+  redis.call('ZREM', prefix .. 'idx:owner:' .. existingOwner, existingOwnerMember)
+  if removedExisting > 0 then
+    adjustBytes(bytesTotalKey, -existingBytes)
+    adjustBytes(prefix .. 'bytes:owner:' .. existingOwner, -existingBytes)
+  end
+  if existingChunks > chunkCount then
+    for i = chunkCount, existingChunks - 1 do
+      redis.call('UNLINK', prefix .. 'chunk:' .. id .. ':' .. tostring(i))
+    end
+  end
 end
 
 -- 3. Enforce per-owner byte cap (evict owner's oldest first)
@@ -327,10 +346,15 @@ return 1
 
 function buildHashTaggedPrefix(rawPrefix: string): string {
   const cleaned = rawPrefix.trim() || DEFAULT_HTTP_REDIS_KEY_PREFIX;
-  if (cleaned.includes('{') && cleaned.includes('}')) {
-    return cleaned;
+  const openIdx = cleaned.indexOf('{');
+  if (openIdx >= 0) {
+    const closeIdx = cleaned.indexOf('}', openIdx + 1);
+    if (closeIdx > openIdx + 1) {
+      return cleaned;
+    }
   }
-  return `{${cleaned}}`;
+  const stripped = cleaned.replace(/[{}]/g, '') || DEFAULT_HTTP_REDIS_KEY_PREFIX;
+  return `{${stripped}}`;
 }
 
 async function createDefaultRedisClient(
@@ -477,7 +501,7 @@ export class RedisArtifactBackend implements ArtifactBackend {
     const nowMs = this.now();
     const createdAtMs = input.createdAtMs ?? nowMs;
     const expiresAtMs = input.expiresAtMs ?? createdAtMs + this.ttlMs;
-    const effectiveTtlMs = Math.max(1, Math.floor(expiresAtMs - nowMs));
+    const effectiveTtlMs = Math.min(MAX_TIMEOUT_MS, Math.max(1, Math.floor(expiresAtMs - nowMs)));
     const id = input.id ?? generateArtifactId();
     const chunks = splitBufferIntoChunks(input.data, this.chunkBytes);
     const chunkKeys = chunks.map((_, i) => this.chunkKey(id, i));
@@ -486,7 +510,7 @@ export class RedisArtifactBackend implements ArtifactBackend {
       const client = await this.ensureClient();
 
       // Upload chunks with temporary independent TTL before committing metadata atomically.
-      const stagingTtlMs = Math.max(effectiveTtlMs, 30_000);
+      const stagingTtlMs = Math.min(MAX_TIMEOUT_MS, Math.max(effectiveTtlMs, 30_000));
       const pipeline = client.pipeline();
       for (let i = 0; i < chunks.length; i += 1) {
         pipeline.set(chunkKeys[i]!, chunks[i]!, 'PX', stagingTtlMs);
@@ -584,7 +608,8 @@ export class RedisArtifactBackend implements ArtifactBackend {
         !Number.isSafeInteger(chunkCount) ||
         chunkCount < 1 ||
         !Number.isSafeInteger(expectedBytes) ||
-        expectedBytes < 1
+        expectedBytes < 1 ||
+        chunkCount > expectedBytes
       ) {
         return undefined;
       }

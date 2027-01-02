@@ -63,8 +63,8 @@ Options:
   --port <port>             HTTP bind port (default: ${DEFAULT_HTTP_PORT}, env: MCP_HTTP_PORT)
   --path <path>             HTTP MCP endpoint path (default: ${DEFAULT_HTTP_PATH}, env: MCP_HTTP_PATH)
   --public-url <url>        Public base URL for the HTTP MCP endpoint (env: MCP_HTTP_PUBLIC_URL)
-  --artifacts               Enable in-memory HTTP artifact staging/download routes (default: ${DEFAULT_HTTP_ARTIFACTS_ENABLED}, env: MCP_HTTP_ARTIFACTS_ENABLED)
-  --no-artifacts            Disable in-memory HTTP artifact staging/download routes
+  --artifacts               Enable HTTP artifact staging/download routes (default: ${DEFAULT_HTTP_ARTIFACTS_ENABLED}, env: MCP_HTTP_ARTIFACTS_ENABLED)
+  --no-artifacts            Disable HTTP artifact staging/download routes
   --log-level <level>       HTTP console log level (debug|info|warn|error|silent; default: ${DEFAULT_HTTP_LOG_LEVEL}, env: MCP_HTTP_LOG_LEVEL)
   --log-format <format>     HTTP console log format (text|json; default: ${DEFAULT_HTTP_LOG_FORMAT}, env: MCP_HTTP_LOG_FORMAT)
   --metrics                 Enable Prometheus metrics endpoint in HTTP mode (default: ${DEFAULT_HTTP_METRICS_ENABLED}, env: MCP_HTTP_METRICS_ENABLED)
@@ -87,7 +87,7 @@ HTTP environment variables:
   MCP_HTTP_BODY_TIMEOUT_MS       HTTP request body inactivity timeout in ms (default: ${DEFAULT_HTTP_BODY_TIMEOUT_MS})
   MCP_HTTP_MAX_TTS_BYTES         Max in-memory TTS audio response bytes (default: ${DEFAULT_HTTP_MAX_TTS_BYTES})
   MCP_HTTP_MAX_CONCURRENT_REQUESTS  Max concurrent MCP requests (0 to disable; default: ${DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS})
-  MCP_HTTP_ARTIFACTS_ENABLED     Enable in-memory artifact upload/download routes ("true"|"false"|"1"|"0"; default: ${DEFAULT_HTTP_ARTIFACTS_ENABLED})
+  MCP_HTTP_ARTIFACTS_ENABLED     Enable HTTP artifact upload/download routes ("true"|"false"|"1"|"0"; default: ${DEFAULT_HTTP_ARTIFACTS_ENABLED})
   MCP_HTTP_ARTIFACT_STORE        Artifact backend: "memory", "redis", "postgres", or "hybrid" (default: ${DEFAULT_HTTP_ARTIFACT_STORE})
   MCP_HTTP_ARTIFACT_HMAC_SECRET  Shared HMAC secret (>=32 bytes) required for non-memory artifact stores
   MCP_HTTP_ARTIFACT_HMAC_SECRET_PREVIOUS  Optional previous HMAC secret for zero-downtime key rotation

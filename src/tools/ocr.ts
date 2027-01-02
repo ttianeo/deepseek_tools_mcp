@@ -16,16 +16,78 @@ import type { RemoteFileFetcher } from '../utils/remote-fetch.js';
 import { formatErrorResult, formatJsonResult } from '../utils/results.js';
 import { sanitizeFilename } from '../utils/validation.js';
 
-const OCR_LAYOUT_TOKEN_REGEX =
-  /(?:<[｜|]ref[｜|]>[\s\S]*?<[｜|]\/ref[｜|]>|<[｜|]box[｜|]>[\s\S]*?<[｜|]\/box[｜|]>)[ \t]*/g;
+const OCR_OPEN_TAGS = ['<｜ref｜>', '<|ref|>', '<｜box｜>', '<|box|>'] as const;
+const OCR_CLOSE_TAGS = ['<｜/ref｜>', '<|/ref|>', '<｜/box｜>', '<|/box|>'] as const;
 
 /**
  * Strip DeepSeek OCR `<｜ref｜>...<｜/ref｜>` and `<｜box｜>...<｜/box｜>` layout tokens
- * from recognized page text while preserving indentation of Markdown lists, YAML, and code blocks.
+ * from recognized page text in linear O(n) time (avoiding ReDoS on unclosed tags)
+ * while preserving indentation of Markdown lists, YAML, and code blocks.
  */
 export function stripOcrLayoutTokens(text: string): string {
-  return text
-    .replace(OCR_LAYOUT_TOKEN_REGEX, '')
+  let out = '';
+  let i = 0;
+  let noMoreRefClose = false;
+  let noMoreBoxClose = false;
+
+  while (i < text.length) {
+    const nextLt = text.indexOf('<', i);
+    if (nextLt < 0) {
+      out += text.slice(i);
+      break;
+    }
+    if (nextLt > i) {
+      out += text.slice(i, nextLt);
+    }
+
+    let matchedCloseTagEnd = -1;
+    for (let t = 0; t < OCR_OPEN_TAGS.length; t += 1) {
+      const openTag = OCR_OPEN_TAGS[t]!;
+      if (text.startsWith(openTag, nextLt)) {
+        const isRef = t < 2;
+        if ((isRef && noMoreRefClose) || (!isRef && noMoreBoxClose)) {
+          break;
+        }
+        const contentStart = nextLt + openTag.length;
+        const closeA = isRef ? OCR_CLOSE_TAGS[0] : OCR_CLOSE_TAGS[2];
+        const closeB = isRef ? OCR_CLOSE_TAGS[1] : OCR_CLOSE_TAGS[3];
+        const idxA = text.indexOf(closeA, contentStart);
+        const idxB = text.indexOf(closeB, contentStart);
+        let closeIdx = -1;
+        let closeLen = 0;
+        if (idxA >= 0 && (idxB < 0 || idxA <= idxB)) {
+          closeIdx = idxA;
+          closeLen = closeA.length;
+        } else if (idxB >= 0) {
+          closeIdx = idxB;
+          closeLen = closeB.length;
+        }
+        if (closeIdx >= 0) {
+          matchedCloseTagEnd = closeIdx + closeLen;
+          while (
+            matchedCloseTagEnd < text.length &&
+            (text[matchedCloseTagEnd] === ' ' || text[matchedCloseTagEnd] === '\t')
+          ) {
+            matchedCloseTagEnd += 1;
+          }
+        } else if (isRef) {
+          noMoreRefClose = true;
+        } else {
+          noMoreBoxClose = true;
+        }
+        break;
+      }
+    }
+
+    if (matchedCloseTagEnd >= 0) {
+      i = matchedCloseTagEnd;
+    } else {
+      out += '<';
+      i = nextLt + 1;
+    }
+  }
+
+  return out
     .replace(/^(?:[ \t]*\r?\n)+/, '')
     .replace(/\s+$/, '');
 }
@@ -375,7 +437,7 @@ export function registerOcrTool(
 
         return formatJsonResult(result);
       } catch (error) {
-        return formatErrorResult(error);
+        return formatErrorResult(error, [client.getConfig().apiKey]);
       }
     },
   );

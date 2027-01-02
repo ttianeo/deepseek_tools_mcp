@@ -5,7 +5,7 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ArtifactStore, hashOwnerApiKey } from '../src/artifacts.js';
+import { ArtifactBackendError, ArtifactStore, hashOwnerApiKey, type ArtifactBackend } from '../src/artifacts.js';
 import { DeepSeekClient, type FetchLike } from '../src/client.js';
 import { DEFAULT_HTTP_MAX_TTS_BYTES, MAX_SEARCH_BODY_BYTES, type DeepSeekConfig } from '../src/config.js';
 import { createServer, type CreateServerOptions } from '../src/server.js';
@@ -2130,5 +2130,110 @@ describe('DeepSeek MCP tools', () => {
     const msg = (res.content as Array<{ text: string }>)[0]?.text ?? '';
     expect(msg).not.toMatch(/TypeError/i);
     expect(msg).not.toContain('Cannot read properties of null');
+  });
+
+  it('strips OCR layout tokens in linear time even with thousands of unclosed tags', () => {
+    const unclosed = '<｜ref｜>orphan '.repeat(5_000);
+    const start = performance.now();
+    const result = stripOcrLayoutTokens(unclosed);
+    const elapsedMs = performance.now() - start;
+    expect(result).toContain('<｜ref｜>orphan');
+    expect(elapsedMs).toBeLessThan(200);
+
+    // Unclosed <｜box｜> does not prevent subsequent closed <｜ref｜> tags from being stripped.
+    expect(
+      stripOcrLayoutTokens('<｜box｜>unclosed <｜ref｜>title<｜/ref｜>  Hello'),
+    ).toBe('<｜box｜>unclosed Hello');
+  });
+
+  it('does not leak raw ArtifactBackendError details from deepseek_tts in HTTP mode', async () => {
+    const secretInfraError = 'ECONNREFUSED 10.99.0.5:5432 password=ultra-secret-db-pass';
+    const brokenStore: ArtifactBackend = {
+      kind: 'postgres',
+      getMaxItemBytes: () => 1024 * 1024,
+      getMaxTotalBytes: () => 1024 * 1024,
+      getMaxOwnerBytes: () => 1024 * 1024,
+      getTtlMs: () => 60_000,
+      async put() {
+        throw new ArtifactBackendError('postgres', 'put', secretInfraError);
+      },
+      async get() {
+        return undefined;
+      },
+      async delete() {
+        return false;
+      },
+      async stats() {
+        return { count: 0, totalBytes: 0, maxTotalBytes: 1024 * 1024 };
+      },
+      async ping() {},
+      async close() {},
+    };
+
+    const fetchMock = vi.fn<FetchLike>().mockImplementation(
+      async () => new Response(Buffer.from('RIFF-wav'), { status: 200, headers: { 'content-type': 'audio/wav' } }),
+    );
+    const server = createServer({
+      config: {
+        apiKey: 'sk-test-tts-leak',
+        baseUrl: 'https://api.deepseek.com',
+        timeoutMs: 5_000,
+        ocrTimeoutMs: 5_000,
+        ttsTimeoutMs: 5_000,
+        asrTimeoutMs: 5_000,
+        filesTimeoutMs: 5_000,
+        inferenceTimeoutMs: 5_000,
+        ttsOutputDir: os.tmpdir(),
+        ttsMaxBytes: 1024 * 1024,
+        ttsMaxInlineBytes: 1024,
+      },
+      client: new DeepSeekClient(
+        {
+          apiKey: 'sk-test-tts-leak',
+          baseUrl: 'https://api.deepseek.com',
+          timeoutMs: 5_000,
+          ocrTimeoutMs: 5_000,
+          ttsTimeoutMs: 5_000,
+          asrTimeoutMs: 5_000,
+          filesTimeoutMs: 5_000,
+          inferenceTimeoutMs: 5_000,
+          ttsOutputDir: os.tmpdir(),
+          ttsMaxBytes: 1024 * 1024,
+          ttsMaxInlineBytes: 1024,
+        },
+        fetchMock,
+      ),
+      allowLocalFiles: false,
+      artifactStore: brokenStore,
+      artifactOwnerKeyHash: 'owner-hash-1',
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'tts-leak-test', version: '1.0.0' });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const artifactOnlyRes = await client.callTool({
+        name: 'deepseek_tts',
+        arguments: { text: 'hello', return_audio: 'artifact_only' },
+      });
+      expect(artifactOnlyRes.isError).toBe(true);
+      const errText = (artifactOnlyRes.content as Array<{ text: string }>)[0]?.text ?? '';
+      expect(errText).toContain('temporarily unavailable');
+      expect(errText).not.toContain('10.99.0.5');
+      expect(errText).not.toContain('ultra-secret-db-pass');
+
+      const autoRes = await client.callTool({
+        name: 'deepseek_tts',
+        arguments: { text: 'hello', return_audio: 'auto' },
+      });
+      expect(autoRes.isError).toBeFalsy();
+      const note = String((autoRes.structuredContent as Record<string, unknown>).note ?? '');
+      expect(note).toContain('temporarily unavailable');
+      expect(note).not.toContain('10.99.0.5');
+      expect(note).not.toContain('ultra-secret-db-pass');
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 });

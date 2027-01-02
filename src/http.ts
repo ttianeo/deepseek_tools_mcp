@@ -18,6 +18,7 @@ import { Readable } from 'node:stream';
 import {
   createOwnerHasher,
   isArtifactBackendError,
+  isValidArtifactId,
   type ArtifactBackend,
   type ArtifactOwnerHasher,
 } from './artifacts.js';
@@ -27,6 +28,7 @@ import {
   isLoopbackHost,
   loadConfig,
   loadHttpConfig,
+  MAX_TIMEOUT_MS,
   type DeepSeekConfig,
   type HttpServerConfig,
 } from './config.js';
@@ -356,7 +358,11 @@ function formatContentDisposition(filename: string): string {
   const asciiSafe = filename
     .replace(/["\\\r\n]/g, '_')
     .replace(/[^\x20-\x7e]/g, '_');
-  const encoded = encodeURIComponent(filename);
+  // RFC 5987 / 8187 attr-char excludes ' ( ) * in addition to encodeURIComponent's set.
+  const encoded = encodeURIComponent(filename).replace(
+    /['()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
   return `attachment; filename="${asciiSafe || 'download.bin'}"; filename*=UTF-8''${encoded}`;
 }
 
@@ -516,7 +522,7 @@ async function readStreamToBufferWithTimeoutAndBudget(
   }
 
   if (totalBytes === 0) {
-    throw new Error(`${label} stream ended with 0 bytes.`);
+    throw new ValidationError(`${label} stream ended with 0 bytes.`);
   }
 
   return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes);
@@ -725,7 +731,10 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
     baseConfig.ttsTimeoutMs,
     baseConfig.asrTimeoutMs,
   );
-  const maxBodyDeadlineMs = Math.max(httpConfig.bodyTimeoutMs * 10, maxUpstreamTimeoutMs);
+  const maxBodyDeadlineMs = Math.min(
+    MAX_TIMEOUT_MS,
+    Math.max(httpConfig.bodyTimeoutMs * 10, maxUpstreamTimeoutMs),
+  );
 
   const requestContexts = new WeakMap<Request, RequestContext>();
   const requestContextStorage = new AsyncLocalStorage<RequestContext>();
@@ -1418,6 +1427,13 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
           return { response, allowedCorsOrigin };
         }
 
+        if (!isValidArtifactId(artifactId)) {
+          const response = jsonResponse({ error: 'Artifact not found or expired' }, 404);
+          outcomeRecorded = true;
+          logCompletion(response.status, false);
+          return { response, allowedCorsOrigin };
+        }
+
         if (method === 'GET' || method === 'HEAD') {
           let entry;
           try {
@@ -2068,7 +2084,10 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
     baseConfig.ttsTimeoutMs,
     baseConfig.asrTimeoutMs,
   );
-  const maxBodyDeadlineMs = Math.max(httpConfig.bodyTimeoutMs * 10, maxUpstreamTimeoutMs);
+  const maxBodyDeadlineMs = Math.min(
+    MAX_TIMEOUT_MS,
+    Math.max(httpConfig.bodyTimeoutMs * 10, maxUpstreamTimeoutMs),
+  );
 
   const ownsExternalArtifactStore =
     options.artifactStore === undefined &&
@@ -2132,10 +2151,11 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
       } catch (error) {
         if (error instanceof BadRequestError) {
           handler.metrics?.incHttpRejection('bad_request');
+          const rawBadPath = req.url ?? '/';
           logger.warn('http.request.rejected', {
             reason: 'bad_request',
             method: (req.method ?? 'GET').toUpperCase(),
-            path: req.url ?? '/',
+            path: rawBadPath.length > 256 ? `${rawBadPath.slice(0, 256)}...` : rawBadPath,
             status: 400,
           });
           if (!res.headersSent && !res.destroyed) {
@@ -2156,14 +2176,13 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
             })
           : undefined;
         const sanitizedMessage = redactSecrets(rawErr.message, [
-          httpConfig.authToken,
-          httpConfig.metricsAuthToken,
+          ...configuredSecrets,
           clientKey,
         ]);
         const sanitizedErr =
           sanitizedMessage !== rawErr.message ? new Error(sanitizedMessage) : rawErr;
         logger
-          .withExtraSecrets([httpConfig.authToken, httpConfig.metricsAuthToken, clientKey])
+          .withExtraSecrets([...configuredSecrets, clientKey])
           .error('http.error', {
             method: (req.method ?? 'GET').toUpperCase(),
             path: parseRequestPathname(webRequest?.url ?? req.url ?? '/'),
@@ -2189,16 +2208,18 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
         clearBodyTimer?.();
         res.off('close', onResponseClose);
         if (webRequest && timedOutRequests.has(webRequest)) {
-          if (res.writableFinished) {
+          const destroyReq = (): void => {
+            res.off('finish', destroyReq);
+            res.off('close', destroyReq);
             if (!req.destroyed) {
               req.destroy();
             }
-          } else if (!res.destroyed) {
-            res.once('finish', () => {
-              if (!req.destroyed) {
-                req.destroy();
-              }
-            });
+          };
+          if (res.writableFinished || res.destroyed) {
+            destroyReq();
+          } else {
+            res.once('finish', destroyReq);
+            res.once('close', destroyReq);
           }
         }
         if (isShuttingDown) {
@@ -2210,23 +2231,31 @@ export async function startHttpServer(options: StartHttpServerOptions = {}): Pro
 
   server.headersTimeout = httpConfig.headersTimeoutMs;
   server.keepAliveTimeout = Math.min(65_000, Math.max(1_000, httpConfig.headersTimeoutMs - 1_000));
-  server.requestTimeout = maxUpstreamTimeoutMs + 30_000;
+  server.requestTimeout = Math.min(MAX_TIMEOUT_MS, maxUpstreamTimeoutMs + 30_000);
   server.maxHeadersCount = 100;
 
   const listenHost = stripIpv6Brackets(httpConfig.host);
-  await new Promise<void>((resolve, reject) => {
-    const onError = (error: Error): void => {
-      server.off('listening', onListening);
-      reject(error);
-    };
-    const onListening = (): void => {
-      server.off('error', onError);
-      resolve();
-    };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(httpConfig.port, listenHost);
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: Error): void => {
+        server.off('listening', onListening);
+        reject(error);
+      };
+      const onListening = (): void => {
+        server.off('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(httpConfig.port, listenHost);
+    });
+  } catch (error) {
+    await handler.close().catch(() => {});
+    if (ownsExternalArtifactStore) {
+      await resolvedArtifactStore?.close().catch(() => {});
+    }
+    throw error;
+  }
 
   const address = server.address();
   const boundPort = typeof address === 'object' && address !== null ? address.port : httpConfig.port;

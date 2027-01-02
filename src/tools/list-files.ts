@@ -73,7 +73,7 @@ export function registerListFilesTool(server: McpServer, client: DeepSeekClient)
         });
         return formatJsonResult(result);
       } catch (error) {
-        return formatErrorResult(error);
+        return formatErrorResult(error, [client.getConfig().apiKey]);
       }
     },
   );

@@ -466,6 +466,66 @@ describe('RedisArtifactBackend', () => {
     fake.setFailPing(true);
     await expect(backend.ping()).rejects.toBeInstanceOf(ArtifactBackendError);
   });
+
+  it('normalizes malformed/empty Redis hash tag prefixes and rejects corrupted chunk_count > byte_length', async () => {
+    const fake = createFakeRedisClient();
+    const owner = createOwnerHasher({ secret: SHARED_SECRET_V1 }).hashPrimary('sk-tag');
+
+    // Empty `{}` prefix must fall back to a valid non-empty hash tag.
+    const emptyTagBackend = new RedisArtifactBackend({
+      client: fake.client,
+      keyPrefix: '{}',
+      maxTotalBytes: 4096,
+      maxItemBytes: 2048,
+      ttlMs: 60_000,
+      chunkBytes: 10,
+    });
+    const meta = await emptyTagBackend.put({
+      data: Buffer.from('hello'),
+      filename: 'hi.bin',
+      mimeType: 'application/octet-stream',
+      ownerKeyHash: owner,
+    });
+    expect(fake.strings.has(`{deepseek-mcp:art:}chunk:${meta.artifact_id}:0`)).toBe(true);
+
+    // Corrupted metadata where chunk_count > byte_length must fail closed without issuing chunk reads.
+    const corruptedKey = `{deepseek-mcp:art:}meta:${meta.artifact_id}`;
+    fake.hashes.get(corruptedKey)!.chunk_count = '999999';
+    const pipelineSpy = vi.spyOn(fake.client, 'pipeline');
+    expect(await emptyTagBackend.get(meta.artifact_id, owner)).toBeUndefined();
+    expect(pipelineSpy).not.toHaveBeenCalled();
+
+    // Closing-before-opening prefix `}bad{` must also be wrapped safely.
+    const reversedTagBackend = new RedisArtifactBackend({
+      client: fake.client,
+      keyPrefix: '}bad{',
+      maxTotalBytes: 4096,
+      maxItemBytes: 2048,
+      ttlMs: 60_000,
+      chunkBytes: 10,
+    });
+    const meta2 = await reversedTagBackend.put({
+      data: Buffer.from('world'),
+      filename: 'w.bin',
+      mimeType: 'application/octet-stream',
+      ownerKeyHash: owner,
+    });
+    expect(fake.strings.has(`{bad}chunk:${meta2.artifact_id}:0`)).toBe(true);
+
+    // Verify PUT_LUA_SCRIPT does NOT unlink newly staged chunks 0..chunkCount-1 when replacing an existing ID.
+    const evalSpy = vi.spyOn(fake.client, 'eval');
+    await reversedTagBackend.put({
+      id: meta2.artifact_id,
+      data: Buffer.from('replaced'),
+      filename: 'w.bin',
+      mimeType: 'application/octet-stream',
+      ownerKeyHash: owner,
+    });
+    const putScript = String(evalSpy.mock.calls.at(-1)?.[0] ?? '');
+    expect(putScript).toContain('if existingChunks > chunkCount then');
+    expect(putScript).toContain('for i = chunkCount, existingChunks - 1 do');
+    expect(putScript).not.toContain('removeMember(id, existingBytes, existingOwner, existingChunks)');
+  });
 });
 
 describe('PostgresArtifactBackend', () => {
@@ -520,6 +580,78 @@ describe('PostgresArtifactBackend', () => {
     expect(await backend.purgeExpired()).toBe(2);
     expect((await backend.stats()).count).toBe(0);
   });
+
+  it('resets sweeping flag when pool.connect fails and releases tainted clients with error=true', async () => {
+    const releasedWith: Array<Error | boolean | undefined> = [];
+    let failConnect = true;
+    let failUnlock = false;
+    let failRollback = false;
+
+    const fakePool: PgPoolLike = {
+      async query() {
+        return { rows: [], rowCount: 0 };
+      },
+      async connect() {
+        if (failConnect) {
+          throw new Error('pg temporary outage');
+        }
+        return {
+          async query(text: string) {
+            if (text.includes('pg_try_advisory_lock')) {
+              return { rows: [{ locked: true }], rowCount: 1 };
+            }
+            if (text.includes('pg_advisory_unlock') && failUnlock) {
+              throw new Error('unlock failed');
+            }
+            if (text === 'ROLLBACK' && failRollback) {
+              throw new Error('rollback failed');
+            }
+            if (text.includes('INSERT INTO') && text.includes('artifact_metadata')) {
+              throw new Error('disk full');
+            }
+            if (text.includes('DELETE FROM')) {
+              return { rows: [], rowCount: 0 };
+            }
+            return { rows: [{ sum: '0' }], rowCount: 1 };
+          },
+          release(err?: Error | boolean) {
+            releasedWith.push(err);
+          },
+        };
+      },
+      async end() {},
+    };
+
+    const backend = new PostgresArtifactBackend({
+      pool: fakePool,
+      maxTotalBytes: 1024,
+      maxItemBytes: 512,
+      ttlMs: 60_000,
+      sweepIntervalMs: 0,
+    });
+
+    // 1. Failed connect must reset `sweeping` so subsequent sweeps still run.
+    await expect(backend.purgeExpired()).rejects.toThrow(/temporary outage/);
+    failConnect = false;
+    failUnlock = true;
+    expect(await backend.purgeExpired()).toBe(0);
+    // 2. Failed unlock must discard the tainted connection (release(true)).
+    expect(releasedWith.at(-1)).toBe(true);
+
+    // 3. Failed ROLLBACK in put() must discard the tainted connection (release(true)).
+    failUnlock = false;
+    failRollback = true;
+    const owner = createOwnerHasher({ secret: SHARED_SECRET_V1 }).hashPrimary('sk-pg-err');
+    await expect(
+      backend.put({
+        data: Buffer.from('abc'),
+        filename: 'a.bin',
+        mimeType: 'application/octet-stream',
+        ownerKeyHash: owner,
+      }),
+    ).rejects.toBeInstanceOf(ArtifactBackendError);
+    expect(releasedWith.at(-1)).toBe(true);
+  });
 });
 
 describe('HybridArtifactBackend', () => {
@@ -562,6 +694,24 @@ describe('HybridArtifactBackend', () => {
     expect(await hybrid.delete(small.artifact_id, owner)).toBe(true);
     expect(await cache.get(small.artifact_id, owner)).toBeUndefined();
 
+    // Items exceeding cache.getMaxItemBytes() bypass cache without emitting warnings.
+    warnSpy.mockClear();
+    const largerThanCacheItemMax = new HybridArtifactBackend({
+      primary: new ArtifactStore({ maxTotalBytes: 1024, maxItemBytes: 512, ttlMs: 60_000, sweepIntervalMs: 0 }),
+      cache: new ArtifactStore({ maxTotalBytes: 64, maxItemBytes: 32, ttlMs: 60_000, sweepIntervalMs: 0 }),
+      cacheMaxItemBytes: 256,
+      onCacheWarning: warnSpy,
+    });
+    const med = await largerThanCacheItemMax.put({
+      data: Buffer.alloc(64, 9),
+      filename: 'med.bin',
+      mimeType: 'application/octet-stream',
+      ownerKeyHash: owner,
+    });
+    expect(await largerThanCacheItemMax.get(med.artifact_id, owner)).toBeDefined();
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    await largerThanCacheItemMax.close();
     await hybrid.close();
   });
 });

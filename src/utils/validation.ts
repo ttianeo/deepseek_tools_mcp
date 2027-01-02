@@ -187,7 +187,7 @@ export function validateStopSequences(
   return stop;
 }
 
-const IMAGE_DATA_URL_REGEX = /^data:image\/(jpeg|png|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+const IMAGE_DATA_URL_REGEX = /^data:image\/(jpeg|png|gif|webp);base64,([A-Za-z0-9+/]+={0,2})$/;
 
 /**
  * Validate an image reference that may be either an HTTP/HTTPS URL (max 8,192 chars, no credentials)
@@ -199,7 +199,9 @@ export function validateImageUrlOrDataUrl(rawUrl: string, label = 'image_url'): 
     throw new ValidationError(`Invalid ${label}: must not be empty.`);
   }
   if (trimmed.startsWith('data:')) {
-    if (!IMAGE_DATA_URL_REGEX.test(trimmed)) {
+    const match = IMAGE_DATA_URL_REGEX.exec(trimmed);
+    const payload = match?.[2];
+    if (!payload || payload.length % 4 !== 0 || payload === '====' || payload.endsWith('===')) {
       throw new ValidationError(
         `Invalid ${label}: data URL must be base64-encoded JPEG, PNG, GIF, or WebP (e.g. data:image/jpeg;base64,...).`,
       );
