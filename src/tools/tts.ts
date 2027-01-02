@@ -21,7 +21,12 @@ import {
   writeStreamToFileAtomic,
 } from '../utils/files.js';
 import { formatErrorResult, type ToolContentBlock } from '../utils/results.js';
-import { ValidationError, countTtsBilledChars, isNonWhitespace } from '../utils/validation.js';
+import {
+  ValidationError,
+  countTtsBilledChars,
+  isNonWhitespace,
+  stripMarkdownForTtsEstimate,
+} from '../utils/validation.js';
 
 const MAX_TTS_JSON_ERROR_READ_BYTES = 4096;
 const MAX_TTS_JSON_ERROR_CHARS = 500;
@@ -199,6 +204,7 @@ export interface RegisterTtsToolOptions {
   artifactOwnerKeyHash?: string;
   artifactBasePath?: string;
   artifactPublicBaseUrl?: string;
+  artifactRequiresAuthToken?: boolean;
 }
 
 interface TtsToolArgs {
@@ -225,6 +231,9 @@ export function registerTtsTool(
   const maxTtsBytes = options.maxTtsBytes ?? DEFAULT_HTTP_MAX_TTS_BYTES;
   const allowArtifacts = !allowLocalFiles && options.artifactStore !== undefined;
   const artifactBasePath = options.artifactBasePath ?? '/mcp/artifacts';
+  const artifactAuthHint = options.artifactRequiresAuthToken
+    ? 'your Authorization and X-DeepSeek-API-Key headers'
+    : 'your API key header (X-DeepSeek-API-Key or Authorization)';
 
   const inputSchema = allowLocalFiles
     ? ttsInputSchema
@@ -234,7 +243,7 @@ export function registerTtsTool(
   const description = allowLocalFiles
     ? 'Convert text to natural speech via POST /v1/tools/tts (HTTP streaming mode; WebSocket streaming is not included). Saves audio atomically to output_path (or an auto-generated file in DEEPSEEK_TTS_OUTPUT_DIR) and optionally returns an inline Base64 MCP audio block or JSON audio_base64. Supports up to 30 minutes of audio.'
     : allowArtifacts
-      ? `Convert text to natural speech via POST /v1/tools/tts (HTTP streaming mode; WebSocket streaming is not included). In HTTP mode, nothing is written to disk and output_path is disabled (capped by MCP_HTTP_MAX_TTS_BYTES). Synthesized audio is stored in an ephemeral in-memory artifact (returning artifact_id usable directly in deepseek_asr and downloadable via GET ${artifactBasePath}/:id with your API key header) and delivered per return_audio: "auto"/"always" (MCP audio block + artifact), "text_base64" (audio_base64 inside JSON text for clients that drop binary audio blocks), or "artifact_only" (metadata + artifact reference only).`
+      ? `Convert text to natural speech via POST /v1/tools/tts (HTTP streaming mode; WebSocket streaming is not included). In HTTP mode, nothing is written to disk and output_path is disabled (capped by MCP_HTTP_MAX_TTS_BYTES). Synthesized audio is stored in an ephemeral in-memory artifact (returning artifact_id usable directly in deepseek_asr and downloadable via GET ${artifactBasePath}/:id with ${artifactAuthHint}) and delivered per return_audio: "auto"/"always" (MCP audio block + artifact), "text_base64" (audio_base64 inside JSON text for clients that drop binary audio blocks), or "artifact_only" (metadata + artifact reference only).`
       : 'Convert text to natural speech via POST /v1/tools/tts (HTTP streaming mode; WebSocket streaming is not included). In HTTP mode, nothing is written to disk and output_path is disabled: the upstream audio response is forwarded in memory (capped by MCP_HTTP_MAX_TTS_BYTES) as an MCP binary audio block ("auto"/"always") or embedded as audio_base64 inside JSON text ("text_base64" for clients that drop binary audio blocks).';
 
   server.registerTool(
@@ -255,7 +264,10 @@ export function registerTtsTool(
       const input = rawInput as TtsToolArgs;
       try {
         const signal = ctx?.mcpReq?.signal;
-        const billedChars = countTtsBilledChars(input.text);
+        const textForBilling = input.filter_markdown
+          ? stripMarkdownForTtsEstimate(input.text)
+          : input.text;
+        const billedChars = countTtsBilledChars(textForBilling);
         if (billedChars > MAX_TTS_BILLED_CHARS) {
           throw new ValidationError(
             `TTS text exceeds the 10,000 billed-character limit (estimated ${billedChars}; Chinese characters count as 2, others as 1).`,
@@ -394,7 +406,7 @@ export function registerTtsTool(
                   byte_length: audioBuffer.byteLength,
                   audio_included: false,
                   billed_char_estimate: billedChars,
-                  note: `Inline audio omitted (return_audio: "artifact_only"). Download raw ${input.format.toUpperCase()} via GET ${downloadTarget} with your API key header, or pass artifact_id directly to deepseek_asr.`,
+                  note: `Inline audio omitted (return_audio: "artifact_only"). Download raw ${input.format.toUpperCase()} via GET ${downloadTarget} with ${artifactAuthHint}, or pass artifact_id directly to deepseek_asr.`,
                 };
                 return {
                   content: [{ type: 'text' as const, text: JSON.stringify(metadata, null, 2) }],
@@ -427,7 +439,7 @@ export function registerTtsTool(
               const noteParts: string[] = [];
               if (artifactId && downloadTarget) {
                 noteParts.push(
-                  `If your MCP client drops binary audio blocks, download raw ${input.format.toUpperCase()} via GET ${downloadTarget} (with your API key header), pass artifact_id directly to deepseek_asr, or call with return_audio: "text_base64".`,
+                  `If your MCP client drops binary audio blocks, download raw ${input.format.toUpperCase()} via GET ${downloadTarget} (with ${artifactAuthHint}), pass artifact_id directly to deepseek_asr, or call with return_audio: "text_base64".`,
                 );
               } else {
                 noteParts.push(

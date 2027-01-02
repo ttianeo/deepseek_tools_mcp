@@ -68,6 +68,8 @@ export interface CreateServerOptions {
   artifactBasePath?: string;
   /** Optional public base URL for artifact downloads (e.g. "https://mcp.example.com/deepseek-tools/artifacts"). */
   artifactPublicBaseUrl?: string;
+  /** Whether HTTP artifact endpoints also require the server's Authorization Bearer token. */
+  artifactRequiresAuthToken?: boolean;
   onToolCallStart?: (toolName: string) => void;
   onToolCall?: (event: ToolCallEvent) => void;
 }
@@ -233,6 +235,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
   const artifactOwnerKeyHashes = options.artifactOwnerKeyHashes;
   const artifactBasePath = options.artifactBasePath;
   const artifactPublicBaseUrl = options.artifactPublicBaseUrl;
+  const artifactRequiresAuthToken = options.artifactRequiresAuthToken;
 
   try {
     registerCreateChatCompletionTool(server, client);
@@ -280,6 +283,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
       artifactOwnerKeyHash,
       artifactBasePath,
       artifactPublicBaseUrl,
+      artifactRequiresAuthToken,
     });
     registerAsrTool(server, client, {
       allowLocalFiles,

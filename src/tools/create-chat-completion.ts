@@ -112,7 +112,7 @@ const assistantMessageSchema = z.object({
   prefix: z
     .boolean()
     .optional()
-    .describe('(Beta) Force the model to start its reply with this assistant content prefix. Automatically routes to /beta/chat/completions.'),
+    .describe('(Beta) Force the model to start its reply with this assistant content prefix. Automatically routes to /beta/chat/completions. Cannot be used together with tools.'),
   reasoning_content: z
     .string()
     .nullable()
@@ -373,6 +373,17 @@ export const createChatCompletionInputSchema = z
       }
     }
 
+    const hasPrefixMessage = input.messages.some(
+      (msg) => msg.role === 'assistant' && msg.prefix === true,
+    );
+    if (hasPrefixMessage && input.tools && input.tools.length > 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['tools'],
+        message: 'prefix: true cannot be used together with tools (function calls or web tools). Remove either prefix: true or tools.',
+      });
+    }
+
     if (
       input.top_logprobs !== undefined &&
       input.top_logprobs !== null &&
@@ -513,7 +524,7 @@ export function registerCreateChatCompletionTool(server: McpServer, client: Deep
     {
       title: 'DeepSeek Chat Completion',
       description:
-        'Create a chat completion via DeepSeek Chat Completions API (POST /chat/completions; automatically routes to /beta/chat/completions when any assistant message sets prefix: true or any function tool sets strict: true). Supports thinking mode, reasoning effort, tool calls, DeepSeek web tools (deepseek_web_search, deepseek_read_url), image/file inputs, JSON mode, logprobs, safety_check, and title generation. Always runs non-streaming (stream: false) because MCP tool calls are single request/response invocations.',
+        'Create a chat completion via DeepSeek Chat Completions API (POST /chat/completions; automatically routes to /beta/chat/completions when any assistant message sets prefix: true or any function tool sets strict: true). Note: prefix: true cannot be combined with tools. Supports thinking mode, reasoning effort, tool calls, DeepSeek web tools (deepseek_web_search, deepseek_read_url), image/file inputs, JSON mode, logprobs, safety_check, and title generation. Always runs non-streaming (stream: false) because MCP tool calls are single request/response invocations.',
       inputSchema: createChatCompletionInputSchema,
       outputSchema: createChatCompletionOutputSchema,
       annotations: {

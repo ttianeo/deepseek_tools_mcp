@@ -3237,4 +3237,61 @@ describe('Streamable HTTP server integration', () => {
       await running.close();
     }
   });
+
+  it('accepts .NET Framework style multipart/form-data uploads with unquoted Content-Disposition parameters and quoted boundary', async () => {
+    const running = await startHttpServer({
+      config: loadConfig({}),
+      httpConfig: loadHttpConfig({
+        MCP_HTTP_PORT: '0',
+      }),
+    });
+
+    try {
+      const boundary = 'b5c8fb7a-ec2a-4cd1-8bc3-74bf2a83205a';
+      const filePayload = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        // Ensure binary content containing "Content-Disposition:" is left untouched.
+        Buffer.from('Content-Disposition: form-data; name=fake; filename=keep.bin\r\n'),
+      ]);
+      const body = Buffer.concat([
+        Buffer.from(
+          `--${boundary}\r\n` +
+            `Content-Type: image/png\r\n` +
+            `Content-Disposition: form-data; name=file; filename=unquoted.png; filename*=utf-8''unquoted.png\r\n` +
+            `\r\n`,
+          'latin1',
+        ),
+        filePayload,
+        Buffer.from(`\r\n--${boundary}--\r\n`, 'latin1'),
+      ]);
+
+      const uploadRes = await fetch(running.artifactsUrl!, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer sk-dotnet-multipart',
+          'Content-Type': `multipart/form-data; boundary="${boundary}"`,
+        },
+        body,
+      });
+      expect(uploadRes.status).toBe(201);
+      const meta = (await uploadRes.json()) as {
+        artifact_id: string;
+        filename: string;
+        mime_type: string;
+        byte_length: number;
+      };
+      expect(meta.filename).toBe('unquoted.png');
+      expect(meta.mime_type).toBe('image/png');
+      expect(meta.byte_length).toBe(filePayload.byteLength);
+
+      const getRes = await fetch(`${running.artifactsUrl!}/${meta.artifact_id}`, {
+        headers: { Authorization: 'Bearer sk-dotnet-multipart' },
+      });
+      expect(getRes.status).toBe(200);
+      const downloaded = Buffer.from(await getRes.arrayBuffer());
+      expect(downloaded.equals(filePayload)).toBe(true);
+    } finally {
+      await running.close();
+    }
+  });
 });

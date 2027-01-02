@@ -91,6 +91,45 @@ export function sanitizeFilename(
 const HAN_CHAR_REGEX = /\p{Script=Han}/u;
 
 /**
+ * Strip common Markdown syntax delimiters for a closer pre-flight estimate of
+ * DeepSeek TTS billed characters when `filter_markdown: true`.
+ */
+export function stripMarkdownForTtsEstimate(text: string): string {
+  const lines = text.split(/\r?\n/).map((line) => {
+    const trimmed = line.trim();
+    // Drop fenced code block delimiter lines (e.g. ```ts, ```, ~~~).
+    if (/^(?:`{3,}|~{3,})[^`~]*$/.test(trimmed)) {
+      return '';
+    }
+    // Drop horizontal rules (---, ***, ___).
+    if (/^(?:[-*_]\s*){3,}$/.test(trimmed)) {
+      return '';
+    }
+    // Strip ATX heading markers, blockquote markers, and list bullets/numbers.
+    return line
+      .replace(/^\s*#{1,6}\s+/, '')
+      .replace(/^\s*(?:>\s?)+/, '')
+      .replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '');
+  });
+
+  return lines
+    .join('\n')
+    // Images ![alt](url) -> alt, links [text](url) -> text.
+    .replace(/!\[([^\]]*)\]\([^)\r\n]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)\r\n]*\)/g, '$1')
+    // Inline code backticks `code` -> code.
+    .replace(/`([^`\r\n]+)`/g, '$1')
+    // Bold/italic/strikethrough delimiters (avoid touching math like `2 * 3 * 4` or `foo_bar`).
+    .replace(/\*\*\*(\S(?:[^*\r\n]*\S)?)\*\*\*/g, '$1')
+    .replace(/\*\*(\S(?:[^*\r\n]*\S)?)\*\*/g, '$1')
+    .replace(/(^|[^\w*])\*(\S(?:[^*\r\n]*\S)?)\*(?![\w*])/g, '$1$2')
+    .replace(/___(\S(?:[^_\r\n]*\S)?)___/g, '$1')
+    .replace(/__(\S(?:[^_\r\n]*\S)?)__/g, '$1')
+    .replace(/(^|[^\w_])_(\S(?:[^_\r\n]*\S)?)_(?![\w_])/g, '$1$2')
+    .replace(/~~(\S(?:[^~\r\n]*\S)?)~~/g, '$1');
+}
+
+/**
  * Estimate billed character count according to DeepSeek TTS billing rules:
  * each Chinese (Han) character counts as 2 characters; every other Unicode
  * character counts as 1.

@@ -56,6 +56,7 @@ import {
 import {
   countTtsBilledChars,
   sanitizeFilename,
+  stripMarkdownForTtsEstimate,
   validateFileId,
   validateFunctionName,
   validateHttpUrl,
@@ -121,6 +122,17 @@ describe('countTtsBilledChars', () => {
     expect(countTtsBilledChars('Hello')).toBe(5);
     expect(countTtsBilledChars('你好')).toBe(4);
     expect(countTtsBilledChars('你好 DeepSeek!')).toBe(4 + 1 + 9);
+  });
+});
+
+describe('stripMarkdownForTtsEstimate', () => {
+  it('strips common Markdown delimiters while preserving literal math and snake_case', () => {
+    expect(stripMarkdownForTtsEstimate('**OK**')).toBe('OK');
+    expect(stripMarkdownForTtsEstimate('你好，**测试**！')).toBe('你好，测试！');
+    expect(stripMarkdownForTtsEstimate('# Title\n- *item* with `code` and [link](https://example.com)')).toBe(
+      'Title\nitem with code and link',
+    );
+    expect(stripMarkdownForTtsEstimate('2 * 3 * 4 and foo_bar_baz')).toBe('2 * 3 * 4 and foo_bar_baz');
   });
 });
 

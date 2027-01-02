@@ -951,6 +951,22 @@ describe('DeepSeek MCP tools', () => {
     });
     expect(badRequired.isError).toBe(true);
 
+    // Invalid: prefix: true combined with tools
+    const badPrefixWithTools = await client.callTool({
+      name: 'deepseek_create_chat_completion',
+      arguments: {
+        model: 'deepseek-flash',
+        reasoning_effort: 'none',
+        messages: [
+          { role: 'user', content: 'hi' },
+          { role: 'assistant', content: 'Hello', prefix: true },
+        ],
+        tools: [{ type: 'function', function: { name: 'get_time', strict: true } }],
+      },
+    });
+    expect(badPrefixWithTools.isError).toBe(true);
+    expect((badPrefixWithTools.content as Array<{ text: string }>)[0]?.text).toContain('prefix: true');
+
     // Invalid: top_logprobs without logprobs: true
     const badLogprobs = await client.callTool({
       name: 'deepseek_create_chat_completion',
@@ -2234,6 +2250,69 @@ describe('DeepSeek MCP tools', () => {
     } finally {
       await client.close();
       await server.close();
+    }
+  });
+
+  it('estimates TTS billed chars without Markdown when filter_markdown is true and reflects required Bearer auth in artifact notes', async () => {
+    const fetchMock = vi.fn<FetchLike>().mockImplementation(async () => {
+      return new Response(new Uint8Array([0x52, 0x49, 0x46, 0x46]), {
+        status: 200,
+        headers: { 'content-type': 'audio/wav' },
+      });
+    });
+    const artifactStore = new ArtifactStore({
+      maxTotalBytes: 256,
+      maxItemBytes: 64,
+      ttlMs: 60_000,
+    });
+    const config = {
+      apiKey: 'sk-tts-note-test',
+      baseUrl: 'https://api.deepseek.com',
+      timeoutMs: 5_000,
+      ocrTimeoutMs: 5_000,
+      ttsTimeoutMs: 5_000,
+      asrTimeoutMs: 5_000,
+      filesTimeoutMs: 5_000,
+      inferenceTimeoutMs: 5_000,
+      ttsOutputDir: os.tmpdir(),
+      ttsMaxBytes: 1024 * 1024,
+      ttsMaxInlineBytes: 1024,
+    };
+    const server = createServer({
+      config,
+      client: new DeepSeekClient(config, fetchMock),
+      allowLocalFiles: false,
+      artifactStore,
+      artifactOwnerKeyHash: 'owner-hash-1',
+      artifactPublicBaseUrl: 'https://mcp.example.com/deepseek-tools/artifacts',
+      artifactRequiresAuthToken: true,
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'tts-billing-note-test', version: '1.0.0' });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const strippedRes = await client.callTool({
+        name: 'deepseek_tts',
+        arguments: { text: '**OK**', filter_markdown: true, return_audio: 'artifact_only' },
+      });
+      expect(strippedRes.isError).toBeFalsy();
+      const strippedMeta = strippedRes.structuredContent as Record<string, unknown>;
+      expect(strippedMeta.billed_char_estimate).toBe(2);
+      expect(String(strippedMeta.note)).toContain('Authorization and X-DeepSeek-API-Key');
+
+      const rawRes = await client.callTool({
+        name: 'deepseek_tts',
+        arguments: { text: '**OK**', filter_markdown: false, return_audio: 'auto' },
+      });
+      expect(rawRes.isError).toBeFalsy();
+      const rawMeta = rawRes.structuredContent as Record<string, unknown>;
+      expect(rawMeta.billed_char_estimate).toBe(6);
+      expect(String(rawMeta.note)).toContain('Authorization and X-DeepSeek-API-Key');
+    } finally {
+      await client.close();
+      await server.close();
+      await artifactStore.close();
     }
   });
 });

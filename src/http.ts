@@ -528,6 +528,197 @@ async function readStreamToBufferWithTimeoutAndBudget(
   return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes);
 }
 
+const MULTIPART_BOUNDARY_REGEX = /;\s*boundary\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^\s;,]+))/i;
+
+function extractMultipartBoundary(contentType: string): {
+  boundary: string;
+  normalizedContentType: string;
+} | null {
+  const match = MULTIPART_BOUNDARY_REGEX.exec(contentType);
+  if (!match) {
+    return null;
+  }
+  const rawQuoted = match[1];
+  const rawUnquoted = match[2];
+  const boundary =
+    rawQuoted !== undefined ? rawQuoted.replace(/\\(.)/g, '$1') : (rawUnquoted ?? '');
+  if (boundary.length === 0) {
+    return null;
+  }
+  // Unquote token-safe boundaries so strict multipart parsers accept them consistently.
+  const canBeUnquoted = /^[A-Za-z0-9'()+_,\-./:=?]+$/.test(boundary);
+  const normalizedContentType =
+    rawQuoted !== undefined && canBeUnquoted
+      ? contentType.replace(MULTIPART_BOUNDARY_REGEX, `; boundary=${boundary}`)
+      : contentType;
+  return { boundary, normalizedContentType };
+}
+
+function quoteContentDispositionHeaderLine(line: string): string {
+  const colonIdx = line.indexOf(':');
+  if (colonIdx < 0) {
+    return line;
+  }
+  const headerName = line.slice(0, colonIdx);
+  if (headerName.trim().toLowerCase() !== 'content-disposition') {
+    return line;
+  }
+  const valuePart = line.slice(colonIdx + 1);
+  // Split parameters on `;` while respecting quoted strings.
+  const segments: string[] = [];
+  let start = 0;
+  let inQuotes = false;
+  let escaped = false;
+  for (let i = 0; i < valuePart.length; i += 1) {
+    const ch = valuePart[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inQuotes) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (ch === ';' && !inQuotes) {
+      segments.push(valuePart.slice(start, i));
+      start = i + 1;
+    }
+  }
+  segments.push(valuePart.slice(start));
+
+  let changed = false;
+  const rewritten = segments.map((segment, index) => {
+    if (index === 0) {
+      return segment;
+    }
+    const eqIdx = segment.indexOf('=');
+    if (eqIdx < 0) {
+      return segment;
+    }
+    const rawKey = segment.slice(0, eqIdx);
+    const paramKey = rawKey.trim().toLowerCase();
+    // Only quote unquoted `name` and `filename` tokens; leave RFC 5987 `filename*` untouched.
+    if (paramKey !== 'name' && paramKey !== 'filename') {
+      return segment;
+    }
+    const rawVal = segment.slice(eqIdx + 1);
+    const trimmedVal = rawVal.trim();
+    if (trimmedVal.length === 0 || (trimmedVal.startsWith('"') && trimmedVal.endsWith('"'))) {
+      return segment;
+    }
+    const leadingWs = rawVal.slice(0, rawVal.indexOf(trimmedVal));
+    const trailingWs = rawVal.slice(leadingWs.length + trimmedVal.length);
+    const escapedVal = trimmedVal.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    changed = true;
+    return `${rawKey}=${leadingWs}"${escapedVal}"${trailingWs}`;
+  });
+
+  return changed ? `${headerName}:${rewritten.join(';')}` : line;
+}
+
+/**
+ * Normalize RFC 2045/2183 unquoted Content-Disposition parameters (e.g. emitted by
+ * .NET Framework's `MultipartFormDataContent`) in multipart part headers without
+ * touching binary payload bytes. Returns null if no normalization applies.
+ */
+function normalizeMultipartForFormData(
+  rawBody: Buffer,
+  contentType: string,
+): { body: Buffer; contentType: string } | null {
+  const boundaryInfo = extractMultipartBoundary(contentType);
+  if (!boundaryInfo) {
+    return null;
+  }
+  const { boundary, normalizedContentType } = boundaryInfo;
+  const delimiter = Buffer.from(`--${boundary}`, 'latin1');
+  const outChunks: Buffer[] = [];
+  let cursor = 0;
+  let bodyChanged = false;
+
+  while (cursor < rawBody.byteLength) {
+    const boundaryIdx = rawBody.indexOf(delimiter, cursor);
+    if (boundaryIdx < 0) {
+      break;
+    }
+    const afterBoundary = boundaryIdx + delimiter.byteLength;
+    // Check closing boundary (`--`).
+    if (
+      afterBoundary + 1 < rawBody.byteLength &&
+      rawBody[afterBoundary] === 0x2d &&
+      rawBody[afterBoundary + 1] === 0x2d
+    ) {
+      break;
+    }
+    // Determine line ending right after boundary (`\r\n` or `\n`).
+    let headerStart: number;
+    if (rawBody[afterBoundary] === 0x0d && rawBody[afterBoundary + 1] === 0x0a) {
+      headerStart = afterBoundary + 2;
+    } else if (rawBody[afterBoundary] === 0x0a) {
+      headerStart = afterBoundary + 1;
+    } else {
+      cursor = afterBoundary;
+      continue;
+    }
+
+    const crlfEnd = rawBody.indexOf('\r\n\r\n', headerStart);
+    const lfEnd = rawBody.indexOf('\n\n', headerStart);
+    let headerEnd = -1;
+    if (crlfEnd >= 0 && (lfEnd < 0 || crlfEnd <= lfEnd)) {
+      headerEnd = crlfEnd;
+    } else if (lfEnd >= 0) {
+      headerEnd = lfEnd;
+    }
+    if (headerEnd < 0) {
+      break;
+    }
+
+    // Ensure headers belong to this part (no boundary inside header block).
+    const headerSlice = rawBody.subarray(headerStart, headerEnd);
+    const headerText = headerSlice.toString('latin1');
+    const eol = headerText.includes('\r\n') ? '\r\n' : '\n';
+    const lines = headerText.split(/\r?\n/);
+    let partChanged = false;
+    const normalizedLines = lines.map((line) => {
+      const updated = quoteContentDispositionHeaderLine(line);
+      if (updated !== line) {
+        partChanged = true;
+      }
+      return updated;
+    });
+
+    if (partChanged) {
+      bodyChanged = true;
+      outChunks.push(rawBody.subarray(cursor, headerStart));
+      outChunks.push(Buffer.from(normalizedLines.join(eol), 'latin1'));
+      cursor = headerEnd;
+    } else {
+      // Advance past headers without scanning binary payload for Content-Disposition.
+      const nextDelimiterOffset = headerEnd + (eol === '\r\n' ? 4 : 2);
+      outChunks.push(rawBody.subarray(cursor, nextDelimiterOffset));
+      cursor = nextDelimiterOffset;
+    }
+  }
+
+  const contentTypeChanged = normalizedContentType !== contentType;
+  if (!bodyChanged && !contentTypeChanged) {
+    return null;
+  }
+  if (!bodyChanged) {
+    return { body: rawBody, contentType: normalizedContentType };
+  }
+  if (cursor < rawBody.byteLength) {
+    outChunks.push(rawBody.subarray(cursor));
+  }
+  return {
+    body: Buffer.concat(outChunks),
+    contentType: normalizedContentType,
+  };
+}
+
 async function parseArtifactUpload(
   request: Request,
   maxItemBytes: number,
@@ -575,9 +766,29 @@ async function parseArtifactUpload(
       });
       formData = await synthetic.formData();
     } catch (error) {
-      throw new ValidationError(
-        `Invalid multipart/form-data artifact upload: ${(error as Error).message}`,
-      );
+      const normalized = normalizeMultipartForFormData(rawBody, contentType);
+      if (!normalized) {
+        throw new ValidationError(
+          `Invalid multipart/form-data artifact upload: ${(error as Error).message}`,
+        );
+      }
+      // Drop reference to rawBody promptly before retrying FormData parsing.
+      rawBody = undefined;
+      try {
+        const retryView = new Uint8Array(
+          normalized.body.buffer as ArrayBuffer,
+          normalized.body.byteOffset,
+          normalized.body.byteLength,
+        );
+        const retrySynthetic = new Response(retryView, {
+          headers: { 'content-type': normalized.contentType },
+        });
+        formData = await retrySynthetic.formData();
+      } catch (retryError) {
+        throw new ValidationError(
+          `Invalid multipart/form-data artifact upload: ${(retryError as Error).message}`,
+        );
+      }
     } finally {
       // Drop reference to rawBody promptly so it can be garbage-collected before extracting file bytes.
       rawBody = undefined;
@@ -937,6 +1148,7 @@ export function createHttpFetchHandler(options: CreateHttpFetchHandlerOptions = 
         artifactOwnerKeyHashes,
         artifactBasePath: artifactStore ? artifactsBasePath : undefined,
         artifactPublicBaseUrl: artifactStore ? artifactPublicBaseUrl : undefined,
+        artifactRequiresAuthToken: Boolean(httpConfig.authToken),
         onToolCallStart: (toolName) => {
           metrics?.incToolInFlight(toolName);
         },
